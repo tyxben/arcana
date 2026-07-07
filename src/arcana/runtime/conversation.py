@@ -44,6 +44,7 @@ from arcana.contracts.state import AgentState, ExecutionStatus
 from arcana.contracts.streaming import StreamEvent, StreamEventType
 from arcana.contracts.tool import ASK_USER_TOOL_NAME, ToolCall, ToolResult
 from arcana.contracts.turn import TurnAssessment, TurnFacts
+from arcana.utils.hashing import canonical_hash
 
 if TYPE_CHECKING:
     from arcana.contracts.channel import ExecutionChannel
@@ -61,6 +62,11 @@ logger = logging.getLogger(__name__)
 _DEFAULT_SYSTEM_PROMPT = (
     "You are a helpful assistant. Answer the user's request directly and completely."
 )
+
+# Direct-answer routing is only a fast path when the classifier is confident.
+# RuleBasedClassifier deliberately returns 0.5 for direct-looking questions when
+# tools are available, so those stay in the agent loop where tools can be used.
+_DIRECT_ANSWER_CONFIDENCE_THRESHOLD = 0.6
 
 # Minimum characters for tool result truncation (safety floor).
 _MIN_TOOL_RESULT_CHARS = 8000
@@ -105,7 +111,9 @@ class ConversationAgent:
         context_builder: Any | None = None,  # WorkingSetBuilder | None
         initial_messages: list[Message] | None = None,
         channel: ExecutionChannel | None = None,
+        auto_route: bool = True,
         trace_include_prompt_snapshots: bool = False,
+        trace_include_turn_content: bool = False,
         cognitive_primitives: list[str] | None = None,
         pin_budget_fraction: float = 0.5,
         tool_calling_hint: str | None = None,
@@ -120,12 +128,16 @@ class ConversationAgent:
         self.intent_classifier = intent_classifier
         self.max_turns = max_turns
         self.system_prompt = system_prompt
+        self._auto_route = auto_route
 
         # Execution channel for Brain/Hands separation (optional, for future use)
         self._channel = channel
 
         # Opt-in trace verbosity: emit full prompt snapshots per LLM call
         self._trace_include_prompt_snapshots = trace_include_prompt_snapshots
+        # Opt-in TURN verbosity: raw assistant text, thinking, tool arguments,
+        # and final answers are evidence-sensitive and omitted by default.
+        self._trace_include_turn_content = trace_include_turn_content
 
         # Built-in ask_user tool handler
         from arcana.runtime.ask_user import AskUserHandler
@@ -273,7 +285,11 @@ class ConversationAgent:
         # ------------------------------------------------------------------
         # Phase 1: Optional intent routing
         # ------------------------------------------------------------------
-        if self.intent_classifier and not self._response_format_schema:
+        if (
+            self._auto_route
+            and self.intent_classifier
+            and not self._response_format_schema
+        ):
             # Gather available tool names so the classifier can consider them
             available_tools: list[str] | None = None
             if self.tool_gateway and self.tool_gateway.registry:
@@ -282,7 +298,10 @@ class ConversationAgent:
             classification = await self.intent_classifier.classify(
                 goal, available_tools=available_tools,
             )
-            if classification.intent == IntentType.DIRECT_ANSWER:
+            if (
+                classification.intent == IntentType.DIRECT_ANSWER
+                and classification.confidence >= _DIRECT_ANSWER_CONFIDENCE_THRESHOLD
+            ):
                 async for event in self._direct_answer(goal):
                     yield event
                 return
@@ -463,13 +482,19 @@ class ConversationAgent:
             else:
                 # Normal: try streaming, fall back to generate
                 try:
+                    import inspect as _inspect
+
                     from arcana.runtime.stream_accumulator import StreamAccumulator
 
                     acc = StreamAccumulator(model=config.model_id)
 
-                    async for chunk in self.gateway.stream(
+                    stream_source = self.gateway.stream(
                         request=request, config=config, trace_ctx=trace_ctx,
-                    ):
+                    )
+                    if _inspect.isawaitable(stream_source):
+                        stream_source = await stream_source
+
+                    async for chunk in stream_source:
                         acc.feed(chunk)
                         if chunk.type == "text_delta" and chunk.text:
                             yield StreamEvent(
@@ -1630,17 +1655,112 @@ class ConversationAgent:
 
         turn_step_id = getattr(self, "_current_turn_step_id", None)
         prev_turn_step_id = getattr(self, "_prev_turn_step_id", None)
+        metadata = self._turn_trace_metadata(facts, assessment, state)
         self.trace_writer.write(TraceEvent(
             run_id=state.run_id,
             step_id=turn_step_id or str(uuid4()),
             parent_step_id=prev_turn_step_id,
             event_type=EventType.TURN,
-            metadata={
+            metadata=metadata,
+        ))
+
+    def _turn_trace_metadata(
+        self,
+        facts: TurnFacts,
+        assessment: TurnAssessment,
+        state: AgentState,
+    ) -> dict[str, Any]:
+        """Build privacy-aware TURN metadata.
+
+        TURN events are audit evidence and may be retained or disclosed outside
+        the original debugging context. Default traces therefore keep structure,
+        digests, lengths, and runtime verdicts while omitting raw prose and
+        tool arguments. Raw content is available only through the explicit
+        ``RuntimeConfig.trace_include_turn_content`` / ``dev_mode`` opt-in.
+        """
+        if self._trace_include_turn_content:
+            return {
                 "step": state.current_step,
                 "facts": facts.model_dump(),
                 "assessment": assessment.model_dump(),
+                "trace_privacy": {
+                    "turn_content": "raw",
+                    "contains_raw_content": True,
+                    "reason": "trace_include_turn_content_enabled",
+                },
+            }
+
+        return {
+            "step": state.current_step,
+            "facts": self._minimized_turn_facts(facts),
+            "assessment": self._minimized_turn_assessment(assessment),
+            "trace_privacy": {
+                "turn_content": "minimized",
+                "contains_raw_content": False,
+                "omitted_fields": [
+                    "facts.assistant_text",
+                    "facts.thinking",
+                    "facts.tool_calls.arguments",
+                    "facts.provider_metadata",
+                    "assessment.answer",
+                ],
             },
-        ))
+        }
+
+    @staticmethod
+    def _digest_text(value: str | None) -> str | None:
+        return canonical_hash(value) if value else None
+
+    @classmethod
+    def _minimized_turn_facts(cls, facts: TurnFacts) -> dict[str, Any]:
+        """Return TurnFacts with raw text/arguments replaced by evidence digests."""
+        assistant_text = facts.assistant_text or ""
+        thinking = facts.thinking or ""
+        return {
+            "assistant_text": None,
+            "assistant_text_digest": cls._digest_text(assistant_text),
+            "assistant_text_chars": len(assistant_text),
+            "tool_calls": [
+                {
+                    "id": tc.id,
+                    "name": tc.name,
+                    "arguments": None,
+                    "arguments_digest": cls._digest_text(tc.arguments),
+                    "arguments_chars": len(tc.arguments or ""),
+                }
+                for tc in facts.tool_calls
+            ],
+            "usage": facts.usage.model_dump() if facts.usage else None,
+            "finish_reason": facts.finish_reason,
+            "thinking": None,
+            "thinking_digest": cls._digest_text(thinking),
+            "thinking_chars": len(thinking),
+            "provider_metadata": None,
+            "provider_metadata_keys": sorted(facts.provider_metadata.keys()),
+            "provider_metadata_digest": (
+                canonical_hash(facts.provider_metadata)
+                if facts.provider_metadata
+                else None
+            ),
+        }
+
+    @classmethod
+    def _minimized_turn_assessment(
+        cls,
+        assessment: TurnAssessment,
+    ) -> dict[str, Any]:
+        """Return TurnAssessment without the raw final answer."""
+        answer = assessment.answer or ""
+        return {
+            "completed": assessment.completed,
+            "failed": assessment.failed,
+            "needs_clarification": assessment.needs_clarification,
+            "answer": None,
+            "answer_digest": cls._digest_text(answer),
+            "answer_chars": len(answer),
+            "completion_reason": assessment.completion_reason,
+            "confidence": assessment.confidence,
+        }
 
     def _emit_context_decision_event(self, state: AgentState) -> None:
         """Emit the CONTEXT_DECISION trace event with full structured evidence.
@@ -1833,5 +1953,3 @@ class ConversationAgent:
             run_id=run_id,
             content=answer,
         )
-
-

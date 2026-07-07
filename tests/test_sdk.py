@@ -1,6 +1,8 @@
 """Tests for SDK public API: @tool, Tool, run(), _FunctionToolProvider."""
 
 import inspect
+from enum import Enum
+from typing import Literal
 
 import pytest
 
@@ -135,6 +137,31 @@ class TestSignatureToJsonSchema:
         schema = _signature_to_json_schema(inspect.signature(f))
         assert schema["properties"]["items"]["type"] == "array"
         assert schema["properties"]["data"]["type"] == "object"
+
+    def test_common_generic_types(self):
+        def f(tags: list[str], counts: dict[str, int], mode: Literal["fast", "safe"]):
+            pass
+
+        schema = _signature_to_json_schema(inspect.signature(f))
+        props = schema["properties"]
+        assert props["tags"]["type"] == "array"
+        assert props["tags"]["items"]["type"] == "string"
+        assert props["counts"]["type"] == "object"
+        assert props["counts"]["additionalProperties"]["type"] == "integer"
+        assert props["mode"]["type"] == "string"
+        assert props["mode"]["enum"] == ["fast", "safe"]
+
+    def test_enum_type(self):
+        class Mode(Enum):
+            FAST = "fast"
+            SAFE = "safe"
+
+        def f(mode: Mode):
+            pass
+
+        schema = _signature_to_json_schema(inspect.signature(f))
+        assert schema["properties"]["mode"]["type"] == "string"
+        assert schema["properties"]["mode"]["enum"] == ["fast", "safe"]
 
     def test_optional_params(self):
         def f(required: str, optional: str = "default"):

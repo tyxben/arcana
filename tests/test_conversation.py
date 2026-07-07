@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from arcana.contracts.intent import IntentClassification, IntentType
 from arcana.contracts.llm import LLMResponse, ModelConfig, StreamChunk, TokenUsage, ToolCallRequest
 from arcana.contracts.state import AgentState
 from arcana.contracts.turn import TurnAssessment, TurnFacts, TurnOutcome
@@ -801,7 +802,80 @@ class TestStreamingLLMChunks:
 
 
 # =========================================================================
-# 4. LazyToolRegistry integration tests
+# 4. Intent routing controls
+# =========================================================================
+
+
+@needs_conversation
+class TestConversationIntentRouting:
+    """V2 routing fast path should be explicit and confidence-gated."""
+
+    @staticmethod
+    def _streaming_gateway(text: str = "Loop response") -> MagicMock:
+        gateway = MagicMock()
+
+        async def mock_stream(request, config, trace_ctx=None):
+            yield StreamChunk(type="text_delta", text=text)
+            yield StreamChunk(
+                type="done",
+                usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                metadata={"finish_reason": "stop", "model": "mock-model"},
+            )
+
+        gateway.stream = mock_stream
+        gateway.generate = AsyncMock(side_effect=AssertionError(
+            "low-confidence routing should not use the direct-answer fast path"
+        ))
+        gateway.default_provider = "mock"
+        gateway.get = MagicMock(return_value=None)
+        return gateway
+
+    @pytest.mark.asyncio
+    async def test_low_confidence_direct_answer_stays_in_loop(self) -> None:
+        classifier = MagicMock()
+        classifier.classify = AsyncMock(return_value=IntentClassification(
+            intent=IntentType.DIRECT_ANSWER,
+            confidence=0.5,
+            reasoning="direct-looking but tools may matter",
+        ))
+        agent = ConversationAgent(
+            gateway=self._streaming_gateway(),
+            model_config=ModelConfig(provider="mock", model_id="mock-model"),
+            intent_classifier=classifier,
+            max_turns=1,
+        )
+
+        state = await agent.run("What is the weather?")
+
+        classifier.classify.assert_called_once()
+        assert state.status.value == "completed"
+        assert state.working_memory["answer"] == "Loop response"
+
+    @pytest.mark.asyncio
+    async def test_auto_route_false_skips_classifier(self) -> None:
+        classifier = MagicMock()
+        classifier.classify = AsyncMock(return_value=IntentClassification(
+            intent=IntentType.DIRECT_ANSWER,
+            confidence=0.99,
+            reasoning="would fast-path if enabled",
+        ))
+        agent = ConversationAgent(
+            gateway=self._streaming_gateway("No route"),
+            model_config=ModelConfig(provider="mock", model_id="mock-model"),
+            intent_classifier=classifier,
+            auto_route=False,
+            max_turns=1,
+        )
+
+        state = await agent.run("What is 2+2?")
+
+        classifier.classify.assert_not_called()
+        assert state.status.value == "completed"
+        assert state.working_memory["answer"] == "No route"
+
+
+# =========================================================================
+# 5. LazyToolRegistry integration tests
 # =========================================================================
 
 

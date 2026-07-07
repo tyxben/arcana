@@ -266,12 +266,19 @@ class RuntimeConfig(BaseModel):
     # carry PII / secrets and bloat trace files. Opt in for deep replay.
     trace_include_prompt_snapshots: bool = False
 
+    # When True, TURN trace events include raw assistant text, thinking text,
+    # tool-call arguments, and final answers. Off by default: ordinary traces
+    # are evidence-shaped (digests + structure) without retaining user/model
+    # prose. Enable only for controlled debugging or legally approved capture.
+    trace_include_turn_content: bool = False
+
     # Developer mode — a single switch for a "trace-first" debug loop.
-    # When True, implies ``trace_include_prompt_snapshots=True`` so
-    # ``arcana trace explain`` can reconstruct the full turn offline.
-    # Off by default because prompts may carry PII / secrets and snapshots
-    # inflate trace size. The individual flags (e.g. trace_include_prompt_snapshots)
-    # still take precedence when explicitly set True.
+    # When True, implies ``trace_include_prompt_snapshots=True`` and
+    # ``trace_include_turn_content=True`` so ``arcana trace explain`` can
+    # reconstruct the full turn offline. Off by default because prompts,
+    # responses, thinking, and tool arguments may carry PII / secrets and
+    # inflate trace size. The individual flags still take precedence when
+    # explicitly set True.
     dev_mode: bool = False
 
     def model_post_init(self, __context: Any) -> None:  # noqa: ARG002
@@ -279,6 +286,8 @@ class RuntimeConfig(BaseModel):
         # It only upgrades False → True, never downgrades an explicit True.
         if self.dev_mode and not self.trace_include_prompt_snapshots:
             object.__setattr__(self, "trace_include_prompt_snapshots", True)
+        if self.dev_mode and not self.trace_include_turn_content:
+            object.__setattr__(self, "trace_include_turn_content", True)
 
     # Cognitive primitives (v0.7.0). List of primitive names to expose as
     # intercepted tools. Accepted values: "recall", "pin". When empty
@@ -459,6 +468,7 @@ class Runtime:
         budget: Budget | None = None,
         tools: list[Callable] | None = None,  # type: ignore[type-arg]
         skills: list[str] | None = None,
+        auto_route: bool = True,
         response_format: type[BaseModel] | None = None,
         images: list[str] | None = None,
         input_handler: Callable | None = None,  # type: ignore[type-arg]
@@ -479,6 +489,9 @@ class Runtime:
             tools: Additional tools for this run only
             skills: Optional skill names to force into this run's working set
                 when those skills exist in ``RuntimeConfig.skill_paths``.
+            auto_route: Enable intent-routing fast paths. When False, the
+                conversation engine skips classifier-based direct-answer
+                routing and enters the normal turn loop.
             response_format: Pydantic model class for structured output.
                 When provided, the LLM response is parsed and validated
                 against this model. ``result.output`` will be an instance
@@ -544,6 +557,7 @@ class Runtime:
             budget=budget,
             extra_tools=tools,
             skill_names=skills,
+            auto_route=auto_route,
             memory_context=memory_context,
             response_format=response_format,
             images=images,
@@ -603,6 +617,7 @@ class Runtime:
         system: str | None = None,
         provider: str | None = None,
         model: str | None = None,
+        auto_route: bool = True,
     ) -> AsyncGenerator[StreamEvent, None]:
         """Stream agent execution events.
 
@@ -640,7 +655,7 @@ class Runtime:
             model_config = ModelConfig(provider=resolved_provider, model_id=resolved_model)
         else:
             model_config = self._resolve_model_config()
-        classifier = RuleBasedClassifier()
+        classifier = RuleBasedClassifier() if auto_route else None
 
         agent_kwargs: dict[str, Any] = {
             "gateway": self._gateway,
@@ -649,8 +664,10 @@ class Runtime:
             "budget_tracker": self._create_budget_tracker(),
             "trace_writer": self._trace_writer,
             "intent_classifier": classifier,
+            "auto_route": auto_route,
             "max_turns": max_turns or self._config.max_turns,
             "trace_include_prompt_snapshots": self._config.trace_include_prompt_snapshots,
+            "trace_include_turn_content": self._config.trace_include_turn_content,
             "cognitive_primitives": list(self._config.cognitive_primitives),
             "pin_budget_fraction": self._config.pin_budget_fraction,
             "tool_calling_hint": self._config.tool_calling_hint,
@@ -1551,6 +1568,7 @@ class Runtime:
         budget: Budget | None = None,
         extra_tools: list[Callable] | None = None,  # type: ignore[type-arg]
         skill_names: list[str] | None = None,
+        auto_route: bool = True,
         memory_context: str = "",
         response_format: type[BaseModel] | None = None,
         images: list[str] | None = None,
@@ -1568,6 +1586,7 @@ class Runtime:
             budget=budget or self._budget_policy,
             extra_tools=extra_tools,
             skill_names=skill_names,
+            auto_route=auto_route,
             memory_context=memory_context,
             response_format=response_format,
             images=images,
@@ -1633,6 +1652,7 @@ class Session:
         budget: Budget | None = None,
         extra_tools: list[Callable] | None = None,  # type: ignore[type-arg]
         skill_names: list[str] | None = None,
+        auto_route: bool = True,
         memory_context: str = "",
         response_format: type[BaseModel] | None = None,
         images: list[str] | None = None,
@@ -1648,6 +1668,7 @@ class Session:
         self._budget_config = budget or Budget()
         self._extra_tools = extra_tools
         self._skill_names = list(skill_names or [])
+        self._auto_route = auto_route
         self._memory_context = memory_context
         self._response_format = response_format
         self._images = images
@@ -1699,7 +1720,7 @@ class Session:
             from arcana.runtime.conversation import ConversationAgent
             from arcana.sdk import build_content_blocks
 
-            classifier = RuleBasedClassifier()
+            classifier = RuleBasedClassifier() if self._auto_route else None
 
             # Build kwargs; pass memory_context through to WorkingSetBuilder
             agent_kwargs: dict[str, Any] = {
@@ -1709,8 +1730,10 @@ class Session:
                 "budget_tracker": self.budget,
                 "trace_writer": self._runtime._trace_writer,
                 "intent_classifier": classifier,
+                "auto_route": self._auto_route,
                 "max_turns": self._max_turns,
                 "trace_include_prompt_snapshots": self._runtime._config.trace_include_prompt_snapshots,
+                "trace_include_turn_content": self._runtime._config.trace_include_turn_content,
                 "cognitive_primitives": list(self._runtime._config.cognitive_primitives),
                 "pin_budget_fraction": self._runtime._config.pin_budget_fraction,
                 "tool_calling_hint": self._runtime._config.tool_calling_hint,
@@ -1757,6 +1780,7 @@ class Session:
         else:
             # V1: Agent + AdaptivePolicy
             from arcana.contracts.runtime import RuntimeConfig as V1Config
+            from arcana.routing.classifier import RuleBasedClassifier
             from arcana.runtime.agent import Agent
             from arcana.runtime.policies.adaptive import AdaptivePolicy
             from arcana.runtime.reducers.default import DefaultReducer
@@ -1769,6 +1793,8 @@ class Session:
                 tool_gateway=tool_gateway,
                 budget_tracker=self.budget,
                 trace_writer=self._runtime._trace_writer,
+                intent_classifier=RuleBasedClassifier() if self._auto_route else None,
+                auto_route=self._auto_route,
             )
             self.state = await v1_agent.run(goal)
 
@@ -2264,6 +2290,7 @@ class ChatSession:
             "initial_messages": list(self._messages),  # Copy
             "input_handler": self._input_handler,
             "trace_include_prompt_snapshots": self._runtime._config.trace_include_prompt_snapshots,
+            "trace_include_turn_content": self._runtime._config.trace_include_turn_content,
             "cognitive_primitives": list(self._resolve_cognitive_primitives()),
             "pin_budget_fraction": self._runtime._config.pin_budget_fraction,
             "tool_calling_hint": self._runtime._config.tool_calling_hint,

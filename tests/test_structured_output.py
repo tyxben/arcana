@@ -241,6 +241,7 @@ class TestSDKRunWithResponseFormat:
             mock_run.assert_called_once()
             call_kwargs = mock_run.call_args[1]
             assert call_kwargs["response_format"] is Person
+            assert call_kwargs["auto_route"] is True
 
     @pytest.mark.asyncio
     async def test_run_without_response_format_unchanged(self) -> None:
@@ -274,6 +275,37 @@ class TestSDKRunWithResponseFormat:
             # Verify response_format defaults to None
             call_kwargs = mock_run.call_args[1]
             assert call_kwargs["response_format"] is None
+
+    @pytest.mark.asyncio
+    async def test_run_passes_auto_route_false(self) -> None:
+        """arcana.run(auto_route=False) should pass the flag to Runtime.run()."""
+        from arcana.runtime_core import RunResult as RuntimeRunResult
+
+        mock_runtime_result = RuntimeRunResult(
+            output="loop result",
+            success=True,
+            steps=1,
+            tokens_used=50,
+            cost_usd=0.0005,
+            run_id="test-run-auto-route",
+        )
+
+        with patch("arcana.runtime_core.Runtime.run", new_callable=AsyncMock) as mock_run, \
+             patch("arcana.runtime_core.Runtime.__init__", return_value=None):
+            mock_run.return_value = mock_runtime_result
+
+            import arcana.sdk as sdk
+
+            result = await sdk.run(
+                "Use the normal loop",
+                provider="openai",
+                api_key="sk-test",
+                auto_route=False,
+            )
+
+            assert result.success is True
+            call_kwargs = mock_run.call_args[1]
+            assert call_kwargs["auto_route"] is False
 
 
 # =========================================================================
@@ -320,6 +352,7 @@ class TestRuntimeRunWithResponseFormat:
             mock_create_session.assert_called_once()
             call_kwargs = mock_create_session.call_args[1]
             assert call_kwargs["response_format"] is Person
+            assert call_kwargs["auto_route"] is True
 
             assert result.success is True
             assert isinstance(result.output, Person)
@@ -356,6 +389,38 @@ class TestRuntimeRunWithResponseFormat:
             call_kwargs = mock_create_session.call_args[1]
             assert call_kwargs.get("response_format") is None
             assert result.output == "plain text"
+
+    @pytest.mark.asyncio
+    async def test_runtime_run_passes_auto_route_false(self) -> None:
+        """Runtime.run(auto_route=False) should pass through to Session."""
+        from arcana.runtime_core import RunResult, Runtime, Session, _EventBus
+
+        with patch.object(Runtime, "_create_session") as mock_create_session, \
+             patch.object(Runtime, "__init__", return_value=None):
+
+            mock_session = MagicMock(spec=Session)
+            mock_session.run = AsyncMock(return_value=RunResult(
+                output="plain text",
+                success=True,
+                run_id="test-run-auto-route-runtime",
+            ))
+            mock_create_session.return_value = mock_session
+
+            rt = Runtime.__new__(Runtime)
+            rt._mcp_configs = []
+            rt._mcp_client = None
+            rt._tool_registry = None
+            rt._memory_store = None
+            import asyncio as _asyncio
+            rt._total_tokens_used = 0
+            rt._total_cost_usd = 0.0
+            rt._totals_lock = _asyncio.Lock()
+            rt._events = _EventBus()
+
+            await rt.run("Just a question", auto_route=False)
+
+            call_kwargs = mock_create_session.call_args[1]
+            assert call_kwargs["auto_route"] is False
 
 
 # =========================================================================
