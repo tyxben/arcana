@@ -13,12 +13,13 @@ if [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 
-# Update version in pyproject.toml
+# Update versions
 sed -i '' "s/^version = \".*\"/version = \"${VERSION}\"/" pyproject.toml
-echo "Updated pyproject.toml to version ${VERSION}"
+sed -i '' "s/^__version__ = \".*\"/__version__ = \"${VERSION}\"/" src/arcana/__init__.py
+echo "Updated pyproject.toml and src/arcana/__init__.py to version ${VERSION}"
 
 # Commit, tag, push
-git add pyproject.toml
+git add pyproject.toml src/arcana/__init__.py
 git commit -m "release: v${VERSION}"
 git tag "${TAG}"
 git push origin main "${TAG}"

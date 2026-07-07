@@ -4,6 +4,40 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-07-07
+
+### Added
+
+- `RuntimeConfig.trace_include_turn_content` adds an explicit opt-in for
+  storing raw V2 turn content in trace events. The default is `False`.
+- `arcana.run(..., auto_route=...)` and `Runtime.run(..., auto_route=...)`
+  now carry the routing choice all the way into the V2 conversation engine.
+- `@arcana.tool` schema inference now handles more Python typing shapes,
+  including common generics, `Literal`, `Enum`, and Pydantic model arguments.
+
+### Changed
+
+- V2 `turn` trace events minimize raw content by default. Assistant text,
+  thinking, tool arguments, final answers, and provider metadata are omitted
+  unless raw turn capture is explicitly enabled; traces keep length metadata
+  and stable SHA-256 digests for audit correlation.
+- `dev_mode=True` now enables both prompt snapshots and raw turn-content
+  capture, making the privacy boundary explicit for local debugging.
+- V2 direct-answer routing now requires a confidence threshold before taking
+  the direct path, reducing accidental bypass of the conversation engine.
+
+### Migration
+
+- Production users should leave `trace_include_turn_content=False` unless
+  they have a controlled retention, privacy, and legal-discovery policy for
+  raw agent transcripts.
+- Trace consumers that previously read raw fields from
+  `turn.metadata["facts"]` or `turn.metadata["assessment"]` should handle
+  minimized fields as nullable and use the accompanying digest fields when
+  correlating evidence.
+- To restore the old raw-turn capture behavior for a controlled run, set
+  `RuntimeConfig(trace_include_turn_content=True)` or run with `dev_mode=True`.
+
 ### Removed (internal-not-stable surface)
 
 - **`arcana.multi_agent.team.TeamOrchestrator`**, **`arcana.multi_agent.team.RoleConfig`**, and **`arcana.multi_agent.message_bus.MessageBus`** are deleted. All three encoded a framework-prescribed Planner→Executor→Critic topology via the `arcana.contracts.trace.AgentRole` enum, which Constitution Amendment 3 (v3.4, 2026-05-03) names as a Principle 8 violation under the multi-agent OS framing.
