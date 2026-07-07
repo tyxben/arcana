@@ -25,8 +25,9 @@ import inspect
 import mimetypes
 import os
 from collections.abc import Callable
+from enum import Enum
 from types import UnionType
-from typing import Any, Union, get_args, get_origin, get_type_hints
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from pydantic import BaseModel
 
@@ -162,15 +163,6 @@ def _signature_to_json_schema(
     properties: dict[str, Any] = {}
     required: list[str] = []
 
-    type_map: dict[type, str] = {
-        str: "string",
-        int: "integer",
-        float: "number",
-        bool: "boolean",
-        list: "array",
-        dict: "object",
-    }
-
     # Resolve PEP-563 string annotations to real types when we have the func.
     resolved_hints: dict[str, Any] = {}
     if func is not None:
@@ -186,9 +178,7 @@ def _signature_to_json_schema(
             continue
 
         annotation = resolved_hints.get(param_name, param.annotation)
-        annotation = _strip_optional(annotation)
-        json_type = type_map.get(annotation, "string")
-        properties[param_name] = {"type": json_type}
+        properties[param_name] = _annotation_to_json_schema(annotation)
 
         if param.default is inspect.Parameter.empty:
             required.append(param_name)
@@ -201,6 +191,86 @@ def _signature_to_json_schema(
         schema["required"] = required
 
     return schema
+
+
+def _annotation_to_json_schema(annotation: Any) -> dict[str, Any]:
+    """Convert a Python type annotation into a small JSON Schema fragment.
+
+    The decorator intentionally remains lightweight, but common tool argument
+    shapes should not collapse to ``{"type": "string"}`` when Python gives us
+    enough type information to do better.
+    """
+    if annotation is inspect.Parameter.empty:
+        return {"type": "string"}
+
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+
+    if origin is Union or origin is UnionType:
+        non_none = [arg for arg in args if arg is not type(None)]
+        if len(non_none) == 1:
+            optional_schema = _annotation_to_json_schema(non_none[0])
+            if len(non_none) != len(args):
+                optional_schema = {**optional_schema, "nullable": True}
+            return optional_schema
+        return {"anyOf": [_annotation_to_json_schema(arg) for arg in args]}
+
+    if origin is list or annotation is list:
+        array_schema: dict[str, Any] = {"type": "array"}
+        if args:
+            array_schema["items"] = _annotation_to_json_schema(args[0])
+        return array_schema
+
+    if origin is dict or annotation is dict:
+        object_schema: dict[str, Any] = {"type": "object"}
+        if len(args) == 2:
+            object_schema["additionalProperties"] = _annotation_to_json_schema(args[1])
+        return object_schema
+
+    if origin is Literal:
+        values = list(args)
+        literal_schema: dict[str, Any] = {"enum": values}
+        json_type = _json_type_for_values(values)
+        if json_type:
+            literal_schema["type"] = json_type
+        return literal_schema
+
+    if isinstance(annotation, type) and issubclass(annotation, Enum):
+        values = [member.value for member in annotation]
+        enum_schema: dict[str, Any] = {"enum": values}
+        json_type = _json_type_for_values(values)
+        if json_type:
+            enum_schema["type"] = json_type
+        return enum_schema
+
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation.model_json_schema()
+
+    type_map: dict[type, str] = {
+        str: "string",
+        int: "integer",
+        float: "number",
+        bool: "boolean",
+        list: "array",
+        dict: "object",
+        type(None): "null",
+    }
+    return {"type": type_map.get(annotation, "string")}
+
+
+def _json_type_for_values(values: list[Any]) -> str | None:
+    """Return a JSON Schema scalar type when enum values share one."""
+    if not values:
+        return None
+    if all(isinstance(v, bool) for v in values):
+        return "boolean"
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in values):
+        return "integer"
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+        return "number"
+    if all(isinstance(v, str) for v in values):
+        return "string"
+    return None
 
 
 def _strip_optional(annotation: Any) -> Any:
@@ -411,6 +481,7 @@ async def run(
         goal,
         engine=engine,
         max_turns=max_turns,
+        auto_route=auto_route,
         images=images,
         response_format=response_format,
         input_handler=input_handler,

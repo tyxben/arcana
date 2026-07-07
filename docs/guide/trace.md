@@ -2,8 +2,16 @@
 
 Every Arcana run writes a JSONL trace file to `./traces/<run_id>.jsonl`.
 Unlike a log, a trace is structured evidence: each LLM turn carries its
-own context decision, prompt snapshot (opt-in), assistant output,
-tool-call outcomes, and runtime verdict, joined by explicit causal links.
+own context decision, prompt snapshot (opt-in), assistant-output digest
+by default, tool-call outcomes, and runtime verdict, joined by explicit
+causal links.
+
+Treat trace files as records that may outlive the debugging session. They
+can become audit, compliance, discovery, or legal evidence. Arcana therefore
+defaults to evidence-shaped, content-minimized trace events: structure,
+timestamps, causal links, token/cost usage, tool names, and cryptographic
+digests are retained, while raw prompts, assistant prose, thinking text,
+tool arguments, and final answers require explicit opt-in.
 
 This page shows the debug loop: one question → one command.
 
@@ -22,7 +30,8 @@ directory, and `--json` (on `explain` / `flow`) to pipe into tooling.
 ## Turn on dev mode
 
 During development, turn on full capture — the trace records the exact
-prompt sent to each LLM call so `explain` can replay offline:
+prompt sent to each LLM call and raw turn content so `explain` can replay
+offline:
 
 ```python
 runtime = arcana.Runtime(
@@ -34,8 +43,27 @@ runtime = arcana.Runtime(
 ```
 
 `dev_mode` is `False` by default because prompt snapshots can contain
-PII / secrets and inflate trace files. Leave it off in production; rely
-on `trace_include_prompt_snapshots=True` only where legal & safe.
+PII / secrets and inflate trace files. It also enables raw turn content
+capture. Leave it off in production; rely on
+`trace_include_prompt_snapshots=True` and
+`trace_include_turn_content=True` only where legal & safe.
+
+For production, keep the defaults:
+
+```python
+runtime = arcana.Runtime(
+    providers={"deepseek": "sk-xxx"},
+    trace=True,
+    config=arcana.RuntimeConfig(
+        trace_include_prompt_snapshots=False,
+        trace_include_turn_content=False,
+    ),
+)
+```
+
+With those defaults, `TURN` events retain digests and lengths for assistant
+text, thinking text, tool-call arguments, provider metadata, and final
+answers, but not the raw content itself.
 
 ## `arcana trace explain` — the full story of one turn
 
@@ -53,8 +81,8 @@ Inputs
     [-1] tool: {"temp_c": 18, "condition": "cloudy"}
 
 LLM output
-  thinking: The tool returned valid weather data, I can summarize now
-  text: It's 18°C and cloudy in Tokyo.
+  thinking: <content minimized; digest available>
+  text: <content minimized; digest available>
   tool_calls: 0
 
 Tool results (0)
@@ -69,8 +97,10 @@ Everything you need to judge that single turn is in one place: the
 inputs (curated messages + context decision), the raw LLM output, tool
 outcomes, and the runtime's verdict. No chasing through a log.
 
-Without `dev_mode=True`, the "prompt: ..." preview falls back to a hint
-— `explain` still works, it just doesn't have the raw prompt text.
+Without `dev_mode=True`, the "prompt: ..." preview falls back to a hint,
+and TURN text fields show only minimized evidence. `explain` still works;
+it just does not have raw prompt/output text unless the relevant opt-in flags
+were enabled.
 
 ## `arcana trace flow` — the causal spine
 

@@ -44,15 +44,18 @@ class TestDevMode:
         c = RuntimeConfig(dev_mode=True)
         assert c.dev_mode is True
         assert c.trace_include_prompt_snapshots is True
+        assert c.trace_include_turn_content is True
 
     def test_explicit_snapshot_preserved_when_dev_off(self) -> None:
         c = RuntimeConfig(trace_include_prompt_snapshots=True)
         assert c.trace_include_prompt_snapshots is True
+        assert c.trace_include_turn_content is False
         assert c.dev_mode is False
 
     def test_both_true_stays_true(self) -> None:
         c = RuntimeConfig(dev_mode=True, trace_include_prompt_snapshots=True)
         assert c.trace_include_prompt_snapshots is True
+        assert c.trace_include_turn_content is True
 
 
 # ---------------------------------------------------------------------------
@@ -414,7 +417,13 @@ class TestConversationAgentWiring:
     ``_emit_prompt_snapshot_event`` honor ``_current_turn_step_id``.
     """
 
-    def _make_agent(self, tmp_path, *, snapshots: bool = False):
+    def _make_agent(
+        self,
+        tmp_path,
+        *,
+        snapshots: bool = False,
+        turn_content: bool = False,
+    ):
         from arcana.contracts.turn import TurnAssessment, TurnFacts
         from arcana.gateway.registry import ModelGatewayRegistry
         from arcana.runtime.conversation import ConversationAgent
@@ -425,6 +434,7 @@ class TestConversationAgentWiring:
             gateway=gw,
             trace_writer=writer,
             trace_include_prompt_snapshots=snapshots,
+            trace_include_turn_content=turn_content,
         )
         return agent, writer, TurnFacts, TurnAssessment
 
@@ -447,6 +457,78 @@ class TestConversationAgentWiring:
         assert len(turn_events) == 1
         assert turn_events[0].step_id == "T1"
         assert turn_events[0].parent_step_id == "T0"
+        assert turn_events[0].metadata["trace_privacy"]["turn_content"] == "minimized"
+
+    def test_trace_turn_minimizes_raw_content_by_default(self, tmp_path) -> None:
+        from arcana.contracts.llm import ToolCallRequest
+        from arcana.contracts.state import AgentState
+
+        agent, writer, TurnFacts, TurnAssessment = self._make_agent(tmp_path)
+        state = AgentState(run_id="r-min", goal="g", max_steps=5)
+        agent._trace_turn(
+            TurnFacts(
+                assistant_text="sensitive answer",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="tc1",
+                        name="lookup",
+                        arguments='{"email": "person@example.com"}',
+                    )
+                ],
+                thinking="private chain of thought",
+            ),
+            TurnAssessment(completed=True, answer="sensitive answer"),
+            state,
+        )
+
+        event = TraceReader(trace_dir=tmp_path).read_events("r-min")[0]
+        facts = event.metadata["facts"]
+        assessment = event.metadata["assessment"]
+        assert facts["assistant_text"] is None
+        assert facts["assistant_text_digest"]
+        assert facts["thinking"] is None
+        assert facts["tool_calls"][0]["arguments"] is None
+        assert facts["tool_calls"][0]["arguments_digest"]
+        assert assessment["answer"] is None
+        assert assessment["answer_digest"]
+        dumped = json.dumps(event.metadata, ensure_ascii=False)
+        assert "person@example.com" not in dumped
+        assert "sensitive answer" not in dumped
+        assert "private chain of thought" not in dumped
+
+    def test_trace_turn_raw_content_requires_opt_in(self, tmp_path) -> None:
+        from arcana.contracts.llm import ToolCallRequest
+        from arcana.contracts.state import AgentState
+
+        agent, writer, TurnFacts, TurnAssessment = self._make_agent(
+            tmp_path,
+            turn_content=True,
+        )
+        state = AgentState(run_id="r-raw", goal="g", max_steps=5)
+        agent._trace_turn(
+            TurnFacts(
+                assistant_text="raw answer",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="tc1",
+                        name="lookup",
+                        arguments='{"email": "person@example.com"}',
+                    )
+                ],
+                thinking="raw thinking",
+            ),
+            TurnAssessment(completed=True, answer="raw answer"),
+            state,
+        )
+
+        event = TraceReader(trace_dir=tmp_path).read_events("r-raw")[0]
+        assert event.metadata["trace_privacy"]["turn_content"] == "raw"
+        assert event.metadata["facts"]["assistant_text"] == "raw answer"
+        assert event.metadata["facts"]["thinking"] == "raw thinking"
+        assert event.metadata["facts"]["tool_calls"][0]["arguments"] == (
+            '{"email": "person@example.com"}'
+        )
+        assert event.metadata["assessment"]["answer"] == "raw answer"
 
     def test_context_decision_parents_to_current_turn(self, tmp_path) -> None:
         from arcana.contracts.context import ContextDecision

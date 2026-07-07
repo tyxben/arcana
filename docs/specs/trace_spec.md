@@ -11,8 +11,12 @@ The Trace system provides auditable, reproducible event logging for all Agent op
 
 1. **Auditability**: Every action must be traceable
 2. **Reproducibility**: Traces enable replay of execution
-3. **Minimal overhead**: Logging should not impact performance
-4. **Schema consistency**: All events follow strict schemas
+3. **Content minimization by default**: Traces may become compliance,
+   discovery, or legal evidence. Default events retain structure, causal
+   links, usage, and digests without retaining raw prompts, assistant prose,
+   thinking text, tool arguments, or final answers.
+4. **Minimal overhead**: Logging should not impact performance
+5. **Schema consistency**: All events follow strict schemas
 
 ## Event Schema
 
@@ -64,6 +68,33 @@ class TraceEvent:
 | `checkpoint` | State checkpoint for resume |
 | `plan` | Plan generation/update |
 | `verify` | Verification step |
+
+### Privacy Metadata
+
+Every `turn` event includes `metadata["trace_privacy"]`:
+
+```json
+{
+  "turn_content": "minimized",
+  "contains_raw_content": false,
+  "omitted_fields": [
+    "facts.assistant_text",
+    "facts.thinking",
+    "facts.tool_calls.arguments",
+    "facts.provider_metadata",
+    "assessment.answer"
+  ]
+}
+```
+
+When `RuntimeConfig(trace_include_turn_content=True)` or
+`RuntimeConfig(dev_mode=True)` is enabled, the same field records
+`"turn_content": "raw"` and the `turn` event includes raw turn facts and
+assessment. This is intended for controlled debugging or legally approved
+capture only.
+
+Prompt snapshots remain a separate opt-in through
+`RuntimeConfig(trace_include_prompt_snapshots=True)` or `dev_mode=True`.
 
 ### Stop Reasons
 
@@ -159,3 +190,6 @@ summary = reader.get_summary(run_id)
 3. **Include budget snapshots** for cost tracking
 4. **Set stop_reason** when execution ends
 5. **Use step_id** to group related events
+6. **Keep raw content off in production** unless your retention, consent,
+   and disclosure process explicitly allows it
+7. **Use digests for evidence correlation** when raw content is not needed
