@@ -121,7 +121,7 @@ runtime = arcana.Runtime(
 |---|---|---|---|
 | `providers` | `dict[str, str] \| None` | `None` | Map of provider name to API key (e.g., `{"deepseek": "sk-xxx"}`) |
 | `tools` | `list[Callable] \| None` | `None` | List of `@arcana.tool` decorated functions |
-| `guardrails` | `list[Callable] \| None` | `None` | Tool-call boundary guardrails. Each receives `ToolGuardrailRequest` and returns `GuardrailDecision` |
+| `guardrails` | `list[Callable \| GuardrailEntry] \| None` | `None` | Tool-call boundary guardrails. Each receives `ToolGuardrailRequest` and returns `GuardrailDecision`. Bare callable = applies to every tool; `GuardrailEntry(guardrail=fn, matcher="mcp__*")` scopes it to matching tool names (`fnmatch`-style) |
 | `mcp_servers` | `list[MCPServerConfig] \| None` | `None` | MCP server configurations for external tool sources |
 | `budget` | `Budget \| None` | `None` | Default budget policy. Uses `Budget()` defaults if `None` |
 | `trace` | `bool` | `False` | Enable JSONL trace output |
@@ -172,7 +172,7 @@ Returns an async context manager yielding a `Session`.
 | `budget` | `Budget \| None` | `None` | Override default budget |
 | `tools` | `list[Callable] \| None` | `None` | Additional tools for this session |
 
-### Lifecycle Event Hooks — `runtime.on(event, callback)`
+### Lifecycle Event Hooks — `runtime.on(event, callback, *, matcher=None)`
 
 Subscribe to observer events fired during a run. All hooks are **observers**:
 return values are ignored, hooks cannot block or rewrite the run, and a
@@ -181,6 +181,10 @@ is the tool-call guardrail (`guardrails=` above).
 
 ```python
 runtime.on("llm_response", lambda event: print(event.total_tokens, event.latency_ms))
+
+# matcher: fnmatch-style tool-name filter — only fires for tool events whose
+# tool_name matches. Events without a tool name never match.
+runtime.on("tool_start", audit_write, matcher="file_*")
 ```
 
 | Event | Payload | Fired |

@@ -495,3 +495,98 @@ class TestNewEventsFailOpen:
         async with rt.chat() as c:
             r = await c.send("hello")
         assert r.content == "answer"
+
+
+# ---------------------------------------------------------------------------
+# Runtime.on(matcher=...) tool-name filtering
+# ---------------------------------------------------------------------------
+
+
+class TestOnMatcher:
+    @pytest.mark.asyncio
+    async def test_matcher_filters_tool_events(self):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        @arcana.tool(side_effect="read")
+        async def poke(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tools=[look, poke])
+        two_calls = LLMResponse(
+            content=None,
+            tool_calls=[
+                ToolCallRequest(id="tc-1", name="look", arguments='{"x": "a"}'),
+                ToolCallRequest(id="tc-2", name="poke", arguments='{"x": "b"}'),
+            ],
+            usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            model="m",
+            finish_reason="tool_calls",
+        )
+        rt._gateway.generate = AsyncMock(side_effect=[two_calls, _text("done")])
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        matched: list[str] = []
+        all_starts: list[str] = []
+        # Chaining still works with matcher=.
+        assert rt.on(
+            "tool_start", lambda **k: matched.append(k["event"].tool_name),
+            matcher="look",
+        ) is rt
+        rt.on("tool_start", lambda **k: all_starts.append(k["event"].tool_name))
+
+        async with rt.chat() as c:
+            await c.send("use both tools")
+
+        assert matched == ["look"]  # filtered subscription saw only `look`
+        assert all_starts == ["look", "poke"]  # unfiltered saw both
+
+    @pytest.mark.asyncio
+    async def test_matcher_wildcard_and_non_tool_events(self):
+        @arcana.tool(side_effect="read")
+        async def mcp__search(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tools=[mcp__search])
+        rt._gateway.generate = AsyncMock(
+            side_effect=[_call("mcp__search", '{"x": "a"}'), _text("done")]
+        )
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        matched: list[str] = []
+        never: list[str] = []
+        rt.on("tool_start", lambda **k: matched.append(k["event"].tool_name), matcher="mcp__*")
+        # A matcher on an event without tool_name never fires.
+        rt.on("turn_start", lambda **k: never.append("fired"), matcher="mcp__*")
+
+        async with rt.chat() as c:
+            await c.send("go")
+
+        assert matched == ["mcp__search"]
+        assert never == []
+
+    @pytest.mark.asyncio
+    async def test_off_removes_matched_subscription(self):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tools=[look])
+        rt._gateway.generate = AsyncMock(
+            side_effect=[_call("look", '{"x": "a"}'), _text("done")]
+        )
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        seen: list[str] = []
+
+        def cb(**k):
+            seen.append(k["event"].tool_name)
+
+        rt.on("tool_start", cb, matcher="look")
+        rt.off("tool_start", cb)
+
+        async with rt.chat() as c:
+            await c.send("go")
+
+        assert seen == []

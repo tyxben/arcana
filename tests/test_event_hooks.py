@@ -21,7 +21,7 @@ class TestEventBus:
         bus = _EventBus()
         cb = MagicMock()
         bus.on("test", cb)
-        assert cb in bus._listeners["test"]
+        assert (cb, None) in bus._listeners["test"]
 
     def test_off_removes_callback(self) -> None:
         bus = _EventBus()
@@ -103,8 +103,8 @@ class TestRuntimeOnOff:
         cb2 = MagicMock()
         result = rt.on("run_start", cb1).on("run_end", cb2)
         assert result is rt
-        assert cb1 in rt._events._listeners["run_start"]
-        assert cb2 in rt._events._listeners["run_end"]
+        assert (cb1, None) in rt._events._listeners["run_start"]
+        assert (cb2, None) in rt._events._listeners["run_end"]
 
 
 # ---------------------------------------------------------------------------

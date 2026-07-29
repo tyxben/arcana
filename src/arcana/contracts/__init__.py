@@ -20,6 +20,7 @@ from arcana.contracts.evolution import (
 from arcana.contracts.guardrail import (
     GuardrailAction,
     GuardrailDecision,
+    GuardrailEntry,
     ToolGuardrailRequest,
 )
 from arcana.contracts.llm import (
@@ -77,6 +78,7 @@ __all__ = [
     # Guardrails
     "GuardrailAction",
     "GuardrailDecision",
+    "GuardrailEntry",
     "ToolGuardrailRequest",
     # Permission
     "PermissionAction",
