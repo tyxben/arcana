@@ -13,6 +13,12 @@ All notable changes to Arcana will be documented in this file.
   `cached_tokens`, latency, finish reason, and success/error.
   `ToolStartEvent` gained `arguments`; run-level `run_end` gained a typed
   `stats=` aggregate (`RunEndStats`: total turns/tokens/cost).
+- Guardrail matcher scoping: `GuardrailEntry(guardrail=fn, matcher="...")`
+  limits a guardrail to matching tool names (`fnmatch`-style); bare
+  callables still apply to every tool. Matcher skips never loosen
+  permission policy and are named in the `GUARDRAIL_DECISION` trace
+  (`details.skipped_guardrails`). `Runtime.on(event, cb, matcher="...")`
+  filters tool lifecycle events by the same pattern.
 
 ## [1.1.0] - 2026-07-07
 

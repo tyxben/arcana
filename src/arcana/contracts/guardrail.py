@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fnmatch
+from collections.abc import Callable
 from enum import Enum
 from typing import Any
 
@@ -80,3 +82,30 @@ class GuardrailDecision(BaseModel):
         """Whether this decision requests explicit approval before execution."""
 
         return self.action == GuardrailAction.REQUIRE_APPROVAL
+
+
+class GuardrailEntry(BaseModel):
+    """A tool-call guardrail plus an optional tool-name matcher.
+
+    The matcher narrows *which tools trigger this guardrail* (Gemini's
+    ``matcher`` idea): an ``fnmatch``-style pattern where ``*`` matches any
+    sequence and an exact name matches itself. A guardrail whose matcher
+    does not match the tool name is skipped for that call -- nothing else
+    changes. Every other boundary (permission policy, argument validation,
+    confirmation) still runs, so a matcher can never loosen policy.
+
+    A bare callable registered without a matcher keeps the historical
+    behavior: it applies to every tool call.
+    """
+
+    model_config = {"arbitrary_types_allowed": True}
+
+    guardrail: Callable[..., Any]  # (ToolGuardrailRequest) -> GuardrailDecision | None | awaitable
+    matcher: str | None = None
+
+    def matches(self, tool_name: str) -> bool:
+        """Whether this guardrail applies to the given tool name."""
+
+        if self.matcher is None:
+            return True
+        return fnmatch.fnmatchcase(tool_name, self.matcher)

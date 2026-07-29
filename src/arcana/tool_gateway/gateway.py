@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from arcana.contracts.guardrail import (
     GuardrailAction,
     GuardrailDecision,
+    GuardrailEntry,
     ToolGuardrailRequest,
 )
 from arcana.contracts.permission import (
@@ -92,7 +93,7 @@ class ToolGateway:
         granted_capabilities: set[str] | None = None,
         permission_policy: PermissionPolicy | None = None,
         confirmation_callback: Callable[[ToolCall, ToolSpec], Awaitable[bool]] | None = None,
-        guardrails: list[Callable[[ToolGuardrailRequest], Any]] | None = None,
+        guardrails: list[Callable[[ToolGuardrailRequest], Any] | GuardrailEntry] | None = None,
         backend: ExecutionBackend | None = None,
         idempotency_cache_limit: int | None = 1024,
     ) -> None:
@@ -111,7 +112,9 @@ class ToolGateway:
                 receives a ``ToolGuardrailRequest`` and returns a
                 ``GuardrailDecision`` or awaitable. Guardrails can block,
                 warn, redact arguments, or require approval; they do not
-                choose tools or alter agent strategy.
+                choose tools or alter agent strategy. A bare callable
+                applies to every tool; wrap it in ``GuardrailEntry`` with a
+                ``matcher`` pattern to scope it to matching tool names.
             backend: Execution backend for tool isolation.
                 Defaults to InProcessBackend (current behavior, zero overhead).
             idempotency_cache_limit: Maximum number of ``ToolResult`` entries
@@ -134,6 +137,13 @@ class ToolGateway:
         self.permission_policy = permission_policy
         self.confirmation_callback = confirmation_callback
         self.guardrails = list(guardrails or [])
+        # Normalized view used by _apply_guardrails: bare callables are
+        # wrapped as match-everything entries. ``guardrails`` keeps the
+        # objects as given (scoped gateways copy it through unchanged).
+        self._guardrail_entries: list[GuardrailEntry] = [
+            g if isinstance(g, GuardrailEntry) else GuardrailEntry(guardrail=g)
+            for g in self.guardrails
+        ]
         self.backend = backend or InProcessBackend()
 
         self._idempotency_cache_limit = idempotency_cache_limit
@@ -435,13 +445,24 @@ class ToolGateway:
         current_call = tool_call
         last_decision: GuardrailDecision | None = None
 
-        for guardrail in self.guardrails:
+        skipped_guardrails: list[str] = []
+        for entry in self._guardrail_entries:
+            # Matcher scoping: a non-matching guardrail is skipped for this
+            # call. This never loosens any other boundary -- permission
+            # policy, validation, and confirmation still run below. Skips are
+            # recorded on the next logged GUARDRAIL_DECISION so they are not
+            # silently invisible in the audit trail.
+            if not entry.matches(current_call.name):
+                skipped_guardrails.append(
+                    getattr(entry.guardrail, "__name__", type(entry.guardrail).__name__)
+                )
+                continue
             request = ToolGuardrailRequest.from_tool_call(
                 tool_name=current_call.name,
                 arguments=current_call.arguments,
                 spec=spec,
             )
-            raw_decision = guardrail(request)
+            raw_decision = entry.guardrail(request)
             if inspect.isawaitable(raw_decision):
                 raw_decision = await raw_decision
             if raw_decision is None:
@@ -450,7 +471,10 @@ class ToolGateway:
                 raw_decision = GuardrailDecision.model_validate(raw_decision)
             decision = raw_decision
             last_decision = decision
-            self._log_guardrail_decision(decision, request, spec, trace_ctx)
+            self._log_guardrail_decision(
+                decision, request, spec, trace_ctx,
+                skipped_guardrails=skipped_guardrails,
+            )
 
             if decision.action in (GuardrailAction.ALLOW, GuardrailAction.WARN):
                 continue
@@ -531,6 +555,8 @@ class ToolGateway:
         request: ToolGuardrailRequest,
         spec: ToolSpec,
         trace_ctx: TraceContext | None,
+        *,
+        skipped_guardrails: list[str] | None = None,
     ) -> None:
         """Write a GUARDRAIL_DECISION trace event."""
         if not self.trace_writer or trace_ctx is None:
@@ -539,6 +565,8 @@ class ToolGateway:
         details = dict(decision.details)
         details["tool_name"] = request.tool_name
         details["side_effect"] = spec.side_effect.value
+        if skipped_guardrails:
+            details["skipped_guardrails"] = list(skipped_guardrails)
         if spec.provenance is not None:
             details["provenance"] = spec.provenance.model_dump(mode="json")
         if decision.redacted_arguments is not None:

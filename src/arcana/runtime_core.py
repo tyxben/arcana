@@ -32,6 +32,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import logging
 import os
 from collections import defaultdict
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
 
 from pydantic import BaseModel, Field
 
+from arcana.contracts.guardrail import GuardrailEntry
 from arcana.contracts.lifecycle import RunEndStats
 from arcana.contracts.llm import ModelConfig
 from arcana.contracts.mcp import MCPServerConfig
@@ -98,15 +100,19 @@ class _EventBus:
     """Lightweight pub/sub for runtime events."""
 
     def __init__(self) -> None:
-        self._listeners: dict[str, list[EventCallback]] = defaultdict(list)
+        self._listeners: dict[str, list[tuple[EventCallback, str | None]]] = defaultdict(list)
 
-    def on(self, event: str, callback: EventCallback) -> None:
-        self._listeners[event].append(callback)
+    def on(
+        self, event: str, callback: EventCallback, *, matcher: str | None = None
+    ) -> None:
+        self._listeners[event].append((callback, matcher))
 
     def off(self, event: str, callback: EventCallback) -> None:
         listeners = self._listeners.get(event, [])
-        if callback in listeners:
-            listeners.remove(callback)
+        for pair in listeners:
+            if pair[0] is callback:
+                listeners.remove(pair)
+                break
 
     async def emit(self, event_name: str, **kwargs: Any) -> None:
         # ``event_name`` (not ``event``) so callers can pass a typed payload as
@@ -115,7 +121,14 @@ class _EventBus:
         # never allowed to crash the run or alter control flow. This is what
         # keeps lifecycle hooks observers rather than hidden planners
         # (Constitution v3.6).
-        for cb in self._listeners.get(event_name, []):
+        for cb, matcher in self._listeners.get(event_name, []):
+            # Optional tool-name matcher (fnmatch-style): the callback only
+            # fires for events whose payload carries a matching ``tool_name``
+            # (tool_start/tool_end). Events without a tool name never match.
+            if matcher is not None:
+                tool_name = getattr(kwargs.get("event"), "tool_name", None)
+                if tool_name is None or not fnmatch.fnmatchcase(tool_name, matcher):
+                    continue
             try:
                 result = cb(**kwargs)
                 if asyncio.iscoroutine(result):
@@ -359,7 +372,7 @@ class Runtime:
         *,
         providers: dict[str, str | dict[str, str]] | None = None,  # {"deepseek": "sk-xxx"} or {"deepseek": {"api_key": "sk-xxx", "model": "deepseek-reasoner"}}
         tools: list[Callable] | None = None,  # type: ignore[type-arg]
-        guardrails: list[Callable] | None = None,  # type: ignore[type-arg]
+        guardrails: list[Callable | GuardrailEntry] | None = None,  # type: ignore[type-arg]
         mcp_servers: list[MCPServerConfig] | None = None,
         budget: Budget | None = None,
         trace: bool = False,
@@ -444,7 +457,9 @@ class Runtime:
     # Event hooks
     # ------------------------------------------------------------------
 
-    def on(self, event: str, callback: EventCallback) -> Runtime:
+    def on(
+        self, event: str, callback: EventCallback, *, matcher: str | None = None
+    ) -> Runtime:
         """Subscribe to runtime events. Returns self for chaining.
 
         Events:
@@ -455,10 +470,16 @@ class Runtime:
             "tool_start" / "tool_end": (event: ToolStartEvent | ToolEndEvent)
             "llm_request" / "llm_response": (event: LLMRequestEvent | LLMResponseEvent)
 
+        ``matcher`` is an optional fnmatch-style tool-name pattern
+        (e.g. ``"mcp__*"``): the callback only fires for events whose
+        payload carries a matching ``tool_name`` (``tool_start`` /
+        ``tool_end``). Events without a tool name never match. Filtering
+        is observational only -- it changes no execution semantics.
+
         All hooks are observers: return values are ignored and a raising
         hook is logged and swallowed (fail open).
         """
-        self._events.on(event, callback)
+        self._events.on(event, callback, matcher=matcher)
         return self
 
     def off(self, event: str, callback: EventCallback) -> Runtime:

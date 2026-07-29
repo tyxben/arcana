@@ -208,7 +208,7 @@ class Runtime:
 |------|------|---------|-------------|
 | `providers` | `dict[str, str] \| None` | `None` | Provider name to API key mapping, e.g. `{"deepseek": "sk-xxx", "openai": "sk-proj-xxx"}`. Empty string reads from env var. |
 | `tools` | `list[Callable] \| None` | `None` | List of `@arcana.tool` decorated functions to register. |
-| `guardrails` | `list[Callable] \| None` | `None` | Tool-call boundary guardrails. Each receives `ToolGuardrailRequest` and returns `GuardrailDecision`; can block, warn, redact args, or require approval. |
+| `guardrails` | `list[Callable \| GuardrailEntry] \| None` | `None` | Tool-call boundary guardrails. Each receives `ToolGuardrailRequest` and returns `GuardrailDecision`; can block, warn, redact args, or require approval. A bare callable applies to every tool; wrap it in `GuardrailEntry(guardrail=fn, matcher="pattern")` to scope it to matching tool names (`fnmatch`-style, e.g. `"mcp__*"`, `"file_*"`, or an exact name). A skipped guardrail never bypasses permission policy or validation. |
 | `mcp_servers` | `list[MCPServerConfig] \| None` | `None` | MCP server configurations for external tool servers. |
 | `budget` | `Budget \| None` | `None` | Default budget policy. Defaults to `Budget(max_cost_usd=10.0)`. |
 | `trace` | `bool` | `False` | Enable JSONL trace logging. |

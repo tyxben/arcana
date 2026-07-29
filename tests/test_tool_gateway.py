@@ -8,6 +8,7 @@ import pytest
 from arcana.contracts.guardrail import (
     GuardrailAction,
     GuardrailDecision,
+    GuardrailEntry,
     ToolGuardrailRequest,
 )
 from arcana.contracts.permission import (
@@ -957,6 +958,289 @@ class TestToolGuardrails:
         assert metadata["reason"] == "Echo inspected."
         assert metadata["details"]["tool_name"] == "echo"
         assert metadata["details"]["severity"] == "low"
+
+
+# ── TestGuardrailMatcher ─────────────────────────────────────────
+
+
+class TestGuardrailMatcher:
+    """GuardrailEntry.matcher scopes a guardrail to matching tool names."""
+
+    async def test_matcher_skips_non_matching_tool(self, trace_ctx):
+        tool = TrackingTool()
+        reg = ToolRegistry()
+        reg.register(tool)
+
+        def block_all(request: ToolGuardrailRequest) -> GuardrailDecision:
+            return GuardrailDecision(
+                guardrail_name="deny-tracked",
+                action=GuardrailAction.BLOCK,
+                reason="Tracked reads are blocked.",
+            )
+
+        gw = ToolGateway(
+            registry=reg,
+            guardrails=[GuardrailEntry(guardrail=block_all, matcher="other_*")],
+        )
+
+        result = await gw.call(
+            _make_call("tracked_read", arguments={}),
+            trace_ctx=trace_ctx,
+        )
+
+        assert result.success
+        assert tool.executed
+
+    async def test_matcher_applies_to_matching_tool(self, trace_ctx):
+        tool = TrackingTool()
+        reg = ToolRegistry()
+        reg.register(tool)
+
+        def block_all(request: ToolGuardrailRequest) -> GuardrailDecision:
+            return GuardrailDecision(
+                guardrail_name="deny-tracked",
+                action=GuardrailAction.BLOCK,
+                reason="Tracked reads are blocked.",
+            )
+
+        gw = ToolGateway(
+            registry=reg,
+            guardrails=[GuardrailEntry(guardrail=block_all, matcher="tracked_*")],
+        )
+
+        result = await gw.call(
+            _make_call("tracked_read", arguments={}),
+            trace_ctx=trace_ctx,
+        )
+
+        assert not result.success
+        assert result.error is not None
+        assert result.error.code == "GUARDRAIL_BLOCKED"
+        assert not tool.executed
+
+    async def test_exact_name_matcher(self, trace_ctx):
+        tool = TrackingTool()
+        reg = ToolRegistry()
+        reg.register(EchoTool())
+        reg.register(tool)
+
+        calls: list[str] = []
+
+        def record(request: ToolGuardrailRequest) -> None:
+            calls.append(request.tool_name)
+            return None
+
+        gw = ToolGateway(
+            registry=reg,
+            guardrails=[GuardrailEntry(guardrail=record, matcher="echo")],
+        )
+
+        await gw.call(_make_call("echo"), trace_ctx=trace_ctx)
+        assert calls == ["echo"]
+
+        # Same guardrail, non-matching registered tool: not triggered, and
+        # the tool still executes.
+        result = await gw.call(_make_call("tracked_read", arguments={}), trace_ctx=trace_ctx)
+        assert calls == ["echo"]
+        assert result.success
+        assert tool.executed
+
+    async def test_entry_without_matcher_applies_to_all(self, trace_ctx):
+        tool = TrackingTool()
+        reg = ToolRegistry()
+        reg.register(tool)
+
+        def block_all(request: ToolGuardrailRequest) -> GuardrailDecision:
+            return GuardrailDecision(
+                guardrail_name="deny-tracked",
+                action=GuardrailAction.BLOCK,
+                reason="Tracked reads are blocked.",
+            )
+
+        gw = ToolGateway(
+            registry=reg,
+            guardrails=[GuardrailEntry(guardrail=block_all)],
+        )
+
+        result = await gw.call(
+            _make_call("tracked_read", arguments={}),
+            trace_ctx=trace_ctx,
+        )
+
+        assert not result.success
+        assert not tool.executed
+
+    async def test_matcher_never_loosens_permission_policy(self, trace_ctx):
+        """A skipped guardrail is a no-op, not an allow: the permission
+        policy boundary still denies on its own terms."""
+        tool = TrackingTool()
+        reg = ToolRegistry()
+        reg.register(tool)
+
+        def allow_everything(request: ToolGuardrailRequest) -> GuardrailDecision:
+            return GuardrailDecision(
+                guardrail_name="allow-all",
+                action=GuardrailAction.ALLOW,
+                reason="Looks fine.",
+            )
+
+        policy = PermissionPolicy(
+            rules=[
+                PermissionRule(
+                    id="deny-tracked",
+                    action=PermissionAction.DENY,
+                    reason="Tracked reads are disabled.",
+                    match=PermissionMatch(tool_names=["tracked_*"]),
+                )
+            ]
+        )
+        gw = ToolGateway(
+            registry=reg,
+            permission_policy=policy,
+            # Matcher does not match -> the ALLOW guardrail never fires, and
+            # even if it did, ALLOW could not override the policy DENY.
+            guardrails=[GuardrailEntry(guardrail=allow_everything, matcher="other_*")],
+        )
+
+        result = await gw.call(
+            _make_call("tracked_read", arguments={}),
+            trace_ctx=trace_ctx,
+        )
+
+        assert not result.success
+        assert result.error is not None
+        assert result.error.code == "PERMISSION_DENIED"
+        assert not tool.executed
+
+    async def test_skipped_guardrails_appear_in_decision_trace(
+        self, registry, tmp_path, trace_ctx
+    ):
+        """A matcher-skipped guardrail is named in the next logged
+        GUARDRAIL_DECISION trace event -- skips are not silent."""
+        trace_writer = TraceWriter(trace_dir=tmp_path)
+
+        def block_all(request: ToolGuardrailRequest) -> GuardrailDecision:
+            return GuardrailDecision(
+                guardrail_name="deny-tracked",
+                action=GuardrailAction.BLOCK,
+                reason="Tracked reads are blocked.",
+            )
+
+        def warn(request: ToolGuardrailRequest) -> GuardrailDecision:
+            return GuardrailDecision(
+                guardrail_name="warn-echo",
+                action=GuardrailAction.WARN,
+                reason="Echo inspected.",
+            )
+
+        gw = ToolGateway(
+            registry=registry,
+            trace_writer=trace_writer,
+            guardrails=[
+                GuardrailEntry(guardrail=block_all, matcher="other_*"),  # skipped
+                warn,  # fires -> decision logged
+            ],
+        )
+
+        result = await gw.call(_make_call("echo"), trace_ctx=trace_ctx)
+        assert result.success
+
+        events = [
+            json.loads(line)
+            for line in (tmp_path / "test-run.jsonl").read_text().splitlines()
+        ]
+        guardrail_events = [
+            e
+            for e in events
+            if e["event_type"] == EventType.GUARDRAIL_DECISION.value
+        ]
+        assert len(guardrail_events) == 1
+        details = guardrail_events[0]["metadata"]["details"]
+        assert details["skipped_guardrails"] == ["block_all"]
+
+
+# ── TestGuardrailDenyReasonReachesModel ──────────────────────────
+
+
+class TestGuardrailDenyReasonReachesModel:
+    """Evidence: a BLOCK reason lands in the tool result the provider sees.
+
+    Chain under test: GuardrailDecision(BLOCK, reason) ->
+    ``_guardrail_error_result`` (ToolError.message = reason) ->
+    ``ConversationAgent._add_tool_messages`` (role=TOOL message) -> the
+    ``messages`` of the next provider request. Asserted on the captured
+    provider request, not on the intermediate ToolResult.
+    """
+
+    @pytest.mark.asyncio
+    async def test_block_reason_is_in_provider_messages(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        import arcana
+        from arcana.contracts.llm import (
+            LLMResponse,
+            MessageRole,
+            TokenUsage,
+            ToolCallRequest,
+        )
+        from arcana.runtime_core import Runtime, RuntimeConfig
+
+        reason = "Writes to /etc are blocked by policy."
+
+        @arcana.tool(side_effect="write")
+        async def write_etc(path: str) -> str:
+            return "written"
+
+        def block_writes(request: ToolGuardrailRequest) -> GuardrailDecision:
+            return GuardrailDecision(
+                guardrail_name="no-etc-writes",
+                action=GuardrailAction.BLOCK,
+                reason=reason,
+            )
+
+        rt = Runtime(
+            providers={"ollama": ""},
+            tools=[write_etc],
+            guardrails=[GuardrailEntry(guardrail=block_writes, matcher="write_*")],
+            config=RuntimeConfig(default_provider="ollama"),
+        )
+
+        def _text(t: str) -> LLMResponse:
+            return LLMResponse(
+                content=t,
+                tool_calls=None,
+                usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                model="m",
+                finish_reason="stop",
+            )
+
+        first = LLMResponse(
+            content=None,
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc-1", name="write_etc", arguments='{"path": "/etc/x"}'
+                )
+            ],
+            usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            model="m",
+            finish_reason="tool_calls",
+        )
+        generate = AsyncMock(side_effect=[first, _text("understood")])
+        rt._gateway.generate = generate
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        async with rt.chat() as c:
+            r = await c.send("write /etc/x")
+
+        assert r.content == "understood"
+        # The second provider call carries the conversation including the
+        # blocked tool's result message.
+        second_request = generate.call_args_list[1].kwargs["request"]
+        tool_messages = [
+            m for m in second_request.messages if m.role == MessageRole.TOOL
+        ]
+        assert tool_messages, "expected a tool result message for the blocked call"
+        assert any(reason in (m.content or "") for m in tool_messages)
 
 
 # ── TestRetry ────────────────────────────────────────────────────
