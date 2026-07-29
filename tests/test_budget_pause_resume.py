@@ -106,6 +106,45 @@ class TestBudgetPause:
         assert run_end[0]["stats"].total_tokens == 15
 
     @pytest.mark.asyncio
+    async def test_pause_emits_paired_turn_events(self, tmp_path):
+        """The paused turn's turn_start gets a matching turn_end
+        (paused=True), so observers never see an unpaired turn."""
+        from arcana.contracts.lifecycle import TurnEndEvent
+
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], on_budget_exceeded="pause", max_tokens=10)
+        _mock_gateway(rt, [_call_with_text("Working on it…", "look", '{"x": "a"}')])
+
+        seen: list[tuple] = []
+
+        def mk(name: str):
+            def handler(**k):
+                seen.append((name, k.get("event")))
+            return handler
+
+        rt.on("turn_start", mk("turn_start"))
+        rt.on("turn_end", mk("turn_end"))
+
+        result = await rt.run("use the tool then continue")
+        assert result.status == "paused"
+
+        names = [s[0] for s in seen]
+        # Turn 1 (tool call) completes; turn 2 starts and pauses — every
+        # turn_start is paired with a turn_end.
+        assert names == ["turn_start", "turn_end", "turn_start", "turn_end"]
+        last_end = seen[-1][1]
+        assert isinstance(last_end, TurnEndEvent)
+        assert last_end.paused is True
+        assert last_end.completed is False
+        assert last_end.failed is False
+        assert last_end.turn == 2
+        first_end = seen[1][1]
+        assert first_end.paused is False
+
+    @pytest.mark.asyncio
     async def test_pause_forces_budget_paused_checkpoint(self, tmp_path):
         @arcana.tool(side_effect="read")
         async def look(x: str) -> str:
