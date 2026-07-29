@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -316,3 +316,95 @@ class TestResume:
 
         # Should have tokens from both phases
         assert state2.tokens_used > phase1_tokens
+
+    @pytest.mark.asyncio
+    async def test_resume_emits_llm_lifecycle_events(self, tmp_path):
+        """The resume loop wraps its provider call in llm_request/llm_response."""
+        from arcana.contracts.lifecycle import LLMRequestEvent, LLMResponseEvent
+        from arcana.runtime.conversation import ConversationAgent
+
+        state_manager = StateManager(checkpoint_dir=str(tmp_path))
+
+        gateway1 = _make_mock_gateway([_ok_response("Phase 1 done.")])
+        agent1 = ConversationAgent(
+            gateway=gateway1,
+            model_config=_MOCK_CONFIG,
+            state_manager=state_manager,
+            checkpoint_interval=1,
+            max_turns=3,
+        )
+        state1 = await agent1.run("Test lifecycle")
+
+        seen: list[tuple] = []
+
+        class _Emitter:
+            async def emit(self, event_name, **kwargs):
+                seen.append((event_name, kwargs.get("event")))
+
+        gateway2 = _make_mock_gateway([_ok_response("Phase 2 done.")])
+        agent2 = ConversationAgent(
+            gateway=gateway2,
+            model_config=_MOCK_CONFIG,
+            state_manager=state_manager,
+            max_turns=10,
+            event_emitter=_Emitter(),
+        )
+        await agent2.resume(state1.run_id)
+
+        names = [s[0] for s in seen]
+        assert names == ["llm_request", "llm_response"]
+        req, resp = seen[0][1], seen[1][1]
+        assert isinstance(req, LLMRequestEvent)
+        assert req.run_id == state1.run_id
+        assert req.provider == "mock"
+        assert req.model == "mock-v1"
+        assert len(req.request_digest) == 16
+        assert isinstance(resp, LLMResponseEvent)
+        assert resp.run_id == state1.run_id
+        assert resp.success is True
+        assert resp.total_tokens == 15
+        assert resp.finish_reason == "stop"
+        assert resp.latency_ms >= 0
+
+    @pytest.mark.asyncio
+    async def test_resume_llm_response_reports_failure(self, tmp_path):
+        """A failing provider call on resume emits llm_response(success=False)."""
+        from arcana.contracts.lifecycle import LLMResponseEvent
+        from arcana.runtime.conversation import ConversationAgent
+
+        state_manager = StateManager(checkpoint_dir=str(tmp_path))
+
+        gateway1 = _make_mock_gateway([_ok_response("Phase 1 done.")])
+        agent1 = ConversationAgent(
+            gateway=gateway1,
+            model_config=_MOCK_CONFIG,
+            state_manager=state_manager,
+            checkpoint_interval=1,
+            max_turns=3,
+        )
+        state1 = await agent1.run("Test failure")
+
+        seen: list[tuple] = []
+
+        class _Emitter:
+            async def emit(self, event_name, **kwargs):
+                seen.append((event_name, kwargs.get("event")))
+
+        gateway2 = _make_mock_gateway()
+        gateway2.generate = AsyncMock(side_effect=RuntimeError("provider down"))
+        agent2 = ConversationAgent(
+            gateway=gateway2,
+            model_config=_MOCK_CONFIG,
+            state_manager=state_manager,
+            max_turns=10,
+            event_emitter=_Emitter(),
+        )
+        with pytest.raises(RuntimeError, match="provider down"):
+            await agent2.resume(state1.run_id)
+
+        names = [s[0] for s in seen]
+        assert names == ["llm_request", "llm_response"]
+        resp = seen[1][1]
+        assert isinstance(resp, LLMResponseEvent)
+        assert resp.success is False
+        assert "provider down" in (resp.error or "")

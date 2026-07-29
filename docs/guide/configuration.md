@@ -172,6 +172,32 @@ Returns an async context manager yielding a `Session`.
 | `budget` | `Budget \| None` | `None` | Override default budget |
 | `tools` | `list[Callable] \| None` | `None` | Additional tools for this session |
 
+### Lifecycle Event Hooks — `runtime.on(event, callback)`
+
+Subscribe to observer events fired during a run. All hooks are **observers**:
+return values are ignored, hooks cannot block or rewrite the run, and a
+raising hook is logged and swallowed (fail open). The only blocking boundary
+is the tool-call guardrail (`guardrails=` above).
+
+```python
+runtime.on("llm_response", lambda event: print(event.total_tokens, event.latency_ms))
+```
+
+| Event | Payload | Fired |
+|---|---|---|
+| `run_start` | `run_id: str`, `goal: str` | At the start of `runtime.run()` / `ChatSession.send()` |
+| `run_end` | `run_id: str`, `result`, `stats: RunEndStats` | After a run completes. `stats` aggregates `total_turns` / `total_tokens` / `total_cost_usd` |
+| `error` | `run_id: str`, `error: Exception` | When a run fails |
+| `turn_start` | `event: TurnStartEvent` | At the start of each conversation turn |
+| `turn_end` | `event: TurnEndEvent` | At the end of each turn (tokens, cost, tool calls, completion flags) |
+| `tool_start` | `event: ToolStartEvent` | Before a tool executes; includes `arguments` |
+| `tool_end` | `event: ToolEndEvent` | After a tool result is available (`success` / `error`) |
+| `llm_request` | `event: LLMRequestEvent` | Before each provider LLM call (`provider`, `model`, `request_digest` — a canonical hash, never the prompt) |
+| `llm_response` | `event: LLMResponseEvent` | After each provider LLM call, success or failure (`total_tokens`, `cached_tokens`, `latency_ms`, `finish_reason`, `success`, `error`) |
+
+The typed payloads live in `arcana.contracts.lifecycle` and are frozen
+Pydantic models. Callbacks may be sync or async.
+
 ---
 
 ## RuntimeConfig

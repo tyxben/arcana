@@ -4,6 +4,16 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Lifecycle observer events `llm_request` / `llm_response` wrap every
+  provider LLM call (main loop, direct-answer fast path, resume loop, and
+  the context builder's internal compression call). Frozen payloads carry a
+  canonical request digest (never the prompt), token usage incl.
+  `cached_tokens`, latency, finish reason, and success/error.
+  `ToolStartEvent` gained `arguments`; run-level `run_end` gained a typed
+  `stats=` aggregate (`RunEndStats`: total turns/tokens/cost).
+
 ## [1.1.0] - 2026-07-07
 
 ### Added
