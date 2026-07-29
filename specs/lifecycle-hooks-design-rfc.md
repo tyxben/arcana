@@ -107,6 +107,10 @@ Arcana has Budget + checkpoints but no first-class "paused, resumable" run
 status. Larger design question (session persistence contract); **not part of
 this RFC's implementation scope**, recorded so it isn't lost.
 
+> **Update (2026-07-29)**: implemented as `on_budget_exceeded="pause"` +
+> `Runtime.resume` + `RunResult.status` on the `run()` path. See
+> `specs/budget-pause-resume-design.md`.
+
 ## 5. Non-Goals
 
 - **No external command/http hook protocol.** Hosted-platform transport;

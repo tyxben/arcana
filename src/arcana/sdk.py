@@ -298,6 +298,8 @@ class RunResult(BaseModel):
     output: Any = None
     parsed: Any = None
     success: bool = False
+    # Final execution status: "completed" | "paused" | "failed".
+    status: str = "completed"
     steps: int = 0
     tokens_used: int = 0
     cost_usd: float = 0.0
@@ -386,6 +388,7 @@ async def run(
     on_parse_error: Callable | None = None,  # type: ignore[type-arg]
     skill_paths: list[str] | None = None,
     skills: list[str] | None = None,
+    on_budget_exceeded: Literal["raise", "pause"] | None = None,
 ) -> RunResult:
     """
     Run an agent to accomplish a goal.
@@ -425,6 +428,9 @@ async def run(
         skill_paths: Optional SKILL.md paths/directories to load for this run.
             Empty by default; no skills are scanned or injected unless set.
         skills: Optional skill names to force into this run's working set.
+        on_budget_exceeded: ``"raise"`` (default) propagates
+            ``BudgetExceededError`` when the budget runs out; ``"pause"``
+            returns a resumable ``RunResult(status="paused")`` instead.
         on_parse_error: Optional callback invoked when the LLM returns
             text that cannot be parsed into the ``response_format`` model.
             Receives ``(raw_string, error)`` where *error* is a
@@ -489,6 +495,7 @@ async def run(
         context=context,
         on_parse_error=on_parse_error,
         skills=skills,
+        on_budget_exceeded=on_budget_exceeded,
     )
 
     # Convert to sdk.RunResult (keep backward compat)
@@ -496,6 +503,7 @@ async def run(
         output=result.output,
         parsed=result.parsed,
         success=result.success,
+        status=result.status,
         steps=result.steps,
         tokens_used=result.tokens_used,
         cost_usd=result.cost_usd,

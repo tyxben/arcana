@@ -19,6 +19,20 @@ All notable changes to Arcana will be documented in this file.
   permission policy and are named in the `GUARDRAIL_DECISION` trace
   (`details.skipped_guardrails`). `Runtime.on(event, cb, matcher="...")`
   filters tool lifecycle events by the same pattern.
+- Budget pause/resume: `Runtime(..., on_budget_exceeded="pause")` (with
+  per-run override on `runtime.run()` / `arcana.run()`) turns budget
+  exhaustion into a graceful, resumable pause — `RunResult(status="paused")`
+  with the best partial answer and a forced `"budget_paused"` checkpoint.
+  `Runtime.resume(run_id, additional_budget=...)` verifies the checkpoint,
+  seeds limits as `used + additional`, and continues the same run.
+  `RunResult` gained an additive `status` field
+  (`"completed" | "paused" | "failed"`); the default `"raise"` behavior is
+  unchanged.
+
+### Fixed
+
+- The `ConversationAgent` resume loop now folds token usage into its budget
+  tracker (previously a resumed run never accumulated toward budget limits).
 
 ## [1.1.0] - 2026-07-07
 

@@ -38,7 +38,7 @@ import os
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 if TYPE_CHECKING:
@@ -54,7 +54,7 @@ from arcana.contracts.guardrail import GuardrailEntry
 from arcana.contracts.lifecycle import RunEndStats
 from arcana.contracts.llm import ModelConfig
 from arcana.contracts.mcp import MCPServerConfig
-from arcana.contracts.state import AgentState
+from arcana.contracts.state import AgentState, ExecutionStatus
 from arcana.contracts.streaming import StreamEvent
 
 logger = logging.getLogger(__name__)
@@ -273,6 +273,10 @@ class RuntimeConfig(BaseModel):
     default_model: str | None = None
     max_turns: int = 20
     trace_dir: str = "./traces"
+    # Checkpoint storage for budget pause/resume. Only used when
+    # ``on_budget_exceeded="pause"`` — the default "raise" path never
+    # creates checkpoint files.
+    checkpoint_dir: str = "./checkpoints"
     system_prompt: str | None = None
 
     # When True, trace emits PROMPT_SNAPSHOT events containing the full
@@ -381,7 +385,13 @@ class Runtime:
         config: RuntimeConfig | None = None,
         namespace: str | None = None,
         context_strategy: Any = None,  # ContextStrategy | str | None
+        on_budget_exceeded: Literal["raise", "pause"] = "raise",
     ) -> None:
+        if on_budget_exceeded not in ("raise", "pause"):
+            raise ValueError(
+                f"on_budget_exceeded must be 'raise' or 'pause', got {on_budget_exceeded!r}"
+            )
+        self._on_budget_exceeded = on_budget_exceeded
         self._config = config or RuntimeConfig()
         self._budget_policy = budget or Budget()
         self._namespace = namespace
@@ -505,6 +515,7 @@ class Runtime:
         provider: str | None = None,
         model: str | None = None,
         on_parse_error: Callable | None = None,  # type: ignore[type-arg]
+        on_budget_exceeded: Literal["raise", "pause"] | None = None,
     ) -> RunResult:
         """
         Run a task to completion.
@@ -551,8 +562,17 @@ class Runtime:
                 provider does not support ``json_schema`` mode) -- those
                 surface as ``ProviderError`` and are handled by provider
                 capability detection / auto-downgrade.
+            on_budget_exceeded: Per-run override of the Runtime's
+                ``on_budget_exceeded`` policy. ``"raise"`` (default)
+                propagates ``BudgetExceededError``; ``"pause"`` returns a
+                resumable ``RunResult(status="paused")`` instead.
         """
         import json as _json
+
+        if on_budget_exceeded is not None and on_budget_exceeded not in ("raise", "pause"):
+            raise ValueError(
+                f"on_budget_exceeded must be 'raise' or 'pause', got {on_budget_exceeded!r}"
+            )
 
         # Auto-connect MCP on first run
         if self._mcp_configs and not self._mcp_client:
@@ -594,6 +614,7 @@ class Runtime:
             provider=provider,
             model=model,
             on_parse_error=on_parse_error,
+            on_budget_exceeded=on_budget_exceeded,
         )
 
         run_id = getattr(session, "run_id", "unknown")
@@ -642,6 +663,136 @@ class Runtime:
             ),
         )
 
+        return result
+
+    async def resume(
+        self,
+        run_id: str,
+        *,
+        additional_budget: Budget,
+    ) -> RunResult:
+        """Resume a budget-paused run with additional budget.
+
+        Loads the latest verified checkpoint for ``run_id`` (written when a
+        run paused with ``on_budget_exceeded="pause"``), restores the
+        conversation and the usage already spent, and continues the turn
+        loop under the same ``run_id``. The new tracker's limits are seeded
+        as ``used + additional`` so prior spending counts against the total.
+
+        Args:
+            run_id: The paused run's ID (``RunResult.run_id``).
+            additional_budget: Extra budget granted on top of what the run
+                already spent.
+
+        Returns:
+            RunResult for the continued run (``status`` may be "completed",
+            "paused" again, or "failed").
+
+        Raises:
+            ValueError: No checkpoint for ``run_id``, or the run is not in
+                "paused" status.
+            HashVerificationError: The checkpoint failed integrity
+                verification (tampered or corrupted).
+        """
+        from arcana.gateway.budget import BudgetTracker
+        from arcana.runtime.conversation import ConversationAgent
+        from arcana.runtime.state_manager import StateManager
+
+        state_manager = StateManager(
+            trace_writer=self._trace_writer,
+            checkpoint_dir=self._config.checkpoint_dir,
+        )
+        snapshot = await state_manager.load_snapshot(run_id)
+        if snapshot is None:
+            raise ValueError(f"No checkpoint found for run '{run_id}'.")
+        state_manager.verify_snapshot(snapshot)  # raises HashVerificationError
+        saved = snapshot.state
+        if saved.status != ExecutionStatus.PAUSED:
+            raise ValueError(
+                f"Run '{run_id}' is not paused (status: {saved.status.value!r}); "
+                "only budget-paused runs can be resumed."
+            )
+
+        # Seed the new tracker: prior usage counts, limits are used + additional.
+        tracker = BudgetTracker(
+            max_cost_usd=saved.cost_usd + additional_budget.max_cost_usd,
+            max_tokens=saved.tokens_used + additional_budget.max_tokens,
+            tokens_used=saved.tokens_used,
+            cost_usd=saved.cost_usd,
+        )
+
+        from arcana.context.builder import WorkingSetBuilder
+        from arcana.contracts.context import TokenBudget
+
+        ctx_system = (
+            self._config.system_prompt
+            or "You are a helpful assistant. Answer the user's request directly and completely."
+        )
+        agent = ConversationAgent(
+            gateway=self._gateway,
+            model_config=self._resolve_model_config(),
+            tool_gateway=self._tool_gateway_for_run(None),
+            budget_tracker=tracker,
+            trace_writer=self._trace_writer,
+            state_manager=state_manager,
+            max_turns=self._config.max_turns,
+            system_prompt=ctx_system,
+            context_builder=WorkingSetBuilder(
+                identity=ctx_system,
+                token_budget=TokenBudget(total_window=128_000),
+                goal=None,
+                gateway=self._gateway,
+            ),
+            on_budget_exceeded="pause",
+            event_emitter=self._events,
+        )
+
+        goal = saved.goal or ""
+        await self._events.emit("run_start", run_id=run_id, goal=goal)
+        try:
+            state = await agent.resume(run_id)
+        except Exception as exc:
+            await self._events.emit("error", run_id=run_id, error=exc)
+            raise
+
+        # Persist the terminal state so a later resume() sees this run is no
+        # longer paused (resume-of-completed is a clear error). A re-paused
+        # run already wrote its own "budget_paused" checkpoint.
+        if state.status != ExecutionStatus.PAUSED:
+            from arcana.contracts.trace import TraceContext
+
+            await state_manager.checkpoint(
+                state, TraceContext(run_id=run_id), reason="run_finished"
+            )
+
+        result = RunResult(
+            output=state.working_memory.get(
+                "answer", state.working_memory.get("result", "")
+            ),
+            success=state.status.value == "completed",
+            status=state.status.value,
+            steps=state.current_step,
+            tokens_used=state.tokens_used,
+            cost_usd=state.cost_usd,
+            run_id=state.run_id,
+            context_report=state.last_context_report,
+        )
+        # Accumulate only the post-resume delta: the paused run already
+        # accounted its own usage into the runtime totals.
+        async with self._totals_lock:
+            self._total_tokens_used += result.tokens_used - saved.tokens_used
+            self._total_cost_usd += result.cost_usd - saved.cost_usd
+
+        await self._events.emit(
+            "run_end",
+            run_id=run_id,
+            result=result,
+            stats=RunEndStats(
+                total_turns=result.steps,
+                total_tokens=result.tokens_used,
+                total_cost_usd=result.cost_usd,
+            ),
+        )
         return result
 
     async def stream(
@@ -1614,6 +1765,7 @@ class Runtime:
         provider: str | None = None,
         model: str | None = None,
         on_parse_error: Callable | None = None,  # type: ignore[type-arg]
+        on_budget_exceeded: str | None = None,
     ) -> Session:
         """Create a new session with per-run resources."""
         return Session(
@@ -1632,6 +1784,7 @@ class Runtime:
             provider=provider,
             model=model,
             on_parse_error=on_parse_error,
+            on_budget_exceeded=on_budget_exceeded,
         )
 
     def _create_budget_tracker(self) -> Any:
@@ -1698,6 +1851,7 @@ class Session:
         provider: str | None = None,
         model: str | None = None,
         on_parse_error: Callable | None = None,  # type: ignore[type-arg]
+        on_budget_exceeded: str | None = None,
     ) -> None:
         self._runtime = runtime
         self._engine = engine
@@ -1714,6 +1868,7 @@ class Session:
         self._provider_override = provider
         self._model_override = model
         self._on_parse_error = on_parse_error
+        self._on_budget_exceeded = on_budget_exceeded
 
         # Per-run resources
         self.run_id = str(uuid4())
@@ -1777,6 +1932,23 @@ class Session:
                 "tool_calling_hints": dict(self._runtime._config.tool_calling_hints),
                 "event_emitter": self._runtime._events,
             }
+            # Budget pause/resume: only when pause is enabled does the run
+            # get a StateManager (checkpoint persistence) and the agent's
+            # graceful-pause behavior. The default "raise" path wires
+            # nothing new and creates no checkpoint files.
+            on_budget_exceeded = getattr(self, "_on_budget_exceeded", None) or getattr(
+                # getattr: tests construct Runtime/Session via __new__ with
+                # hand-set attributes; default is the historical "raise".
+                self._runtime, "_on_budget_exceeded", "raise"
+            )
+            agent_kwargs["on_budget_exceeded"] = on_budget_exceeded
+            if on_budget_exceeded == "pause":
+                from arcana.runtime.state_manager import StateManager
+
+                agent_kwargs["state_manager"] = StateManager(
+                    trace_writer=self._runtime._trace_writer,
+                    checkpoint_dir=self._runtime._config.checkpoint_dir,
+                )
             # Resolve system prompt: run(system=) > RuntimeConfig > default
             resolved_system = self._system or self._runtime._config.system_prompt
             if resolved_system:
@@ -1895,6 +2067,7 @@ class Session:
                                 output=fixed,
                                 parsed=fixed,
                                 success=True,
+                                status=self.state.status.value,
                                 steps=self.state.current_step,
                                 tokens_used=self.state.tokens_used,
                                 cost_usd=self.state.cost_usd,
@@ -1907,6 +2080,7 @@ class Session:
                     output=clean_output,
                     parsed=None,
                     success=False,
+                    status=self.state.status.value,
                     steps=self.state.current_step,
                     tokens_used=self.state.tokens_used,
                     cost_usd=self.state.cost_usd,
@@ -1918,6 +2092,7 @@ class Session:
             output=clean_output,
             parsed=parsed_model,
             success=self.state.status.value == "completed",
+            status=self.state.status.value,
             steps=self.state.current_step,
             tokens_used=self.state.tokens_used,
             cost_usd=self.state.cost_usd,
@@ -1932,6 +2107,9 @@ class RunResult(BaseModel):
     output: Any = None
     parsed: Any = None
     success: bool = False
+    # Final execution status: "completed" | "paused" | "failed". Derived
+    # from the agent state; ``success`` stays True iff "completed".
+    status: str = "completed"
     steps: int = 0
     tokens_used: int = 0
     cost_usd: float = 0.0

@@ -226,9 +226,11 @@ Key parameters for `arcana.run()`:
 - `system`: System prompt for the run (overrides `RuntimeConfig.system_prompt`)
 - `context`: Additional context (dict or string) injected into the goal
 - `on_parse_error`: Callback `(raw_string, error) -> BaseModel | None` for structured output parse failures. **Scope**: fires only on `json.JSONDecodeError` or `pydantic.ValidationError` (LLM returned text that doesn't match the schema). Does NOT fire on provider-level format rejection (`ProviderError`) -- those are handled by provider capability detection / auto-downgrade.
+- `on_budget_exceeded`: `"raise"` (default) propagates `BudgetExceededError`; `"pause"` returns a resumable `RunResult(status="paused")` with a forced checkpoint. Also on `Runtime(...)`.
 
 Runtime methods also include:
 - `runtime.run_batch(tasks, ...)`: Execute multiple tasks concurrently. Returns list of `BatchResult` (each wraps success/failure per task).
+- `runtime.resume(run_id, additional_budget=...)`: Continue a budget-paused run with extra budget (seeds limits as `used + additional`, same run_id/trace).
 - `BatchResult` is exported from the SDK (`arcana.BatchResult`).
 
 ## Constitution

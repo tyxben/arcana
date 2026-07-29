@@ -44,6 +44,7 @@ from arcana.contracts.state import AgentState, ExecutionStatus
 from arcana.contracts.streaming import StreamEvent, StreamEventType
 from arcana.contracts.tool import ASK_USER_TOOL_NAME, ToolCall, ToolResult
 from arcana.contracts.turn import TurnAssessment, TurnFacts
+from arcana.gateway.base import BudgetExceededError
 from arcana.utils.hashing import canonical_hash
 
 if TYPE_CHECKING:
@@ -119,7 +120,13 @@ class ConversationAgent:
         tool_calling_hint: str | None = None,
         tool_calling_hints: dict[str, str] | None = None,
         event_emitter: Any = None,
+        on_budget_exceeded: str = "raise",
     ) -> None:
+        if on_budget_exceeded not in ("raise", "pause"):
+            raise ValueError(
+                f"on_budget_exceeded must be 'raise' or 'pause', got {on_budget_exceeded!r}"
+            )
+        self._on_budget_exceeded = on_budget_exceeded
         self.gateway = gateway
         self.model_config = model_config
         self.tool_gateway = tool_gateway
@@ -398,7 +405,16 @@ class ConversationAgent:
 
             # 1. Budget check + consume iteration
             if self.budget_tracker:
-                self.budget_tracker.check_budget()
+                try:
+                    self.budget_tracker.check_budget()
+                except BudgetExceededError as exc:
+                    if self._on_budget_exceeded != "pause":
+                        raise
+                    # Budget pause: graceful exit at a turn boundary, same
+                    # template as max_turns exhaustion. Partial progress is
+                    # kept and a checkpoint is forced for later resume.
+                    state = await self._pause_for_budget(state, messages, exc)
+                    break
                 self.budget_tracker.consume_iteration()
 
             # 2. Context rebuild — delegate to WorkingSetBuilder
@@ -838,8 +854,13 @@ class ConversationAgent:
             if assessment.completed or assessment.failed:
                 break
 
-        # If loop exhausted without terminal state, mark failed
-        if state.status not in (ExecutionStatus.COMPLETED, ExecutionStatus.FAILED):
+        # If loop exhausted without terminal state, mark failed. PAUSED is a
+        # terminal state for this run slice (budget pause) and is kept.
+        if state.status not in (
+            ExecutionStatus.COMPLETED,
+            ExecutionStatus.FAILED,
+            ExecutionStatus.PAUSED,
+        ):
             state = state.model_copy(
                 update={
                     "status": ExecutionStatus.FAILED,
@@ -1541,6 +1562,62 @@ class ConversationAgent:
 
         return None
 
+    async def _pause_for_budget(
+        self,
+        state: AgentState,
+        messages: list[Message],
+        exc: BudgetExceededError,
+    ) -> AgentState:
+        """Gracefully pause a run stopped by the budget at a turn boundary.
+
+        Follows the max_turns exhaustion template: the best partial answer
+        is kept, state is marked PAUSED (resumable) instead of FAILED, the
+        conversation messages are synced into state, and a checkpoint is
+        forced with reason ``"budget_paused"`` so ``Runtime.resume`` can
+        continue the same run later.
+        """
+        # Best partial answer: the last assistant text, unless a completed
+        # answer already exists in working memory.
+        if "answer" not in state.working_memory:
+            for m in reversed(messages):
+                if m.role == MessageRole.ASSISTANT and isinstance(m.content, str) and m.content:
+                    state = state.model_copy(
+                        update={
+                            "working_memory": {
+                                **state.working_memory,
+                                "answer": m.content,
+                            }
+                        }
+                    )
+                    break
+
+        state = state.model_copy(
+            update={
+                "status": ExecutionStatus.PAUSED,
+                "last_error": str(exc),
+                "messages": [
+                    {
+                        "role": m.role.value if hasattr(m.role, "value") else m.role,
+                        "content": m.content,
+                    }
+                    for m in messages
+                ],
+            }
+        )
+        if self._state_manager:
+            from arcana.contracts.trace import TraceContext as _TC
+
+            await self._state_manager.checkpoint(
+                state, _TC(run_id=state.run_id), reason="budget_paused"
+            )
+        else:  # pragma: no cover - Session wires a manager when pause is on
+            logger.warning(
+                "Budget pause requested without a state_manager; "
+                "run %s cannot be resumed.",
+                state.run_id,
+            )
+        return state
+
     async def resume(
         self,
         run_id: str,
@@ -1611,7 +1688,15 @@ class ConversationAgent:
         # Simplified resume loop — reuse the core turn logic
         for _turn in range(remaining):
             if self.budget_tracker:
-                self.budget_tracker.check_budget()
+                try:
+                    self.budget_tracker.check_budget()
+                except BudgetExceededError as exc:
+                    if self._on_budget_exceeded != "pause":
+                        raise
+                    # Same graceful budget pause as the main loop — the run
+                    # can be resumed again with more budget.
+                    state = await self._pause_for_budget(state, messages, exc)
+                    break
                 self.budget_tracker.consume_iteration()
 
             if self._lazy_registry:
@@ -1725,6 +1810,11 @@ class ConversationAgent:
                     "tokens_used": state.tokens_used + facts.usage.total_tokens,
                     "cost_usd": state.cost_usd + facts.usage.cost_estimate,
                 })
+                # Keep the tracker in sync (same as the main loop) — a
+                # seeded resume tracker must see new usage or its limits
+                # never trip.
+                if self.budget_tracker:
+                    self.budget_tracker.add_usage(facts.usage)
 
             if assessment.completed:
                 answer = (assessment.answer or facts.assistant_text or "").strip()
