@@ -214,6 +214,10 @@ class ConversationAgent:
         # (e.g. test doubles) may not implement set_pin_state.
         if hasattr(self._context_builder, "set_pin_state"):
             self._context_builder.set_pin_state(self._cognitive_handler.pin_state)
+        # Same opt-in wiring for the builder's internal compression LLM call
+        # to surface as llm_request/llm_response observer events.
+        if hasattr(self._context_builder, "set_event_emitter"):
+            self._context_builder.set_event_emitter(event_emitter)
 
         # Optional observer event emitter (the Runtime's _EventBus). Lifecycle
         # hooks are notified at turn/tool boundaries; they cannot block or
@@ -351,6 +355,8 @@ class ConversationAgent:
         # Phase 3: Conversation loop
         # ------------------------------------------------------------------
         from arcana.contracts.lifecycle import (
+            LLMRequestEvent,
+            LLMResponseEvent,
             ToolEndEvent,
             ToolStartEvent,
             TurnEndEvent,
@@ -464,59 +470,93 @@ class ConversationAgent:
             # Trace full prompt snapshot if opted in (off by default)
             self._emit_prompt_snapshot_event(state, request, config)
 
+            # Observer lifecycle hook: llm_request (fail-open, non-blocking).
+            # The digest fingerprints the request; the prompt itself never
+            # appears in hook payloads.
+            import time as _time
+
+            await self._emit_lifecycle(
+                "llm_request",
+                LLMRequestEvent(
+                    run_id=run_id,
+                    turn=self._current_turn,
+                    provider=config.provider,
+                    model=config.model_id,
+                    request_digest=canonical_hash(request),
+                ),
+            )
+            _llm_start = _time.monotonic()
+
             response: LLMResponse
-            if self._response_format_schema:
-                # Structured output: use non-streaming for reliable usage
-                # tracking and because we need complete JSON anyway
-                response = await self.gateway.generate(
-                    request=request, config=config, trace_ctx=trace_ctx,
-                )
-                # Still emit a chunk event for the complete text
-                if response.content:
-                    yield StreamEvent(
-                        event_type=StreamEventType.LLM_CHUNK,
-                        run_id=run_id,
-                        step_id=str(state.current_step),
-                        content=response.content,
-                    )
-            else:
-                # Normal: try streaming, fall back to generate
-                try:
-                    import inspect as _inspect
-
-                    from arcana.runtime.stream_accumulator import StreamAccumulator
-
-                    acc = StreamAccumulator(model=config.model_id)
-
-                    stream_source = self.gateway.stream(
-                        request=request, config=config, trace_ctx=trace_ctx,
-                    )
-                    if _inspect.isawaitable(stream_source):
-                        stream_source = await stream_source
-
-                    async for chunk in stream_source:
-                        acc.feed(chunk)
-                        if chunk.type == "text_delta" and chunk.text:
-                            yield StreamEvent(
-                                event_type=StreamEventType.LLM_CHUNK,
-                                run_id=run_id,
-                                step_id=str(state.current_step),
-                                content=chunk.text,
-                            )
-                        elif chunk.type == "thinking_delta" and chunk.thinking:
-                            yield StreamEvent(
-                                event_type=StreamEventType.LLM_THINKING,
-                                run_id=run_id,
-                                step_id=str(state.current_step),
-                                thinking=chunk.thinking,
-                            )
-
-                    response = acc.to_response()
-                except (AttributeError, TypeError, NotImplementedError):
-                    # Gateway doesn't support streaming — fall back to generate
+            try:
+                if self._response_format_schema:
+                    # Structured output: use non-streaming for reliable usage
+                    # tracking and because we need complete JSON anyway
                     response = await self.gateway.generate(
                         request=request, config=config, trace_ctx=trace_ctx,
                     )
+                    # Still emit a chunk event for the complete text
+                    if response.content:
+                        yield StreamEvent(
+                            event_type=StreamEventType.LLM_CHUNK,
+                            run_id=run_id,
+                            step_id=str(state.current_step),
+                            content=response.content,
+                        )
+                else:
+                    # Normal: try streaming, fall back to generate
+                    try:
+                        import inspect as _inspect
+
+                        from arcana.runtime.stream_accumulator import StreamAccumulator
+
+                        acc = StreamAccumulator(model=config.model_id)
+
+                        stream_source = self.gateway.stream(
+                            request=request, config=config, trace_ctx=trace_ctx,
+                        )
+                        if _inspect.isawaitable(stream_source):
+                            stream_source = await stream_source
+
+                        async for chunk in stream_source:
+                            acc.feed(chunk)
+                            if chunk.type == "text_delta" and chunk.text:
+                                yield StreamEvent(
+                                    event_type=StreamEventType.LLM_CHUNK,
+                                    run_id=run_id,
+                                    step_id=str(state.current_step),
+                                    content=chunk.text,
+                                )
+                            elif chunk.type == "thinking_delta" and chunk.thinking:
+                                yield StreamEvent(
+                                    event_type=StreamEventType.LLM_THINKING,
+                                    run_id=run_id,
+                                    step_id=str(state.current_step),
+                                    thinking=chunk.thinking,
+                                )
+
+                        response = acc.to_response()
+                    except (AttributeError, TypeError, NotImplementedError):
+                        # Gateway doesn't support streaming — fall back to generate
+                        response = await self.gateway.generate(
+                            request=request, config=config, trace_ctx=trace_ctx,
+                        )
+            except Exception as exc:
+                # Observer lifecycle hook: failed LLM call. The error is
+                # re-raised after notification -- hooks observe, not handle.
+                await self._emit_lifecycle(
+                    "llm_response",
+                    LLMResponseEvent(
+                        run_id=run_id,
+                        turn=self._current_turn,
+                        provider=config.provider,
+                        model=config.model_id,
+                        latency_ms=int((_time.monotonic() - _llm_start) * 1000),
+                        success=False,
+                        error=str(exc),
+                    ),
+                )
+                raise
 
             # Warn and estimate tokens if provider reported 0 usage
             if response.usage and response.usage.total_tokens == 0 and response.content:
@@ -542,6 +582,22 @@ class ConversationAgent:
                     "Cost tracking is approximate.",
                     estimated_completion,
                 )
+
+            # Observer lifecycle hook: llm_response (fail-open, non-blocking).
+            await self._emit_lifecycle(
+                "llm_response",
+                LLMResponseEvent(
+                    run_id=run_id,
+                    turn=self._current_turn,
+                    provider=config.provider,
+                    model=response.model or config.model_id,
+                    total_tokens=response.usage.total_tokens if response.usage else 0,
+                    cached_tokens=response.usage.cached_tokens if response.usage else None,
+                    latency_ms=int((_time.monotonic() - _llm_start) * 1000),
+                    finish_reason=response.finish_reason or "",
+                    success=True,
+                ),
+            )
 
             # 4. Parse: response -> raw facts (NO interpretation)
             facts = self._parse_turn(response)
@@ -611,6 +667,7 @@ class ConversationAgent:
                             turn=self._current_turn,
                             tool_name=tc.name,
                             tool_call_id=tc.id,
+                            arguments=tc_args_parsed,
                         ),
                     )
 
@@ -1585,11 +1642,57 @@ class ConversationAgent:
             # by the main loop prior to suspension, if applicable)
             self._emit_prompt_snapshot_event(state, request, config)
 
+            import time as _time
+
+            from arcana.contracts.lifecycle import LLMRequestEvent, LLMResponseEvent
             from arcana.contracts.trace import TraceContext
 
             resume_trace_ctx = TraceContext(run_id=state.run_id)
-            response = await self.gateway.generate(
-                request, config, trace_ctx=resume_trace_ctx
+
+            # Observer lifecycle hooks around the provider call, same shape
+            # as the main loop (fail-open, non-blocking).
+            await self._emit_lifecycle(
+                "llm_request",
+                LLMRequestEvent(
+                    run_id=state.run_id,
+                    turn=saved_state.current_step + _turn + 1,
+                    provider=config.provider,
+                    model=config.model_id,
+                    request_digest=canonical_hash(request),
+                ),
+            )
+            _llm_start = _time.monotonic()
+            try:
+                response = await self.gateway.generate(
+                    request, config, trace_ctx=resume_trace_ctx
+                )
+            except Exception as exc:
+                await self._emit_lifecycle(
+                    "llm_response",
+                    LLMResponseEvent(
+                        run_id=state.run_id,
+                        turn=saved_state.current_step + _turn + 1,
+                        provider=config.provider,
+                        model=config.model_id,
+                        latency_ms=int((_time.monotonic() - _llm_start) * 1000),
+                        success=False,
+                        error=str(exc),
+                    ),
+                )
+                raise
+            await self._emit_lifecycle(
+                "llm_response",
+                LLMResponseEvent(
+                    run_id=state.run_id,
+                    turn=saved_state.current_step + _turn + 1,
+                    provider=config.provider,
+                    model=response.model or config.model_id,
+                    total_tokens=response.usage.total_tokens if response.usage else 0,
+                    cached_tokens=response.usage.cached_tokens if response.usage else None,
+                    latency_ms=int((_time.monotonic() - _llm_start) * 1000),
+                    finish_reason=response.finish_reason or "",
+                    success=True,
+                ),
             )
             facts = self._parse_turn(response)
             assessment = self._assess_turn(facts, state)
@@ -1865,7 +1968,14 @@ class ConversationAgent:
 
     async def _direct_answer(self, goal: str) -> AsyncGenerator[StreamEvent, None]:
         """Fast path: single LLM call, no tools, no loop."""
-        from arcana.contracts.lifecycle import TurnEndEvent, TurnStartEvent
+        import time as _time
+
+        from arcana.contracts.lifecycle import (
+            LLMRequestEvent,
+            LLMResponseEvent,
+            TurnEndEvent,
+            TurnStartEvent,
+        )
         from arcana.routing.executor import DirectExecutor
 
         run_id = str(uuid4())
@@ -1878,10 +1988,50 @@ class ConversationAgent:
         executor = DirectExecutor()
         from arcana.contracts.trace import TraceContext
 
-        response = await executor.direct_answer(
-            goal, self.gateway, config, system_prompt=self.system_prompt,
-            trace_ctx=TraceContext(run_id=run_id),
+        # Observer lifecycle hooks around the single provider call. The
+        # digest fingerprints the request; the prompt never appears in the
+        # payload.
+        await self._emit_lifecycle(
+            "llm_request",
+            LLMRequestEvent(
+                run_id=run_id,
+                turn=1,
+                provider=config.provider,
+                model=config.model_id,
+                request_digest=canonical_hash(
+                    [
+                        {
+                            "role": "system",
+                            "content": self.system_prompt
+                            or "You are a helpful assistant.",
+                        },
+                        {"role": "user", "content": goal},
+                    ]
+                ),
+            ),
         )
+        _llm_start = _time.monotonic()
+        try:
+            response = await executor.direct_answer(
+                goal, self.gateway, config, system_prompt=self.system_prompt,
+                trace_ctx=TraceContext(run_id=run_id),
+            )
+        except Exception as exc:
+            # Failed LLM call: notify, then re-raise -- hooks observe,
+            # they do not handle.
+            await self._emit_lifecycle(
+                "llm_response",
+                LLMResponseEvent(
+                    run_id=run_id,
+                    turn=1,
+                    provider=config.provider,
+                    model=config.model_id,
+                    latency_ms=int((_time.monotonic() - _llm_start) * 1000),
+                    success=False,
+                    error=str(exc),
+                ),
+            )
+            raise
 
         # Warn and estimate tokens if provider reported 0 usage
         if response.usage and response.usage.total_tokens == 0 and response.content:
@@ -1907,6 +2057,22 @@ class ConversationAgent:
                 "Cost tracking is approximate.",
                 estimated_completion,
             )
+
+        # Observer lifecycle hook: llm_response (fail-open, non-blocking).
+        await self._emit_lifecycle(
+            "llm_response",
+            LLMResponseEvent(
+                run_id=run_id,
+                turn=1,
+                provider=config.provider,
+                model=response.model or config.model_id,
+                total_tokens=response.usage.total_tokens if response.usage else 0,
+                cached_tokens=response.usage.cached_tokens if response.usage else None,
+                latency_ms=int((_time.monotonic() - _llm_start) * 1000),
+                finish_reason=response.finish_reason or "",
+                success=True,
+            ),
+        )
 
         answer = (response.content or "").strip()
 

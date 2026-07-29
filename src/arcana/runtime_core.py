@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 
 from pydantic import BaseModel, Field
 
+from arcana.contracts.lifecycle import RunEndStats
 from arcana.contracts.llm import ModelConfig
 from arcana.contracts.mcp import MCPServerConfig
 from arcana.contracts.state import AgentState
@@ -448,8 +449,14 @@ class Runtime:
 
         Events:
             "run_start": (run_id: str, goal: str)
-            "run_end": (run_id: str, result: RunResult)
+            "run_end": (run_id: str, result: RunResult, stats: RunEndStats)
             "error": (run_id: str, error: Exception)
+            "turn_start" / "turn_end": (event: TurnStartEvent | TurnEndEvent)
+            "tool_start" / "tool_end": (event: ToolStartEvent | ToolEndEvent)
+            "llm_request" / "llm_response": (event: LLMRequestEvent | LLMResponseEvent)
+
+        All hooks are observers: return values are ignored and a raising
+        hook is logged and swallowed (fail open).
         """
         self._events.on(event, callback)
         return self
@@ -603,7 +610,16 @@ class Runtime:
                 run_id=result.run_id,
             )
 
-        await self._events.emit("run_end", run_id=run_id, result=result)
+        await self._events.emit(
+            "run_end",
+            run_id=run_id,
+            result=result,
+            stats=RunEndStats(
+                total_turns=result.steps,
+                total_tokens=result.tokens_used,
+                total_cost_usd=result.cost_usd,
+            ),
+        )
 
         return result
 
@@ -2155,7 +2171,16 @@ class ChatSession:
             await events.emit("error", run_id=self._session_id, error=exc)
             raise
 
-        await events.emit("run_end", run_id=self._session_id, result=response)
+        await events.emit(
+            "run_end",
+            run_id=self._session_id,
+            result=response,
+            stats=RunEndStats(
+                total_turns=state.current_step if state else 0,
+                total_tokens=turn_tokens,
+                total_cost_usd=turn_cost,
+            ),
+        )
         return response
 
     async def stream(self, message: str) -> AsyncGenerator[StreamEvent, None]:

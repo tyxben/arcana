@@ -412,3 +412,104 @@ class TestAsyncWithoutGateway:
         msgs = _make_messages(4)
         result = await builder.abuild_conversation_context(msgs, turn=0)
         assert len(result) == len(msgs)
+
+
+# ---- Test: compression LLM call surfaces as lifecycle events ----
+
+
+class TestCompressionLifecycleEvents:
+    @pytest.mark.asyncio
+    async def test_compression_call_emits_llm_events(self):
+        """With an event emitter attached, the internal summarization call
+        surfaces as llm_request/llm_response observer events."""
+        from arcana.contracts.lifecycle import LLMRequestEvent, LLMResponseEvent
+        from arcana.contracts.trace import TraceContext
+
+        gateway = _make_mock_gateway("Summary of the middle section.")
+        builder = WorkingSetBuilder(
+            identity="System prompt.",
+            token_budget=TokenBudget(total_window=3000, response_reserve=200),
+            goal="find Python files",
+            gateway=gateway,
+        )
+
+        seen: list[tuple] = []
+
+        class _Emitter:
+            async def emit(self, event_name, **kwargs):
+                seen.append((event_name, kwargs.get("event")))
+
+        builder.set_event_emitter(_Emitter())
+
+        msgs = _make_large_messages()
+        await builder.abuild_conversation_context(
+            msgs, turn=5, trace_ctx=TraceContext(run_id="run-1")
+        )
+
+        names = [s[0] for s in seen]
+        assert names == ["llm_request", "llm_response"]
+        req, resp = seen[0][1], seen[1][1]
+        assert isinstance(req, LLMRequestEvent)
+        assert req.run_id == "run-1"
+        assert req.turn == 5
+        assert req.provider == "mock_provider"
+        assert req.model == "mock-model"
+        assert len(req.request_digest) == 16
+        assert isinstance(resp, LLMResponseEvent)
+        assert resp.success is True
+        assert resp.total_tokens == 70
+        assert resp.latency_ms >= 0
+
+    @pytest.mark.asyncio
+    async def test_compression_failure_emits_failed_response(self):
+        """A failing summarization call emits llm_response(success=False)
+        and still falls back to non-LLM compression."""
+        from arcana.contracts.lifecycle import LLMResponseEvent
+        from arcana.contracts.trace import TraceContext
+
+        gateway = _make_mock_gateway()
+        gateway.generate = AsyncMock(side_effect=RuntimeError("provider down"))
+        builder = WorkingSetBuilder(
+            identity="System prompt.",
+            token_budget=TokenBudget(total_window=3000, response_reserve=200),
+            goal="find Python files",
+            gateway=gateway,
+        )
+
+        seen: list[tuple] = []
+
+        class _Emitter:
+            async def emit(self, event_name, **kwargs):
+                seen.append((event_name, kwargs.get("event")))
+
+        builder.set_event_emitter(_Emitter())
+
+        msgs = _make_large_messages()
+        # The builder catches compression failures and falls back; the
+        # observer event still records the failed LLM call.
+        result = await builder.abuild_conversation_context(
+            msgs, turn=5, trace_ctx=TraceContext(run_id="run-1")
+        )
+        assert result  # fallback compression produced a context
+
+        names = [s[0] for s in seen]
+        assert names == ["llm_request", "llm_response"]
+        resp = seen[1][1]
+        assert isinstance(resp, LLMResponseEvent)
+        assert resp.success is False
+        assert "provider down" in (resp.error or "")
+
+    @pytest.mark.asyncio
+    async def test_no_emitter_no_events_no_error(self):
+        """Without an emitter the compression call behaves exactly as before."""
+        gateway = _make_mock_gateway("Summary.")
+        builder = WorkingSetBuilder(
+            identity="System prompt.",
+            token_budget=TokenBudget(total_window=3000, response_reserve=200),
+            goal="find Python files",
+            gateway=gateway,
+        )
+        msgs = _make_large_messages()
+        result = await builder.abuild_conversation_context(msgs, turn=5)
+        gateway.generate.assert_called_once()
+        assert any("LLM summary" in (m.content or "") for m in result)

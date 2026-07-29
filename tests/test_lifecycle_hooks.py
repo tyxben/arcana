@@ -1,9 +1,9 @@
 """Tests for V2 lifecycle (observer) hooks.
 
 The V2 ConversationAgent notifies observer hooks registered via
-``Runtime.on(name, callback)`` at turn/tool boundaries (plus run-level events
-on the chat path). Observers cannot block or rewrite the run, and a raising
-observer is swallowed (fail open).
+``Runtime.on(name, callback)`` at turn/tool/LLM-call boundaries (plus
+run-level events on the chat path). Observers cannot block or rewrite the
+run, and a raising observer is swallowed (fail open).
 """
 
 from __future__ import annotations
@@ -15,6 +15,9 @@ from pydantic import ValidationError
 
 import arcana
 from arcana.contracts.lifecycle import (
+    LLMRequestEvent,
+    LLMResponseEvent,
+    RunEndStats,
     ToolEndEvent,
     ToolStartEvent,
     TurnEndEvent,
@@ -80,6 +83,19 @@ class TestLifecyclePayloads:
         ev = TurnStartEvent(run_id="r", turn=1)
         with pytest.raises(ValidationError):
             ev.turn = 2
+
+    def test_new_payloads_are_frozen(self):
+        req = LLMRequestEvent(
+            run_id="r", turn=1, provider="p", model="m", request_digest="d" * 16
+        )
+        with pytest.raises(ValidationError):
+            req.turn = 2
+        resp = LLMResponseEvent(run_id="r", turn=1, provider="p", model="m")
+        with pytest.raises(ValidationError):
+            resp.success = False
+        stats = RunEndStats(total_turns=1)
+        with pytest.raises(ValidationError):
+            stats.total_turns = 2
 
     def test_payload_fields(self):
         te = TurnEndEvent(
@@ -280,3 +296,202 @@ class TestObserverFailOpen:
         # return value changed nothing.
         assert ran["look"] is True
         assert seen[0][1].success is True
+
+
+# ---------------------------------------------------------------------------
+# LLM call observer events (llm_request / llm_response)
+# ---------------------------------------------------------------------------
+
+
+class TestLLMCallEvents:
+    @pytest.mark.asyncio
+    async def test_llm_events_fire_in_main_loop(self):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tools=[look])
+        rt._gateway.generate = AsyncMock(
+            side_effect=[_call("look", '{"x": "a"}'), _text("done")]
+        )
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        seen = _record(rt, ["llm_request", "llm_response"])
+        async with rt.chat() as c:
+            await c.send("use the tool")
+
+        names = [s[0] for s in seen]
+        # Two provider calls (tool-calling turn, then the final answer turn).
+        assert names == [
+            "llm_request", "llm_response",
+            "llm_request", "llm_response",
+        ]
+        req = seen[0][1]
+        assert isinstance(req, LLMRequestEvent)
+        assert req.turn == 1
+        assert req.provider == "ollama"
+        assert req.model
+        assert len(req.request_digest) == 16  # canonical_hash, never the prompt
+
+        resp = seen[1][1]
+        assert isinstance(resp, LLMResponseEvent)
+        assert resp.turn == 1
+        assert resp.model == "m"
+        assert resp.total_tokens == 15
+        assert resp.finish_reason == "tool_calls"
+        assert resp.success is True
+        assert resp.error is None
+        assert resp.latency_ms >= 0
+
+    @pytest.mark.asyncio
+    async def test_llm_events_fire_on_direct_answer(self):
+        """The direct-answer fast path wraps its single provider call too."""
+        rt = _runtime()
+        rt._gateway.generate = AsyncMock(return_value=_text("hi there"))
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        seen = _record(rt, ["llm_request", "llm_response"])
+        await rt.run("hi")
+
+        names = [s[0] for s in seen]
+        assert names == ["llm_request", "llm_response"]
+        req, resp = seen[0][1], seen[1][1]
+        assert isinstance(req, LLMRequestEvent)
+        assert req.turn == 1
+        assert len(req.request_digest) == 16
+        assert isinstance(resp, LLMResponseEvent)
+        assert resp.success is True
+        assert resp.total_tokens == 30
+        assert resp.finish_reason == "stop"
+
+    @pytest.mark.asyncio
+    async def test_llm_response_reports_failure(self):
+        rt = _runtime()
+        rt._gateway.generate = AsyncMock(side_effect=RuntimeError("provider down"))
+        rt._gateway.stream = MagicMock(side_effect=RuntimeError("provider down"))
+
+        seen = _record(rt, ["llm_request", "llm_response"])
+        with pytest.raises(RuntimeError):
+            async with rt.chat() as c:
+                await c.send("hello")
+
+        names = [s[0] for s in seen]
+        assert names == ["llm_request", "llm_response"]
+        resp = seen[1][1]
+        assert resp.success is False
+        assert "provider down" in (resp.error or "")
+
+
+# ---------------------------------------------------------------------------
+# ToolStartEvent.arguments
+# ---------------------------------------------------------------------------
+
+
+class TestToolStartArguments:
+    @pytest.mark.asyncio
+    async def test_tool_start_carries_arguments(self):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tools=[look])
+        rt._gateway.generate = AsyncMock(
+            side_effect=[_call("look", '{"x": "a"}'), _text("done")]
+        )
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        seen = _record(rt, ["tool_start"])
+        async with rt.chat() as c:
+            await c.send("go")
+
+        tool_start = seen[0][1]
+        assert tool_start.arguments == {"x": "a"}
+
+
+# ---------------------------------------------------------------------------
+# run_end aggregate stats
+# ---------------------------------------------------------------------------
+
+
+class TestRunEndStats:
+    @pytest.mark.asyncio
+    async def test_run_end_stats_on_run(self):
+        rt = _runtime()
+        rt._gateway.generate = AsyncMock(return_value=_text("hi there"))
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        stats_seen: list[RunEndStats] = []
+        rt.on("run_end", lambda **k: stats_seen.append(k.get("stats")))
+
+        result = await rt.run("hi")
+
+        assert len(stats_seen) == 1
+        stats = stats_seen[0]
+        assert isinstance(stats, RunEndStats)
+        # Aggregates come from the run's own accounting, not a new meter.
+        assert stats.total_turns == result.steps
+        assert stats.total_tokens == result.tokens_used
+        assert stats.total_cost_usd == result.cost_usd
+
+    @pytest.mark.asyncio
+    async def test_run_end_stats_on_chat(self):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tools=[look])
+        rt._gateway.generate = AsyncMock(
+            side_effect=[_call("look", '{"x": "a"}'), _text("done")]
+        )
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        stats_seen: list[RunEndStats] = []
+        rt.on("run_end", lambda **k: stats_seen.append(k.get("stats")))
+
+        async with rt.chat() as c:
+            r = await c.send("use the tool")
+
+        assert len(stats_seen) == 1
+        stats = stats_seen[0]
+        assert isinstance(stats, RunEndStats)
+        assert stats.total_turns == 2  # tool-calling turn + final answer turn
+        assert stats.total_tokens == r.tokens_used == 45
+        assert stats.total_cost_usd == r.cost_usd
+
+
+# ---------------------------------------------------------------------------
+# New events stay observers: fail-open, no return channel
+# ---------------------------------------------------------------------------
+
+
+class TestNewEventsFailOpen:
+    @pytest.mark.asyncio
+    async def test_raising_llm_observers_do_not_crash_run(self):
+        rt = _runtime()
+        rt._gateway.generate = AsyncMock(return_value=_text("answer"))
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        def boom(**k):
+            raise RuntimeError("observer blew up")
+
+        rt.on("llm_request", boom)
+        rt.on("llm_response", boom)
+
+        async with rt.chat() as c:
+            r = await c.send("hello")
+        assert r.content == "answer"
+
+    @pytest.mark.asyncio
+    async def test_llm_observer_return_value_is_ignored(self):
+        rt = _runtime()
+        rt._gateway.generate = AsyncMock(return_value=_text("answer"))
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        # An llm_request observer that "tries" to veto by returning False —
+        # there is no channel for the value to influence execution.
+        rt.on("llm_request", lambda **k: False)
+        rt.on("llm_response", lambda **k: False)
+
+        async with rt.chat() as c:
+            r = await c.send("hello")
+        assert r.content == "answer"

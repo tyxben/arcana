@@ -127,6 +127,11 @@ class WorkingSetBuilder:
         # layer, excluded from compression, and surfaced in decisions.
         self._pin_state: Any | None = None
 
+        # Optional observer event emitter (the Runtime's event bus), set via
+        # set_event_emitter. Used to surface the internal compression LLM
+        # call as llm_request/llm_response lifecycle events. Fail-open.
+        self._event_emitter: Any = None
+
     @property
     def budget(self) -> TokenBudget:
         return self._budget
@@ -158,6 +163,25 @@ class WorkingSetBuilder:
         Passing ``None`` disables pin rendering.
         """
         self._pin_state = pin_state
+
+    def set_event_emitter(self, emitter: Any) -> None:
+        """Attach the observer event emitter for internal LLM calls.
+
+        The builder's LLM compression call is an LLM call like any other;
+        when an emitter is attached it surfaces as ``llm_request`` /
+        ``llm_response`` lifecycle events. Hooks are observers: fail-open,
+        no return channel.
+        """
+        self._event_emitter = emitter
+
+    async def _emit_lifecycle(self, event: str, payload: Any) -> None:
+        """Notify observer lifecycle hooks. Fail-open; never blocks."""
+        if self._event_emitter is None:
+            return
+        try:
+            await self._event_emitter.emit(event, event=payload)
+        except Exception:  # pragma: no cover - defensive belt-and-suspenders
+            logger.debug("lifecycle emit failed for %s", event, exc_info=True)
 
     def set_explicit_skills(self, skill_names: list[str] | None) -> None:
         """Set per-run skill names that should be injected when available."""
@@ -1356,7 +1380,7 @@ class WorkingSetBuilder:
         ):
             try:
                 summary_text = await self._compress_with_llm(
-                    middle, summary_budget, trace_ctx=trace_ctx
+                    middle, summary_budget, turn=turn, trace_ctx=trace_ctx
                 )
                 summary_msg = Message(role=MessageRole.USER, content=summary_text)
                 result = head + [summary_msg] + tail
@@ -1433,6 +1457,7 @@ class WorkingSetBuilder:
         messages: list[Message],
         budget_tokens: int,
         *,
+        turn: int = 0,
         trace_ctx: Any = None,
     ) -> str:
         """Use a cheap LLM to summarize middle messages semantically.
@@ -1440,6 +1465,7 @@ class WorkingSetBuilder:
         Args:
             messages: The middle messages to compress.
             budget_tokens: Maximum token count for the resulting summary.
+            turn: Conversation turn number, surfaced on lifecycle events.
             trace_ctx: Optional trace context so the summarization LLM call is
                 audited like any other (Trace Everything).
 
@@ -1507,7 +1533,55 @@ class WorkingSetBuilder:
                 if isinstance(dm, str) and dm:
                     config = config.model_copy(update={"model_id": dm})
 
-        response = await self._gateway.generate(request, config, trace_ctx=trace_ctx)
+        # Observer lifecycle hooks around the compression call: it is an LLM
+        # call like any other, so surface it the same way (fail-open).
+        import time as _time
+
+        from arcana.contracts.lifecycle import LLMRequestEvent, LLMResponseEvent
+        from arcana.utils.hashing import canonical_hash
+
+        run_id = trace_ctx.run_id if trace_ctx is not None else ""
+        await self._emit_lifecycle(
+            "llm_request",
+            LLMRequestEvent(
+                run_id=run_id,
+                turn=turn,
+                provider=config.provider,
+                model=config.model_id,
+                request_digest=canonical_hash(request),
+            ),
+        )
+        _llm_start = _time.monotonic()
+        try:
+            response = await self._gateway.generate(request, config, trace_ctx=trace_ctx)
+        except Exception as exc:
+            await self._emit_lifecycle(
+                "llm_response",
+                LLMResponseEvent(
+                    run_id=run_id,
+                    turn=turn,
+                    provider=config.provider,
+                    model=config.model_id,
+                    latency_ms=int((_time.monotonic() - _llm_start) * 1000),
+                    success=False,
+                    error=str(exc),
+                ),
+            )
+            raise
+        await self._emit_lifecycle(
+            "llm_response",
+            LLMResponseEvent(
+                run_id=run_id,
+                turn=turn,
+                provider=config.provider,
+                model=response.model or config.model_id,
+                total_tokens=response.usage.total_tokens if response.usage else 0,
+                cached_tokens=response.usage.cached_tokens if response.usage else None,
+                latency_ms=int((_time.monotonic() - _llm_start) * 1000),
+                finish_reason=response.finish_reason or "",
+                success=True,
+            ),
+        )
         # Record usage so the agent can fold compression cost into the
         # reported total + budget (otherwise long conversations under-count).
         self._last_compression_usage = response.usage

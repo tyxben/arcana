@@ -13,13 +13,16 @@ surfaces is what prevents an observer hook from becoming a hidden planner
 
 The run-level ``run_start`` / ``run_end`` / ``error`` events keep their
 historical keyword-argument payloads (``run_id`` / ``goal`` / ``result`` /
-``error``) for backward compatibility; only the new turn/tool events carry
-these typed objects.
+``error``) for backward compatibility; only the new turn/tool/LLM events
+carry these typed objects. ``run_end`` additionally carries a typed
+``stats=`` aggregate (:class:`RunEndStats`) alongside the historical kwargs.
 """
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class _LifecycleEvent(BaseModel):
@@ -54,6 +57,7 @@ class ToolStartEvent(_LifecycleEvent):
     turn: int
     tool_name: str
     tool_call_id: str = ""
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 class ToolEndEvent(_LifecycleEvent):
@@ -65,3 +69,44 @@ class ToolEndEvent(_LifecycleEvent):
     tool_call_id: str = ""
     success: bool = True
     error: str | None = None
+
+
+class LLMRequestEvent(_LifecycleEvent):
+    """Emitted before each provider LLM call.
+
+    Carries a canonical digest of the request, never the prompt itself --
+    hook payloads stay evidence-shaped like the trace defaults.
+    """
+
+    run_id: str
+    turn: int
+    provider: str
+    model: str
+    request_digest: str  # canonical_hash of the LLMRequest
+
+
+class LLMResponseEvent(_LifecycleEvent):
+    """Emitted after each provider LLM call, success or failure."""
+
+    run_id: str
+    turn: int
+    provider: str
+    model: str
+    total_tokens: int = 0
+    cached_tokens: int | None = None  # prompt-cache hits, when reported
+    latency_ms: int = 0
+    finish_reason: str = ""
+    success: bool = True
+    error: str | None = None
+
+
+class RunEndStats(_LifecycleEvent):
+    """Aggregate usage attached to the run-level ``run_end`` event.
+
+    Spares run-level observers from re-aggregating turn events. Sourced from
+    the run's existing state/budget accounting -- no separate metering.
+    """
+
+    total_turns: int = 0
+    total_tokens: int = 0
+    total_cost_usd: float = 0.0
