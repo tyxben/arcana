@@ -2400,15 +2400,35 @@ class ChatSession:
         from arcana.contracts.llm import Message, MessageRole
 
         # 1. Append user message to persistent history
-        self._messages.append(Message(role=MessageRole.USER, content=message))
+        user_message = Message(role=MessageRole.USER, content=message)
+        self._messages.append(user_message)
         self._turn_count += 1
 
         # 2. Build ConversationAgent for this send
         agent = self._build_agent(message)
 
-        # 3. Stream events from agent
-        async for event in agent.astream(message):
-            yield event
+        # 3. Stream events from agent. Same rollback as send(): the agent
+        # works on a copy of the history, so an abort mid-stream — error,
+        # cancellation, or the consumer closing the generator before
+        # completion — leaves exactly one mutation, the appended user
+        # message. Roll it back so it cannot dangle unanswered.
+        try:
+            async for event in agent.astream(message):
+                yield event
+        except (GeneratorExit, asyncio.CancelledError):
+            # Abandonment, not an error: no full reply was delivered. Roll
+            # back and re-raise (GeneratorExit must propagate for generator
+            # cleanup); no error event for these.
+            if self._messages and self._messages[-1] is user_message:
+                self._messages.pop()
+            raise
+        except Exception as exc:
+            if self._messages and self._messages[-1] is user_message:
+                self._messages.pop()
+            await self._runtime._events.emit(
+                "error", run_id=self._session_id, error=exc
+            )
+            raise
 
         # 4. Update persistent state
         state = agent._state

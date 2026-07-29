@@ -758,3 +758,89 @@ class TestFailedSendRollsBackUserMessage:
             roles = [m.role for m in c._messages]
             assert roles == [MessageRole.SYSTEM, MessageRole.USER, MessageRole.ASSISTANT]
             assert c._messages[1].content == "second question"
+
+
+# ---------------------------------------------------------------------------
+# Failed/abandoned stream() rolls back the appended user message
+# ---------------------------------------------------------------------------
+
+
+class TestFailedStreamRollsBackUserMessage:
+    @pytest.mark.asyncio
+    async def test_budget_abort_mid_stream_rolls_back(self):
+        """A budget stop mid-stream re-raises; history is restored to its
+        pre-stream state (no unanswered user message)."""
+        from arcana.contracts.llm import MessageRole
+        from arcana.gateway.base import BudgetExceededError
+        from arcana.sdk import tool
+
+        @tool(side_effect="read")
+        def look(x: str) -> str:
+            """Look something up."""
+            return "data"
+
+        rt = Runtime(
+            providers={"ollama": ""},
+            config=RuntimeConfig(default_provider="ollama"),
+            tools=[look],
+            budget=Budget(max_tokens=10),  # trips after the first 15-token turn
+        )
+        rt._gateway.generate = AsyncMock(
+            side_effect=[_make_tool_call_response("look", {"x": "a"})]
+        )
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        async with rt.chat() as c:
+            with pytest.raises(BudgetExceededError):
+                async for _ in c.stream("first question"):
+                    pass
+
+            # The appended user message was rolled back.
+            assert [m.role for m in c._messages] == [MessageRole.SYSTEM]
+
+            # A retry does not duplicate the user message and completes.
+            c._budget_tracker.max_tokens = 1000
+            rt._gateway.generate = AsyncMock(
+                return_value=_make_text_response("second answer")
+            )
+            events = [e async for e in c.stream("second question")]
+
+            assert StreamEventType.RUN_COMPLETE in [e.event_type for e in events]
+            roles = [m.role for m in c._messages]
+            assert roles == [MessageRole.SYSTEM, MessageRole.USER, MessageRole.ASSISTANT]
+            assert c._messages[1].content == "second question"
+
+    @pytest.mark.asyncio
+    async def test_abandoned_stream_rolls_back(self):
+        """Closing the generator before completion (GeneratorExit) also
+        rolls back — the consumer never got a full reply."""
+        from arcana.contracts.llm import MessageRole
+        from arcana.sdk import tool
+
+        @tool(side_effect="read")
+        def look(x: str) -> str:
+            """Look something up."""
+            return "data"
+
+        rt = Runtime(
+            providers={"ollama": ""},
+            config=RuntimeConfig(default_provider="ollama"),
+            tools=[look],
+        )
+        # Many turns available: tool call first, so the stream stays open
+        # after the first yielded event.
+        rt._gateway.generate = AsyncMock(
+            side_effect=[
+                _make_tool_call_response("look", {"x": "a"}),
+                _make_text_response("final answer"),
+            ]
+        )
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        async with rt.chat() as c:
+            gen = c.stream("question")
+            async for _event in gen:
+                break  # abandon after the first event
+            await gen.aclose()
+
+            assert [m.role for m in c._messages] == [MessageRole.SYSTEM]
