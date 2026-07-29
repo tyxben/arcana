@@ -40,6 +40,9 @@ All notable changes to Arcana will be documented in this file.
   and also when the consumer abandons the generator early
   (`GeneratorExit` / cancellation). The stream path now emits the run-level
   `error` observer event on failure, matching `send()`.
+- A budget-paused turn now emits a paired `turn_end` observer event
+  (`TurnEndEvent.paused=True`, new additive field) instead of leaving an
+  unpaired `turn_start`.
 
 ## [1.1.0] - 2026-07-07
 

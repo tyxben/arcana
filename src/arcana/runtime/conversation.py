@@ -414,6 +414,23 @@ class ConversationAgent:
                     # template as max_turns exhaustion. Partial progress is
                     # kept and a checkpoint is forced for later resume.
                     state = await self._pause_for_budget(state, messages, exc)
+                    # Pair the turn_start emitted at the top of this turn:
+                    # a paused turn ends here, before any LLM call ran.
+                    yield StreamEvent(
+                        event_type=StreamEventType.TURN_END,
+                        run_id=run_id,
+                        step_id=str(state.current_step),
+                        turn_tokens=0,
+                        turn_cost_usd=0.0,
+                    )
+                    await self._emit_lifecycle(
+                        "turn_end",
+                        TurnEndEvent(
+                            run_id=run_id,
+                            turn=self._current_turn,
+                            paused=True,
+                        ),
+                    )
                     break
                 self.budget_tracker.consume_iteration()
 

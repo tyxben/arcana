@@ -48,6 +48,9 @@ class TurnEndEvent(_LifecycleEvent):
     tool_calls_made: int = 0
     completed: bool = False
     failed: bool = False
+    # True when the turn ended in a budget pause (no LLM call ran this
+    # turn). Emitted so a paused turn's turn_start stays paired.
+    paused: bool = False
 
 
 class ToolStartEvent(_LifecycleEvent):
