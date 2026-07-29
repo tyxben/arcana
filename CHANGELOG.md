@@ -33,6 +33,9 @@ All notable changes to Arcana will be documented in this file.
 
 - The `ConversationAgent` resume loop now folds token usage into its budget
   tracker (previously a resumed run never accumulated toward budget limits).
+- `ChatSession.send()` now rolls back the appended user message when the
+  turn aborts (e.g. budget exhaustion), so the history no longer keeps a
+  dangling unanswered user message that a retry would duplicate.
 
 ## [1.1.0] - 2026-07-07
 

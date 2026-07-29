@@ -706,3 +706,55 @@ class TestChatSessionSeedHistory:
         session = ChatSession(runtime=rt)
         session.seed_history([{"role": "system", "content": "skipped"}])
         rt._trace_writer.write.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Failed send() rolls back the appended user message
+# ---------------------------------------------------------------------------
+
+
+class TestFailedSendRollsBackUserMessage:
+    @pytest.mark.asyncio
+    async def test_budget_abort_leaves_no_dangling_user_message(self):
+        """A budget stop mid-send re-raises, and the persistent history is
+        restored to its pre-send state (no unanswered user message)."""
+        from arcana.contracts.llm import MessageRole
+        from arcana.gateway.base import BudgetExceededError
+        from arcana.sdk import tool
+
+        @tool(side_effect="read")
+        def look(x: str) -> str:
+            """Look something up."""
+            return "data"
+
+        rt = Runtime(
+            providers={"ollama": ""},
+            config=RuntimeConfig(default_provider="ollama"),
+            tools=[look],
+            budget=Budget(max_tokens=10),  # trips after the first 15-token turn
+        )
+        rt._gateway.generate = AsyncMock(
+            side_effect=[_make_tool_call_response("look", {"x": "a"})]
+        )
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        async with rt.chat() as c:
+            with pytest.raises(BudgetExceededError):
+                await c.send("first question")
+
+            # The appended user message was rolled back — history is exactly
+            # what it was before the failed send (system prompt only).
+            assert [m.role for m in c._messages] == [MessageRole.SYSTEM]
+
+            # A retry does not duplicate the user message and completes
+            # normally once the budget allows it.
+            c._budget_tracker.max_tokens = 1000
+            rt._gateway.generate = AsyncMock(
+                return_value=_make_text_response("second answer")
+            )
+            r = await c.send("second question")
+
+            assert r.content == "second answer"
+            roles = [m.role for m in c._messages]
+            assert roles == [MessageRole.SYSTEM, MessageRole.USER, MessageRole.ASSISTANT]
+            assert c._messages[1].content == "second question"

@@ -2303,9 +2303,10 @@ class ChatSession:
             from arcana.sdk import build_content_blocks
 
             content_blocks = build_content_blocks(message, images)
-            self._messages.append(Message(role=MessageRole.USER, content=content_blocks))
+            user_message = Message(role=MessageRole.USER, content=content_blocks)
         else:
-            self._messages.append(Message(role=MessageRole.USER, content=message))
+            user_message = Message(role=MessageRole.USER, content=message)
+        self._messages.append(user_message)
         self._turn_count += 1
 
         # Run-level observer hooks for the chat path. Keyed by session_id
@@ -2367,6 +2368,12 @@ class ChatSession:
                 context_report=context_report,
             )
         except Exception as exc:
+            # Roll back the user message appended in step 1. The agent works
+            # on a copy of the history, so on failure the only mutation to
+            # persistent history is that message -- leaving it would dangle
+            # a user turn with no assistant reply and duplicate it on retry.
+            if self._messages and self._messages[-1] is user_message:
+                self._messages.pop()
             await events.emit("error", run_id=self._session_id, error=exc)
             raise
 
