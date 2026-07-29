@@ -227,6 +227,7 @@ runtime = arcana.Runtime(providers={...}, config=config)
 | `default_model` | `str \| None` | `None` | Default model ID. If `None`, uses the provider's built-in default |
 | `max_turns` | `int` | `20` | Default maximum turns per run |
 | `trace_dir` | `str` | `"./traces"` | Directory for trace output files |
+| `checkpoint_dir` | `str` | `"./checkpoints"` | Directory for budget pause/resume checkpoints. Only used with `on_budget_exceeded="pause"` |
 | `system_prompt` | `str \| None` | `None` | Default system prompt for agents |
 
 ---
@@ -252,6 +253,37 @@ There is also a lower-level `Budget` in `arcana.contracts.llm` used for individu
 | `max_tokens` | `int \| None` | `None` | Maximum tokens for this request |
 | `max_cost_usd` | `float \| None` | `None` | Maximum cost for this request |
 | `max_time_ms` | `int \| None` | `None` | Maximum time in milliseconds |
+
+### Budget pause/resume — `on_budget_exceeded`
+
+By default an exhausted budget raises `BudgetExceededError`. With
+`on_budget_exceeded="pause"` (Runtime-level or per-run), a budget stop
+instead exits gracefully at a turn boundary: the run returns
+`RunResult(status="paused", success=False)` with the best partial answer,
+and forces a resumable checkpoint under `RuntimeConfig.checkpoint_dir`
+(default `./checkpoints`; the default `"raise"` path creates no checkpoint
+files). `Runtime.resume` continues the same run with additional budget:
+
+```python
+runtime = arcana.Runtime(
+    providers={...},
+    budget=arcana.Budget(max_cost_usd=1.0),
+    on_budget_exceeded="pause",          # "raise" (default) | "pause"
+)
+
+result = await runtime.run("big task")
+if result.status == "paused":            # "completed" | "paused" | "failed"
+    result = await runtime.resume(
+        result.run_id,
+        additional_budget=arcana.Budget(max_cost_usd=2.0),
+    )
+```
+
+The resumed run keeps the same `run_id` and trace; the new budget tracker's
+limits are seeded as `used + additional` so prior spending counts against
+the total. Resuming an unknown, non-paused, or tampered checkpoint raises
+a clear error. Pause/resume currently covers `runtime.run()` /
+`arcana.run()` only — chat, chain, and batch paths keep raise-on-exceeded.
 
 ---
 

@@ -1,0 +1,270 @@
+"""Tests for budget pause/resume (I3).
+
+With ``on_budget_exceeded="pause"`` a budget stop becomes a graceful,
+resumable pause instead of an exception: the run exits at a turn boundary
+with ``RunResult(status="paused")``, forces a ``"budget_paused"`` checkpoint,
+and ``Runtime.resume`` continues the same run with additional budget.
+The default ``"raise"`` path is byte-for-byte unchanged.
+"""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+import arcana
+from arcana.contracts.llm import LLMResponse, TokenUsage, ToolCallRequest
+from arcana.gateway.base import BudgetExceededError
+from arcana.runtime.exceptions import HashVerificationError
+from arcana.runtime_core import Budget, Runtime, RuntimeConfig
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _text(t: str, pt: int = 10, ct: int = 20) -> LLMResponse:
+    return LLMResponse(
+        content=t,
+        tool_calls=None,
+        usage=TokenUsage(prompt_tokens=pt, completion_tokens=ct, total_tokens=pt + ct),
+        model="m",
+        finish_reason="stop",
+    )
+
+
+def _call_with_text(text: str, name: str, arguments: str, cid: str = "tc-1") -> LLMResponse:
+    """Assistant text + tool call in one turn (keeps a partial answer)."""
+    return LLMResponse(
+        content=text,
+        tool_calls=[ToolCallRequest(id=cid, name=name, arguments=arguments)],
+        usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        model="m",
+        finish_reason="tool_calls",
+    )
+
+
+def _runtime(
+    tmp_path,
+    *,
+    tools=None,
+    on_budget_exceeded: str = "raise",
+    max_tokens: int = 500_000,
+) -> Runtime:
+    return Runtime(
+        providers={"ollama": ""},
+        tools=tools,
+        budget=Budget(max_tokens=max_tokens),
+        config=RuntimeConfig(
+            default_provider="ollama",
+            checkpoint_dir=str(tmp_path),
+        ),
+        on_budget_exceeded=on_budget_exceeded,  # type: ignore[arg-type]
+    )
+
+
+def _mock_gateway(rt: Runtime, responses: list[LLMResponse]) -> None:
+    rt._gateway.generate = AsyncMock(side_effect=responses)
+    rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+
+def _checkpoint_lines(tmp_path, run_id: str) -> list[dict]:
+    f = tmp_path / f"{run_id}.checkpoints.jsonl"
+    assert f.exists(), "expected a checkpoint file for the paused run"
+    return [json.loads(line) for line in f.read_text().splitlines() if line.strip()]
+
+
+# ---------------------------------------------------------------------------
+# Pause
+# ---------------------------------------------------------------------------
+
+
+class TestBudgetPause:
+    @pytest.mark.asyncio
+    async def test_pause_returns_resumable_result(self, tmp_path):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], on_budget_exceeded="pause", max_tokens=10)
+        _mock_gateway(rt, [_call_with_text("Working on it…", "look", '{"x": "a"}')])
+
+        run_end: list[dict] = []
+        rt.on("run_end", lambda **k: run_end.append(k))
+
+        result = await rt.run("use the tool then continue")
+
+        # Pause is a result, not an error.
+        assert result.status == "paused"
+        assert result.success is False
+        assert result.output == "Working on it…"  # best partial answer kept
+        assert result.tokens_used == 15
+        # Observers still see run_end as usual.
+        assert len(run_end) == 1
+        assert run_end[0]["stats"].total_tokens == 15
+
+    @pytest.mark.asyncio
+    async def test_pause_forces_budget_paused_checkpoint(self, tmp_path):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], on_budget_exceeded="pause", max_tokens=10)
+        _mock_gateway(rt, [_call_with_text("Working on it…", "look", '{"x": "a"}')])
+
+        result = await rt.run("use the tool then continue")
+
+        snapshots = _checkpoint_lines(tmp_path, result.run_id)
+        paused = [s for s in snapshots if s["checkpoint_reason"] == "budget_paused"]
+        assert len(paused) == 1
+        assert paused[0]["is_resumable"] is True
+        assert paused[0]["state"]["status"] == "paused"
+        # Conversation synced for resume: tool result message is present.
+        roles = [m["role"] for m in paused[0]["state"]["messages"]]
+        assert "tool" in roles
+
+
+# ---------------------------------------------------------------------------
+# Resume
+# ---------------------------------------------------------------------------
+
+
+class TestBudgetResume:
+    @pytest.mark.asyncio
+    async def test_resume_completes_with_additional_budget(self, tmp_path):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], on_budget_exceeded="pause", max_tokens=10)
+        _mock_gateway(rt, [
+            _call_with_text("Working on it…", "look", '{"x": "a"}'),
+            _text("final answer"),
+        ])
+
+        paused = await rt.run("use the tool then continue")
+        assert paused.status == "paused"
+
+        result = await rt.resume(paused.run_id, additional_budget=Budget(max_tokens=1000))
+
+        assert result.run_id == paused.run_id  # same run continues
+        assert result.status == "completed"
+        assert result.success is True
+        assert result.output == "final answer"
+        # Usage accumulates across pause + resume.
+        assert result.tokens_used == 15 + 30
+        assert result.tokens_used > paused.tokens_used
+
+    @pytest.mark.asyncio
+    async def test_resume_can_pause_again(self, tmp_path):
+        """A resumed run that exhausts its budget pauses again (cycle)."""
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], on_budget_exceeded="pause", max_tokens=10)
+        _mock_gateway(rt, [
+            _call_with_text("step one", "look", '{"x": "a"}'),
+            _call_with_text("step two", "look", '{"x": "b"}'),
+        ])
+
+        paused = await rt.run("keep going")
+        # Barely any extra budget: one more turn runs, then pauses again.
+        again = await rt.resume(paused.run_id, additional_budget=Budget(max_tokens=10))
+
+        assert again.status == "paused"
+        assert again.run_id == paused.run_id
+        assert again.tokens_used == 15 + 15
+
+
+# ---------------------------------------------------------------------------
+# Default path unchanged
+# ---------------------------------------------------------------------------
+
+
+class TestDefaultRaisePath:
+    @pytest.mark.asyncio
+    async def test_default_still_raises_and_writes_no_checkpoints(self, tmp_path):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], max_tokens=10)  # on_budget_exceeded unset
+        _mock_gateway(rt, [_call_with_text("Working on it…", "look", '{"x": "a"}')])
+
+        with pytest.raises(BudgetExceededError):
+            await rt.run("use the tool then continue")
+
+        # No StateManager was wired: zero checkpoint files.
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_per_run_override_pauses_without_runtime_flag(self, tmp_path):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], max_tokens=10)  # runtime default "raise"
+        _mock_gateway(rt, [_call_with_text("Working on it…", "look", '{"x": "a"}')])
+
+        result = await rt.run("use the tool then continue", on_budget_exceeded="pause")
+        assert result.status == "paused"
+
+    def test_invalid_mode_rejected(self, tmp_path):
+        with pytest.raises(ValueError, match="on_budget_exceeded"):
+            _runtime(tmp_path, on_budget_exceeded="explode")
+
+
+# ---------------------------------------------------------------------------
+# Resume guardrails
+# ---------------------------------------------------------------------------
+
+
+class TestResumeGuardrails:
+    @pytest.mark.asyncio
+    async def test_resume_unknown_run_id(self, tmp_path):
+        rt = _runtime(tmp_path)
+        with pytest.raises(ValueError, match="No checkpoint found"):
+            await rt.resume("nonexistent-run", additional_budget=Budget())
+
+    @pytest.mark.asyncio
+    async def test_resume_completed_run_rejected(self, tmp_path):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], on_budget_exceeded="pause", max_tokens=10)
+        _mock_gateway(rt, [
+            _call_with_text("Working on it…", "look", '{"x": "a"}'),
+            _text("final answer"),
+        ])
+
+        paused = await rt.run("use the tool then continue")
+        done = await rt.resume(paused.run_id, additional_budget=Budget(max_tokens=1000))
+        assert done.status == "completed"
+
+        with pytest.raises(ValueError, match="not paused"):
+            await rt.resume(paused.run_id, additional_budget=Budget(max_tokens=1000))
+
+    @pytest.mark.asyncio
+    async def test_resume_tampered_snapshot_rejected(self, tmp_path):
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], on_budget_exceeded="pause", max_tokens=10)
+        _mock_gateway(rt, [_call_with_text("Working on it…", "look", '{"x": "a"}')])
+
+        paused = await rt.run("use the tool then continue")
+
+        # Tamper: rewrite the checkpoint file with mutated state but the
+        # original hash.
+        f = tmp_path / f"{paused.run_id}.checkpoints.jsonl"
+        lines = [json.loads(line) for line in f.read_text().splitlines() if line.strip()]
+        lines[-1]["state"]["tokens_used"] = 999999
+        f.write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+        with pytest.raises(HashVerificationError):
+            await rt.resume(paused.run_id, additional_budget=Budget(max_tokens=1000))
