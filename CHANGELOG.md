@@ -28,6 +28,11 @@ All notable changes to Arcana will be documented in this file.
   `RunResult` gained an additive `status` field
   (`"completed" | "paused" | "failed"`); the default `"raise"` behavior is
   unchanged.
+- `arcana.Budget` gained optional `max_time_ms` / `max_iterations` fields
+  (additive; default `None` = no limit), enforced by the same
+  `BudgetTracker` everywhere a runtime budget is consumed — runs, chat,
+  pools, subagents, and pause/resume. `max_iterations` is a pause-able
+  budget constraint, distinct from `max_turns` loop structure.
 
 ### Fixed
 

@@ -21,11 +21,95 @@ class TestBudget:
         b = Budget()
         assert b.max_cost_usd == 10.0
         assert b.max_tokens == 500_000
+        assert b.max_time_ms is None
+        assert b.max_iterations is None
 
     def test_custom(self):
         b = Budget(max_cost_usd=0.5, max_tokens=1000)
         assert b.max_cost_usd == 0.5
         assert b.max_tokens == 1000
+
+    def test_optional_limits(self):
+        b = Budget(max_time_ms=5000, max_iterations=3)
+        assert b.max_time_ms == 5000
+        assert b.max_iterations == 3
+
+
+class TestBudgetOptionalLimitsEnforced:
+    """arcana.Budget(max_iterations=...) flows into the run's tracker."""
+
+    @pytest.mark.asyncio
+    async def test_max_iterations_raises_via_public_budget(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from arcana.contracts.llm import LLMResponse, TokenUsage, ToolCallRequest
+        from arcana.gateway.base import BudgetExceededError
+        from arcana.sdk import tool
+
+        @tool(side_effect="read")
+        def look(x: str) -> str:
+            """Look something up."""
+            return "data"
+
+        rt = Runtime(
+            providers={"ollama": ""},
+            config=RuntimeConfig(default_provider="ollama"),
+            tools=[look],
+            budget=Budget(max_iterations=1),
+        )
+        rt._gateway.generate = AsyncMock(
+            return_value=LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(id="tc-1", name="look", arguments='{"x": "a"}')
+                ],
+                usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                model="m",
+                finish_reason="tool_calls",
+            )
+        )
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        # Turn 1 consumes the single iteration; turn 2's budget check trips.
+        with pytest.raises(BudgetExceededError, match="Iteration budget"):
+            await rt.run("keep using the tool")
+
+    @pytest.mark.asyncio
+    async def test_max_iterations_pause_via_public_budget(self, tmp_path):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from arcana.contracts.llm import LLMResponse, TokenUsage, ToolCallRequest
+        from arcana.sdk import tool
+
+        @tool(side_effect="read")
+        def look(x: str) -> str:
+            """Look something up."""
+            return "data"
+
+        rt = Runtime(
+            providers={"ollama": ""},
+            config=RuntimeConfig(
+                default_provider="ollama", checkpoint_dir=str(tmp_path)
+            ),
+            tools=[look],
+            budget=Budget(max_iterations=1),
+            on_budget_exceeded="pause",
+        )
+        rt._gateway.generate = AsyncMock(
+            return_value=LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(id="tc-1", name="look", arguments='{"x": "a"}')
+                ],
+                usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                model="m",
+                finish_reason="tool_calls",
+            )
+        )
+        rt._gateway.stream = MagicMock(side_effect=NotImplementedError)
+
+        result = await rt.run("keep using the tool")
+        assert result.status == "paused"
 
 
 class TestRuntimeConfig:

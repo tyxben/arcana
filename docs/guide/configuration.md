@@ -245,6 +245,8 @@ runtime = arcana.Runtime(providers={...}, budget=budget)
 |---|---|---|---|
 | `max_cost_usd` | `float` | `10.0` | Maximum cost in USD |
 | `max_tokens` | `int` | `500_000` | Maximum total tokens |
+| `max_time_ms` | `int \| None` | `None` | Optional wall-clock limit; enforced by the run's budget tracker |
+| `max_iterations` | `int \| None` | `None` | Optional turn-iteration cap as a *budget* constraint (exhaustion raises `BudgetExceededError`, pause-able). Distinct from `max_turns`, which is loop structure and ends the run gracefully |
 
 There is also a lower-level `Budget` in `arcana.contracts.llm` used for individual LLM requests:
 

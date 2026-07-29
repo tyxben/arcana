@@ -147,6 +147,12 @@ class Budget(BaseModel):
 
     max_cost_usd: float = 10.0
     max_tokens: int = 500_000
+    # Optional extras, enforced by the same BudgetTracker. None = no limit.
+    # max_iterations is a budget constraint (exhaustion raises
+    # BudgetExceededError, pause-able) — distinct from max_turns, which is
+    # loop structure (exhaustion ends the run gracefully).
+    max_time_ms: int | None = None
+    max_iterations: int | None = None
 
 
 class ChainStep(BaseModel):
@@ -717,8 +723,15 @@ class Runtime:
         tracker = BudgetTracker(
             max_cost_usd=saved.cost_usd + additional_budget.max_cost_usd,
             max_tokens=saved.tokens_used + additional_budget.max_tokens,
+            max_time_ms=additional_budget.max_time_ms,
+            max_iterations=(
+                saved.current_step + additional_budget.max_iterations
+                if additional_budget.max_iterations is not None
+                else None
+            ),
             tokens_used=saved.tokens_used,
             cost_usd=saved.cost_usd,
+            iterations_used=saved.current_step,
         )
 
         from arcana.context.builder import WorkingSetBuilder
@@ -1431,6 +1444,8 @@ class Runtime:
             budget_tracker = BudgetTracker(
                 max_cost_usd=budget.max_cost_usd,
                 max_tokens=budget.max_tokens,
+                max_time_ms=budget.max_time_ms,
+                max_iterations=budget.max_iterations,
             )
 
         return AgentPool(
@@ -1794,6 +1809,8 @@ class Runtime:
         return BudgetTracker(
             max_cost_usd=self._budget_policy.max_cost_usd,
             max_tokens=self._budget_policy.max_tokens,
+            max_time_ms=self._budget_policy.max_time_ms,
+            max_iterations=self._budget_policy.max_iterations,
         )
 
     def _resolve_model_config(self) -> ModelConfig:
@@ -1880,6 +1897,8 @@ class Session:
         self.budget = BudgetTracker(
             max_cost_usd=self._budget_config.max_cost_usd,
             max_tokens=self._budget_config.max_tokens,
+            max_time_ms=self._budget_config.max_time_ms,
+            max_iterations=self._budget_config.max_iterations,
         )
 
     async def run(self, goal: str) -> RunResult:
@@ -2249,6 +2268,8 @@ class ChatSession:
             self._budget_tracker = BudgetTracker(
                 max_cost_usd=self._budget_config.max_cost_usd,
                 max_tokens=self._budget_config.max_tokens,
+                max_time_ms=self._budget_config.max_time_ms,
+                max_iterations=self._budget_config.max_iterations,
             )
 
         self._total_tokens = 0

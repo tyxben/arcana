@@ -166,6 +166,8 @@ class SubagentService:
             self._service_tracker = BudgetTracker(
                 max_cost_usd=budget.max_cost_usd,
                 max_tokens=budget.max_tokens,
+                max_time_ms=budget.max_time_ms,
+                max_iterations=budget.max_iterations,
             )
 
     # ------------------------------------------------------------------
@@ -381,6 +383,8 @@ class SubagentService:
             return BudgetTracker(
                 max_cost_usd=cfg.budget.max_cost_usd,
                 max_tokens=cfg.budget.max_tokens,
+                max_time_ms=cfg.budget.max_time_ms,
+                max_iterations=cfg.budget.max_iterations,
             )
         return self._service_tracker
 
