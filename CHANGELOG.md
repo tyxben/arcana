@@ -36,6 +36,10 @@ All notable changes to Arcana will be documented in this file.
 - `ChatSession.send()` now rolls back the appended user message when the
   turn aborts (e.g. budget exhaustion), so the history no longer keeps a
   dangling unanswered user message that a retry would duplicate.
+- `ChatSession.stream()` rolls back the same way on mid-stream errors,
+  and also when the consumer abandons the generator early
+  (`GeneratorExit` / cancellation). The stream path now emits the run-level
+  `error` observer event on failure, matching `send()`.
 
 ## [1.1.0] - 2026-07-07
 
