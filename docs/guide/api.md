@@ -352,6 +352,25 @@ async def chain(
 | `budget` | `Budget \| None` | `None` | Budget for the entire chain. |
 
 **Returns:** `ChainResult` with per-step outputs accessible via `result.steps["name"]`.
+`ChainResult` also carries `status` (`"completed"` / `"paused"` / `"failed"`),
+`paused_step`, and `paused_run_id`.
+
+With `on_budget_exceeded="pause"`, a budget-paused step stops the chain and
+returns a partial `ChainResult(status="paused")` — prior step outputs are
+preserved and the paused run can be continued with a **manual relay**:
+
+```python
+result = await runtime.chain([...], budget=arcana.Budget(max_cost_usd=1.0))
+if result.status == "paused":
+    step_result = await runtime.resume(
+        result.paused_run_id,
+        additional_budget=arcana.Budget(max_cost_usd=2.0),
+    )
+    # re-invoke chain() for the remaining steps with step_result.output as context
+```
+
+(With the default `"raise"` mode, a budget stop propagates
+`BudgetExceededError` out of `chain()`; pause mode is the recoverable path.)
 
 **Example**
 
@@ -562,9 +581,9 @@ runtime = arcana.Runtime(
 > | `arcana.RunResult` | `import arcana; arcana.RunResult` | `arcana.run()` (SDK convenience function) |
 > | `arcana.RuntimeResult` | `import arcana; arcana.RuntimeResult` | `Runtime.run()`, `Session.run()` |
 >
-> Both have the same fields (`output`, `parsed`, `success`, `steps`, `tokens_used`,
-> `cost_usd`, `run_id`), but they are **different classes** -- `isinstance`
-> checks will not match across them.
+> Both have the same fields (`output`, `parsed`, `success`, `status`, `steps`,
+> `tokens_used`, `cost_usd`, `run_id`), but they are **different classes** --
+> `isinstance` checks will not match across them.
 >
 > **Rule of thumb:** If you are type-checking results from `Runtime` or `Session`,
 > use `arcana.RuntimeResult`. If you are type-checking results from `arcana.run()`,
@@ -581,6 +600,7 @@ class RunResult(BaseModel):
     output: Any = None
     parsed: Any = None
     success: bool = False
+    status: str = "completed"
     steps: int = 0
     tokens_used: int = 0
     cost_usd: float = 0.0
@@ -594,6 +614,7 @@ class RunResult(BaseModel):
 | `output` | `Any` | `None` | The agent's final output (usually a string, or the parsed model when `response_format` succeeds). |
 | `parsed` | `BaseModel \| None` | `None` | Validated Pydantic instance when `response_format` is set and parsing succeeds. Always `BaseModel \| None` -- never a raw dict. |
 | `success` | `bool` | `False` | Whether the task completed successfully. |
+| `status` | `str` | `"completed"` | Final execution status: `"completed"` / `"paused"` / `"failed"`. `"paused"` means the run stopped on budget with `on_budget_exceeded="pause"` and can be continued via `Runtime.resume`. |
 | `steps` | `int` | `0` | Number of execution steps taken. |
 | `tokens_used` | `int` | `0` | Total tokens consumed (input + output). |
 | `cost_usd` | `float` | `0.0` | Estimated cost in USD. |
@@ -613,6 +634,7 @@ class RunResult(BaseModel):
     output: Any = None
     parsed: Any = None
     success: bool = False
+    status: str = "completed"
     steps: int = 0
     tokens_used: int = 0
     cost_usd: float = 0.0
@@ -634,17 +656,19 @@ class BatchResult(BaseModel):
     total_cost_usd: float = 0.0
     succeeded: int = 0
     failed: int = 0
+    paused: int = 0
 ```
 
 **Fields**
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `results` | `list[RunResult]` | `[]` | All results, preserving input order. Failed tasks have `success=False`. |
+| `results` | `list[RunResult]` | `[]` | All results, preserving input order. Failed tasks have `success=False` and `status="failed"`. |
 | `total_tokens` | `int` | `0` | Total tokens consumed across all tasks. |
 | `total_cost_usd` | `float` | `0.0` | Estimated total cost in USD. |
 | `succeeded` | `int` | `0` | Number of tasks that completed successfully. |
-| `failed` | `int` | `0` | Number of tasks that failed. |
+| `failed` | `int` | `0` | Number of tasks that did not succeed (includes paused tasks). |
+| `paused` | `int` | `0` | Number of tasks with `status="paused"` (subset of `failed`; each is resumable via its `run_id`). |
 
 ---
 

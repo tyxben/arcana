@@ -94,6 +94,11 @@ Out of scope (recorded, not lost):
   `_messages`, `runtime_core.py:2128-2193`). Deserves its own fix.
 - **Chain / batch pause.** `ChainStep` budget exhaustion stays an exception;
   propagating pause semantics through `ChainResult` is a follow-up design.
+
+  > **Update (2026-07-29)**: propagation implemented per
+  > `specs/chain-batch-pause-design.md` — `ChainResult.status` /
+  > `paused_step` / `paused_run_id` with manual-relay recovery, and a
+  > `BatchResult.paused` count. First-class chain resume stays out of scope.
 - **Direct-answer path.** One LLM call, no loop, nothing to pause.
 - **Two `Budget` models** (`runtime_core.py:145` vs `contracts/llm.py` via
   `gateway/budget.py`) remain unmerged; I3 touches only the runtime_core one.
