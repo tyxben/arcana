@@ -176,6 +176,11 @@ class ChainResult(BaseModel):
 
     output: Any = None  # Final step's output
     success: bool = False
+    # Final chain status: "completed" | "paused" | "failed". A paused chain
+    # stopped at a budget-paused step and carries the resume handle below.
+    status: str = "completed"
+    paused_step: str | None = None  # Name of the paused step/branch
+    paused_run_id: str | None = None  # run_id for runtime.resume (manual relay)
     steps: dict[str, Any] = Field(default_factory=dict)  # name -> output
     total_tokens: int = 0
     total_cost_usd: float = 0.0
@@ -189,6 +194,9 @@ class BatchResult(BaseModel):
     total_cost_usd: float = 0.0
     succeeded: int = 0
     failed: int = 0
+    # Count of results with status == "paused" (a subset of ``failed`` —
+    # paused runs are not successful, but they are resumable).
+    paused: int = 0
 
 
 class BudgetScope:
@@ -1085,6 +1093,14 @@ class Runtime:
                 or a ``list[ChainStep]`` (parallel branch).
             input: Initial input text fed as context to the first step
             budget: Shared budget across all steps
+
+        Budget behavior: with the default ``on_budget_exceeded="raise"``, a
+        budget stop propagates ``BudgetExceededError`` out of ``chain()``
+        (prior step outputs are lost — use pause mode for recoverable
+        runs). With ``"pause"``, the chain stops at the paused step and
+        returns a partial ``ChainResult(status="paused")`` carrying
+        ``paused_step`` / ``paused_run_id`` for a manual relay via
+        :meth:`resume`.
         """
         step_outputs: dict[str, Any] = {}
         total_tokens = 0
@@ -1097,7 +1113,19 @@ class Runtime:
             return Budget(
                 max_cost_usd=max(0.0, budget.max_cost_usd - total_cost_usd),
                 max_tokens=max(0, budget.max_tokens - total_tokens),
+                # Time/iteration limits are not divisible across steps;
+                # carry them through unchanged instead of dropping them.
+                max_time_ms=budget.max_time_ms,
+                max_iterations=budget.max_iterations,
             )
+
+        def _min_opt(a: int | None, b: int | None) -> int | None:
+            """min() over optional limits, treating None as unbounded."""
+            if a is None:
+                return b
+            if b is None:
+                return a
+            return min(a, b)
 
         def _effective_budget(step_budget: Budget | None) -> Budget | None:
             """Compute effective budget: min(step_budget, chain_remaining)."""
@@ -1108,6 +1136,8 @@ class Runtime:
                 return Budget(
                     max_cost_usd=min(step_budget.max_cost_usd, chain_remaining.max_cost_usd),
                     max_tokens=min(step_budget.max_tokens, chain_remaining.max_tokens),
+                    max_time_ms=_min_opt(step_budget.max_time_ms, chain_remaining.max_time_ms),
+                    max_iterations=_min_opt(step_budget.max_iterations, chain_remaining.max_iterations),
                 )
             return step_budget if step_budget is not None else chain_remaining
 
@@ -1153,11 +1183,15 @@ class Runtime:
                 branch_budget = Budget(
                     max_cost_usd=cost_share,
                     max_tokens=token_base + (1 if index < token_remainder else 0),
+                    max_time_ms=remaining.max_time_ms,
+                    max_iterations=remaining.max_iterations,
                 )
                 if step.budget is not None:
                     branch_budget = Budget(
                         max_cost_usd=min(step.budget.max_cost_usd, branch_budget.max_cost_usd),
                         max_tokens=min(step.budget.max_tokens, branch_budget.max_tokens),
+                        max_time_ms=_min_opt(step.budget.max_time_ms, branch_budget.max_time_ms),
+                        max_iterations=_min_opt(step.budget.max_iterations, branch_budget.max_iterations),
                     )
                 allocated.append(branch_budget)
             return allocated
@@ -1186,12 +1220,17 @@ class Runtime:
                 )
 
                 failed = False
+                paused: tuple[str, str] | None = None  # (branch name, run_id)
                 context_parts: list[str] = []
                 for name, result in results:
                     step_outputs[name] = result.output
                     total_tokens += result.tokens_used
                     total_cost_usd += result.cost_usd
-                    if not result.success:
+                    if result.status == "paused" and paused is None:
+                        # Multiple branches may pause in the same group; the
+                        # first one (in branch order) carries the contract.
+                        paused = (name, result.run_id)
+                    elif not result.success:
                         failed = True
                     if result.output is not None:
                         if isinstance(result.output, BaseModel):
@@ -1200,9 +1239,18 @@ class Runtime:
                             output_str = str(result.output)
                         context_parts.append(f"[{name}]:\n{output_str}")
 
+                # A paused branch is recoverable and carries the resume
+                # handle, so it takes precedence over plain failures.
+                if paused is not None:
+                    return ChainResult(
+                        output=None, success=False, status="paused",
+                        paused_step=paused[0], paused_run_id=paused[1],
+                        steps=step_outputs,
+                        total_tokens=total_tokens, total_cost_usd=total_cost_usd,
+                    )
                 if failed:
                     return ChainResult(
-                        output=None, success=False, steps=step_outputs,
+                        output=None, success=False, status="failed", steps=step_outputs,
                         total_tokens=total_tokens, total_cost_usd=total_cost_usd,
                     )
                 current_context = "\n\n".join(context_parts)
@@ -1222,9 +1270,20 @@ class Runtime:
                 total_tokens += result.tokens_used
                 total_cost_usd += result.cost_usd
 
+                if result.status == "paused":
+                    # Stop the chain but keep the resume handle: the caller
+                    # can runtime.resume(paused_run_id, ...) and relay the
+                    # output into a fresh chain for the remaining steps.
+                    return ChainResult(
+                        output=result.output, success=False, status="paused",
+                        paused_step=step.name, paused_run_id=result.run_id,
+                        steps=step_outputs,
+                        total_tokens=total_tokens, total_cost_usd=total_cost_usd,
+                    )
                 if not result.success:
                     return ChainResult(
-                        output=result.output, success=False, steps=step_outputs,
+                        output=result.output, success=False, status="failed",
+                        steps=step_outputs,
                         total_tokens=total_tokens, total_cost_usd=total_cost_usd,
                     )
 
@@ -1295,6 +1354,7 @@ class Runtime:
                     return RunResult(
                         output=str(exc),
                         success=False,
+                        status="failed",
                     )
 
         # Copy each task dict so pop doesn't mutate caller's data
@@ -1306,6 +1366,7 @@ class Runtime:
         total_cost = sum(r.cost_usd for r in results)
         succeeded = sum(1 for r in results if r.success)
         failed = sum(1 for r in results if not r.success)
+        paused = sum(1 for r in results if r.status == "paused")
 
         return BatchResult(
             results=list(results),
@@ -1313,6 +1374,7 @@ class Runtime:
             total_cost_usd=total_cost,
             succeeded=succeeded,
             failed=failed,
+            paused=paused,
         )
 
     # ------------------------------------------------------------------

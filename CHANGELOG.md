@@ -33,6 +33,13 @@ All notable changes to Arcana will be documented in this file.
   `BudgetTracker` everywhere a runtime budget is consumed — runs, chat,
   pools, subagents, and pause/resume. `max_iterations` is a pause-able
   budget constraint, distinct from `max_turns` loop structure.
+- Chain/batch pause propagation: `ChainResult` gained `status`,
+  `paused_step`, and `paused_run_id` — with `on_budget_exceeded="pause"` a
+  budget-paused step (or parallel branch) stops the chain with prior step
+  outputs preserved and the resume handle kept; recovery is a manual relay
+  via `Runtime.resume`. `BatchResult` gained a `paused` count, and
+  raise-mode batch failures now correctly report `status="failed"`.
+  Chain budget redistribution now preserves `max_time_ms` / `max_iterations`.
 
 ### Fixed
 

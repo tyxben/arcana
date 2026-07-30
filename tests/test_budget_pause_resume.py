@@ -307,3 +307,158 @@ class TestResumeGuardrails:
 
         with pytest.raises(HashVerificationError):
             await rt.resume(paused.run_id, additional_budget=Budget(max_tokens=1000))
+
+
+# ---------------------------------------------------------------------------
+# Chain pause propagation
+# ---------------------------------------------------------------------------
+
+
+class TestChainPause:
+    @pytest.mark.asyncio
+    async def test_sequential_step_pause_stops_chain_with_handle(self, tmp_path):
+        """A budget-paused step stops the chain; ChainResult carries the
+        paused step name and run_id, and prior step outputs survive."""
+        from arcana.runtime_core import ChainStep
+
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], on_budget_exceeded="pause")
+        _mock_gateway(rt, [
+            _text("filtered"),  # step 1: 30 tokens, completes
+            _call_with_text("Working on it…", "look", '{"x": "a"}'),  # step 2 turn 1
+            _text("done"),  # consumed by the manual resume
+        ])
+
+        result = await rt.chain(
+            [
+                ChainStep(name="filter", goal="summarize this"),
+                ChainStep(name="lookup", goal="use the tool then continue", tools=[look]),
+            ],
+            budget=Budget(max_tokens=40),  # step 2 gets 40 - 30 = 10 tokens
+        )
+
+        assert result.status == "paused"
+        assert result.success is False
+        assert result.paused_step == "lookup"
+        assert result.paused_run_id
+        # Prior step outputs are preserved (steps still stores output values).
+        assert result.steps["filter"] == "filtered"
+        assert result.steps["lookup"] == "Working on it…"
+
+        # Manual relay: resume the paused run with more budget.
+        resumed = await rt.resume(
+            result.paused_run_id, additional_budget=Budget(max_tokens=1000)
+        )
+        assert resumed.status == "completed"
+        assert resumed.output == "done"
+
+    @pytest.mark.asyncio
+    async def test_parallel_branch_pause_same_contract(self, tmp_path):
+        """A paused parallel branch stops the chain with the branch name;
+        the first paused branch (in branch order) carries the contract."""
+        from arcana.runtime_core import ChainStep
+
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], on_budget_exceeded="pause")
+        _mock_gateway(rt, [
+            _call_with_text("branch a", "look", '{"x": "a"}'),
+            _call_with_text("branch b", "look", '{"x": "b"}'),
+        ])
+
+        result = await rt.chain(
+            [
+                [
+                    ChainStep(name="a", goal="use the tool then continue", tools=[look]),
+                    ChainStep(name="b", goal="use the tool then continue", tools=[look]),
+                ]
+            ],
+            budget=Budget(max_tokens=20),  # 10 tokens per branch
+        )
+
+        assert result.status == "paused"
+        assert result.success is False
+        assert result.paused_step == "a"
+        assert result.paused_run_id
+        assert result.steps["a"] == "branch a"
+        assert result.steps["b"] == "branch b"
+
+    @pytest.mark.asyncio
+    async def test_chain_budget_rebuild_keeps_max_iterations(self, tmp_path):
+        """_chain_remaining_budget preserves max_iterations: a chain budget
+        of 1 iteration constrains the step's turn loop."""
+        from arcana.runtime_core import ChainStep
+
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], on_budget_exceeded="pause")
+        _mock_gateway(rt, [_call_with_text("Working…", "look", '{"x": "a"}')])
+
+        result = await rt.chain(
+            [ChainStep(name="s", goal="use the tool then continue", tools=[look])],
+            budget=Budget(max_iterations=1),
+        )
+
+        # The step consumed its single iteration on turn 1 and paused on
+        # turn 2's budget check — proof the field survived the rebuild.
+        assert result.status == "paused"
+        assert result.paused_step == "s"
+        rt._gateway.generate.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Batch pause/failure accounting
+# ---------------------------------------------------------------------------
+
+
+class TestBatchPause:
+    @pytest.mark.asyncio
+    async def test_raise_mode_failure_status_is_failed(self, tmp_path):
+        """Raise-mode task failure synthesizes status="failed" (not the
+        "completed" default contradicting success=False)."""
+        rt = _runtime(tmp_path)
+        rt._gateway.generate = AsyncMock(side_effect=RuntimeError("provider down"))
+        rt._gateway.stream = MagicMock(side_effect=RuntimeError("provider down"))
+
+        batch = await rt.run_batch([{"goal": "boom"}])
+
+        assert batch.failed == 1
+        assert batch.paused == 0
+        assert batch.results[0].success is False
+        assert batch.results[0].status == "failed"
+
+    @pytest.mark.asyncio
+    async def test_pause_mode_task_counted_and_resumable(self, tmp_path):
+        """A paused batch task flows through with status/run_id; the batch
+        paused count reflects it and the run_id resumes."""
+        @arcana.tool(side_effect="read")
+        async def look(x: str) -> str:
+            return "data"
+
+        rt = _runtime(tmp_path, tools=[look], on_budget_exceeded="pause")
+        _mock_gateway(rt, [
+            _call_with_text("Working on it…", "look", '{"x": "a"}'),
+            _text("done"),  # consumed by the manual resume
+        ])
+
+        batch = await rt.run_batch([
+            {"goal": "use the tool then continue", "budget": Budget(max_tokens=10)},
+        ])
+
+        assert batch.paused == 1
+        assert batch.succeeded == 0
+        assert batch.results[0].status == "paused"
+        assert batch.results[0].run_id
+
+        resumed = await rt.resume(
+            batch.results[0].run_id, additional_budget=Budget(max_tokens=1000)
+        )
+        assert resumed.status == "completed"
+        assert resumed.output == "done"
