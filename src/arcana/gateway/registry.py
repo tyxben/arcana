@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from arcana.contracts.llm import LLMRequest, LLMResponse, ModelConfig, StreamChunk
 from arcana.contracts.trace import TraceContext
@@ -153,6 +153,39 @@ class ModelGatewayRegistry:
             delay = max(delay, hint)
         return min(delay, 60.0)
 
+    @staticmethod
+    def _fallback_config(
+        config: ModelConfig, fallback_name: str, fallback: ModelGateway
+    ) -> ModelConfig:
+        """Build the config to use against a fallback provider.
+
+        The primary provider's model_id usually does not exist on the
+        fallback provider (e.g. sending "MiniMax-M3" to DeepSeek is a 400),
+        so prefer the fallback provider's own ``default_model`` when it
+        exposes a non-empty one. Best effort: keep the original model_id
+        when the fallback provider has no default_model.
+        """
+        default_model = getattr(fallback, "default_model", None)
+        if isinstance(default_model, str) and default_model:
+            update: dict[str, Any] = {"provider": fallback_name, "model_id": default_model}
+            if default_model != config.model_id:
+                logger.info(
+                    "Fallback provider '%s' does not serve model '%s'; "
+                    "using its default model '%s'",
+                    fallback_name, config.model_id, default_model,
+                )
+                # The swapped-in model may be a reasoning model; an
+                # untouched max_tokens default would starve its thinking
+                # budget, so apply the reasoning-aware default.
+                if config.max_tokens == ModelConfig.model_fields["max_tokens"].default:
+                    from arcana.utils.models import default_max_tokens_for
+
+                    reasoning_mt = default_max_tokens_for(default_model)
+                    if reasoning_mt is not None:
+                        update["max_tokens"] = reasoning_mt
+            return config.model_copy(update=update)
+        return config.model_copy(update={"provider": fallback_name})
+
     async def generate(
         self,
         request: LLMRequest,
@@ -211,7 +244,7 @@ class ModelGatewayRegistry:
                 "Provider '%s' exhausted retries; falling back to '%s'",
                 provider_name, fallback_name,
             )
-            fallback_config = config.model_copy(update={"provider": fallback_name})
+            fallback_config = self._fallback_config(config, fallback_name, fallback)
             for attempt in range(1 + self._max_retries):
                 try:
                     if attempt > 0 and last_error is not None:
@@ -305,7 +338,7 @@ class ModelGatewayRegistry:
                 fb = self._providers.get(fb_name)
                 if fb is not None:
                     candidates.append(
-                        (fb_name, fb, config.model_copy(update={"provider": fb_name}))
+                        (fb_name, fb, self._fallback_config(config, fb_name, fb))
                     )
 
         last_error: ProviderError | None = None

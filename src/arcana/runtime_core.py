@@ -285,6 +285,13 @@ class RuntimeConfig(BaseModel):
 
     default_provider: str = "deepseek"
     default_model: str | None = None
+    # Optional runtime-wide defaults applied to every ModelConfig the
+    # runtime resolves (run / chat / stream / resume). None = keep the
+    # ModelConfig defaults (timeout 30000 ms, max_tokens 4096) unchanged.
+    # Reasoning models routinely exceed 30s on multi-message calls; set
+    # default_timeout_ms here instead of wrapping each call site.
+    default_timeout_ms: int | None = None
+    default_max_tokens: int | None = None
     max_turns: int = 20
     trace_dir: str = "./traces"
     # Checkpoint storage for budget pause/resume. Only used when
@@ -861,7 +868,7 @@ class Runtime:
                     resolved_model = p.default_model
                 else:
                     raise ValueError(f"No default model for provider '{resolved_provider}'")
-            model_config = ModelConfig(provider=resolved_provider, model_id=resolved_model)
+            model_config = self._build_model_config(resolved_provider, resolved_model)
         else:
             model_config = self._resolve_model_config()
         classifier = RuleBasedClassifier() if auto_route else None
@@ -1899,7 +1906,29 @@ class Runtime:
                     "Pass default_model in RuntimeConfig or register a provider with a default_model."
                 )
                 raise ValueError(msg)
-        return ModelConfig(provider=provider_name, model_id=model_id)
+        return self._build_model_config(provider_name, model_id)
+
+    def _build_model_config(self, provider_name: str, model_id: str) -> ModelConfig:
+        """Build a ModelConfig, applying runtime-level LLM call defaults.
+
+        ``RuntimeConfig.default_timeout_ms`` / ``default_max_tokens``
+        override the ModelConfig defaults (30000 ms / 4096 tokens) when
+        set. When ``default_max_tokens`` is None, reasoning models get a
+        larger default (``utils/models.DEFAULT_REASONING_MAX_TOKENS``) so
+        their thinking budget is not starved; otherwise the ModelConfig
+        defaults apply unchanged.
+        Explicitly constructed ModelConfig instances are never touched.
+        """
+        from arcana.utils.models import default_max_tokens_for
+
+        overrides: dict[str, Any] = {}
+        if self._config.default_timeout_ms is not None:
+            overrides["timeout_ms"] = self._config.default_timeout_ms
+        if self._config.default_max_tokens is not None:
+            overrides["max_tokens"] = self._config.default_max_tokens
+        elif (reasoning_mt := default_max_tokens_for(model_id)) is not None:
+            overrides["max_tokens"] = reasoning_mt
+        return ModelConfig(provider=provider_name, model_id=model_id, **overrides)
 
 
 class Session:
@@ -1979,7 +2008,7 @@ class Session:
                     resolved_model_id = p.default_model
                 else:
                     raise ValueError(f"No default model for provider '{resolved_provider}'")
-            model_config = ModelConfig(provider=resolved_provider, model_id=resolved_model_id)
+            model_config = self._runtime._build_model_config(resolved_provider, resolved_model_id)
         else:
             model_config = self._runtime._resolve_model_config()
 
@@ -2572,7 +2601,7 @@ class ChatSession:
                     resolved_model = p.default_model
                 else:
                     raise ValueError(f"No default model for provider '{resolved_provider}'")
-            model_config = ModelConfig(provider=resolved_provider, model_id=resolved_model)
+            model_config = self._runtime._build_model_config(resolved_provider, resolved_model)
         else:
             model_config = self._runtime._resolve_model_config()
 

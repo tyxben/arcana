@@ -227,6 +227,7 @@ Key parameters for `arcana.run()`:
 - `context`: Additional context (dict or string) injected into the goal
 - `on_parse_error`: Callback `(raw_string, error) -> BaseModel | None` for structured output parse failures. **Scope**: fires only on `json.JSONDecodeError` or `pydantic.ValidationError` (LLM returned text that doesn't match the schema). Does NOT fire on provider-level format rejection (`ProviderError`) -- those are handled by provider capability detection / auto-downgrade.
 - `on_budget_exceeded`: `"raise"` (default) propagates `BudgetExceededError`; `"pause"` returns a resumable `RunResult(status="paused")` with a forced checkpoint. Also on `Runtime(...)`.
+- `timeout_ms` / `max_tokens`: Per-request LLM call overrides (default None = `ModelConfig` defaults 30000 ms / 4096 tokens). Also on `RuntimeConfig` as `default_timeout_ms` / `default_max_tokens`. When `max_tokens` is not pinned, reasoning models (reasoner/R1/o-series/QwQ/GLM-Z1/*-thinking) default to 16384 — see `arcana.utils.models`; provider fallback applies the same bump when the swapped-in fallback default model is a reasoning model.
 
 Runtime methods also include:
 - `runtime.run_batch(tasks, ...)`: Execute multiple tasks concurrently. Returns list of `BatchResult` (each wraps success/failure per task).

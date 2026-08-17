@@ -210,6 +210,86 @@ class TestRuntimeInit:
         assert rt._budget_policy.max_tokens == 500_000
 
 
+class TestRuntimeConfigModelDefaults:
+    """RuntimeConfig.default_timeout_ms / default_max_tokens flow into
+    every ModelConfig the runtime resolves (None = ModelConfig defaults)."""
+
+    def test_defaults_are_none(self):
+        config = RuntimeConfig()
+        assert config.default_timeout_ms is None
+        assert config.default_max_tokens is None
+
+    def test_resolve_model_config_keeps_modelconfig_defaults(self):
+        rt = Runtime(
+            providers={"ollama": ""},
+            config=RuntimeConfig(default_provider="ollama"),
+        )
+        mc = rt._resolve_model_config()
+        assert mc.timeout_ms == 30000
+        assert mc.max_tokens == 4096
+
+    def test_resolve_model_config_applies_runtime_defaults(self):
+        rt = Runtime(
+            providers={"ollama": ""},
+            config=RuntimeConfig(
+                default_provider="ollama",
+                default_timeout_ms=120_000,
+                default_max_tokens=16_384,
+            ),
+        )
+        mc = rt._resolve_model_config()
+        assert mc.timeout_ms == 120_000
+        assert mc.max_tokens == 16_384
+
+    def test_build_model_config_partial_override(self):
+        """Setting only one default leaves the other at the ModelConfig default."""
+        rt = Runtime(
+            providers={"ollama": ""},
+            config=RuntimeConfig(
+                default_provider="ollama",
+                default_timeout_ms=90_000,
+            ),
+        )
+        mc = rt._build_model_config("ollama", "llama3.2")
+        assert mc.timeout_ms == 90_000
+        assert mc.max_tokens == 4096
+
+
+class TestConversationAgentModelDefaults:
+    """ConversationAgent applies default_timeout_ms/default_max_tokens when
+    it resolves the ModelConfig itself (no explicit model_config passed)."""
+
+    def _make_agent(self, **kwargs):
+        from arcana.runtime.conversation import ConversationAgent
+
+        provider = MagicMock()
+        provider.default_model = "mock-model"
+        gateway = MagicMock()
+        gateway.default_provider = "mock"
+        gateway.get = MagicMock(return_value=provider)
+        return ConversationAgent(gateway=gateway, model_config=None, **kwargs)
+
+    def test_agent_resolution_keeps_modelconfig_defaults(self):
+        agent = self._make_agent()
+        mc = agent._resolve_model_config()
+        assert mc.timeout_ms == 30000
+        assert mc.max_tokens == 4096
+
+    def test_agent_resolution_applies_defaults(self):
+        agent = self._make_agent(default_timeout_ms=120_000, default_max_tokens=8192)
+        mc = agent._resolve_model_config()
+        assert mc.timeout_ms == 120_000
+        assert mc.max_tokens == 8192
+
+    def test_explicit_model_config_untouched(self):
+        from arcana.contracts.llm import ModelConfig
+
+        explicit = ModelConfig(provider="mock", model_id="pinned", timeout_ms=5000)
+        agent = self._make_agent(default_timeout_ms=120_000)
+        agent.model_config = explicit
+        assert agent._resolve_model_config() is explicit
+
+
 class TestRuntimeRun:
     @pytest.mark.asyncio
     async def test_run_requires_provider(self):
