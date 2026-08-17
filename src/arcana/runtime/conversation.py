@@ -121,12 +121,19 @@ class ConversationAgent:
         tool_calling_hints: dict[str, str] | None = None,
         event_emitter: Any = None,
         on_budget_exceeded: str = "raise",
+        default_timeout_ms: int | None = None,
+        default_max_tokens: int | None = None,
     ) -> None:
         if on_budget_exceeded not in ("raise", "pause"):
             raise ValueError(
                 f"on_budget_exceeded must be 'raise' or 'pause', got {on_budget_exceeded!r}"
             )
         self._on_budget_exceeded = on_budget_exceeded
+        # LLM call defaults applied only when the agent resolves the
+        # ModelConfig itself (no explicit model_config was passed).
+        # None = keep the ModelConfig defaults (30000 ms / 4096 tokens).
+        self._default_timeout_ms = default_timeout_ms
+        self._default_max_tokens = default_max_tokens
         self.gateway = gateway
         self.model_config = model_config
         self.tool_gateway = tool_gateway
@@ -1516,7 +1523,18 @@ class ConversationAgent:
                 "Pass model_config explicitly or register a provider with a default_model."
             )
             raise ValueError(msg)
-        return ModelConfig(provider=provider_name, model_id=model_id)
+        overrides: dict[str, Any] = {}
+        if self._default_timeout_ms is not None:
+            overrides["timeout_ms"] = self._default_timeout_ms
+        if self._default_max_tokens is not None:
+            overrides["max_tokens"] = self._default_max_tokens
+        else:
+            from arcana.utils.models import default_max_tokens_for
+
+            reasoning_mt = default_max_tokens_for(model_id)
+            if reasoning_mt is not None:
+                overrides["max_tokens"] = reasoning_mt
+        return ModelConfig(provider=provider_name, model_id=model_id, **overrides)
 
     # ------------------------------------------------------------------
     # Error diagnosis

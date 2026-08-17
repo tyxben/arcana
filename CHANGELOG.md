@@ -2,10 +2,24 @@
 
 All notable changes to Arcana will be documented in this file.
 
-## [Unreleased]
+## [1.2.0] - 2026-08-17
 
 ### Added
 
+- `RuntimeConfig` gained optional `default_timeout_ms` / `default_max_tokens`
+  fields (additive; default `None` = the `ModelConfig` defaults of 30000 ms /
+  4096 tokens apply unchanged). When set, they flow into every `ModelConfig`
+  the runtime resolves — `run` / `chat` / `stream` / `resume` — so
+  long-thinking reasoning models no longer need per-call wrappers.
+  `arcana.run()` gained matching `timeout_ms` / `max_tokens` parameters, and
+  `ConversationAgent` accepts `default_timeout_ms` / `default_max_tokens`
+  for the config it resolves internally when no explicit `model_config`
+  is passed. When `max_tokens` is not pinned anywhere, reasoning models
+  (DeepSeek reasoner/R1, OpenAI o-series, QwQ, GLM-Z1, *-thinking variants)
+  now default to 16384 completion tokens instead of 4096 so their thinking
+  budget is not starved (`arcana.utils.models.DEFAULT_REASONING_MAX_TOKENS`);
+  provider fallback applies the same bump when the swapped-in fallback
+  default model is a reasoning model.
 - Lifecycle observer events `llm_request` / `llm_response` wrap every
   provider LLM call (main loop, direct-answer fast path, resume loop, and
   the context builder's internal compression call). Frozen payloads carry a
@@ -43,6 +57,13 @@ All notable changes to Arcana will be documented in this file.
 
 ### Fixed
 
+- Provider fallback now sends the fallback provider's own `default_model`
+  instead of the primary's `model_id`. Previously a fallback call carried
+  the primary's model ID verbatim (e.g. `MiniMax-M3` sent to DeepSeek),
+  which the fallback API rejects with a 400, so fallback chains could never
+  succeed across providers with different model names. Applies to both
+  `generate()` and `stream()`; when the fallback provider exposes no
+  `default_model`, the original `model_id` is kept (best effort).
 - The `ConversationAgent` resume loop now folds token usage into its budget
   tracker (previously a resumed run never accumulated toward budget limits).
 - `ChatSession.send()` now rolls back the appended user message when the

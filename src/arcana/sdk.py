@@ -389,6 +389,8 @@ async def run(
     skill_paths: list[str] | None = None,
     skills: list[str] | None = None,
     on_budget_exceeded: Literal["raise", "pause"] | None = None,
+    timeout_ms: int | None = None,
+    max_tokens: int | None = None,
 ) -> RunResult:
     """
     Run an agent to accomplish a goal.
@@ -431,6 +433,10 @@ async def run(
         on_budget_exceeded: ``"raise"`` (default) propagates
             ``BudgetExceededError`` when the budget runs out; ``"pause"``
             returns a resumable ``RunResult(status="paused")`` instead.
+        timeout_ms: Per-request LLM timeout in milliseconds. When None,
+            the ModelConfig default (30000) applies.
+        max_tokens: Max completion tokens per LLM request. When None,
+            the ModelConfig default (4096) applies.
         on_parse_error: Optional callback invoked when the LLM returns
             text that cannot be parsed into the ``response_format`` model.
             Receives ``(raw_string, error)`` where *error* is a
@@ -475,6 +481,8 @@ async def run(
     config = RuntimeConfig(
         default_provider=provider,
         default_model=model,
+        default_timeout_ms=timeout_ms,
+        default_max_tokens=max_tokens,
         skill_paths=skill_paths or [],
     )
     rt = Runtime(

@@ -338,3 +338,120 @@ class TestRegistryInit:
         chain = registry.get_fallback_chain("primary")
         chain.append("extra")
         assert registry.get_fallback_chain("primary") == ["fallback"]
+
+
+# ── Fallback Model Resolution Tests ─────────────────────────────────
+
+
+class RecordingProvider(FakeProvider):
+    """FakeProvider that records the config of the last generate/stream call."""
+
+    default_model: str | None = None
+
+    def __init__(self, *args, default_model: str | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.default_model = default_model
+        self.last_config = None
+
+    async def generate(self, request, config, trace_ctx=None):
+        self.last_config = config
+        return await super().generate(request, config, trace_ctx)
+
+    async def stream(self, request, config, trace_ctx=None):
+        self.last_config = config
+        async for chunk in super().stream(request, config, trace_ctx):
+            yield chunk
+
+
+class TestFallbackModelResolution:
+    """Fallback providers should be called with their own default model.
+
+    The primary provider's model_id usually does not exist on the fallback
+    provider's API (e.g. sending "MiniMax-M3" to DeepSeek is a 400), so the
+    registry swaps in the fallback provider's ``default_model`` when it
+    exposes one.
+    """
+
+    @pytest.mark.asyncio
+    async def test_fallback_uses_its_default_model(self):
+        registry = ModelGatewayRegistry(max_retries=0, retry_base_delay_ms=1)
+        primary = FakeProvider("primary", errors=[RateLimitError("fail", "primary")])
+        fallback = RecordingProvider(
+            "fallback",
+            responses=[_ok_response("from fallback")],
+            default_model="fallback-default",
+        )
+        registry.register("primary", primary)
+        registry.register("fallback", fallback)
+        registry.set_fallback_chain("primary", ["fallback"])
+
+        config = ModelConfig(provider="primary", model_id="primary-only-model", max_tokens=123)
+        result = await registry.generate(_make_request(), config)
+
+        assert result.content == "from fallback"
+        assert fallback.last_config.provider == "fallback"
+        assert fallback.last_config.model_id == "fallback-default"
+        # Other config fields are carried over unchanged
+        assert fallback.last_config.max_tokens == 123
+
+    @pytest.mark.asyncio
+    async def test_fallback_without_default_model_keeps_model_id(self):
+        """Best effort: no default_model on the fallback -> keep model_id."""
+        registry = ModelGatewayRegistry(max_retries=0, retry_base_delay_ms=1)
+        primary = FakeProvider("primary", errors=[RateLimitError("fail", "primary")])
+        fallback = RecordingProvider("fallback", responses=[_ok_response("ok")])
+        registry.register("primary", primary)
+        registry.register("fallback", fallback)
+        registry.set_fallback_chain("primary", ["fallback"])
+
+        await registry.generate(_make_request(), _make_config())
+        assert fallback.last_config.model_id == "test-model"
+
+    @pytest.mark.asyncio
+    async def test_fallback_with_empty_default_model_keeps_model_id(self):
+        registry = ModelGatewayRegistry(max_retries=0, retry_base_delay_ms=1)
+        primary = FakeProvider("primary", errors=[RateLimitError("fail", "primary")])
+        fallback = RecordingProvider(
+            "fallback", responses=[_ok_response("ok")], default_model=""
+        )
+        registry.register("primary", primary)
+        registry.register("fallback", fallback)
+        registry.set_fallback_chain("primary", ["fallback"])
+
+        await registry.generate(_make_request(), _make_config())
+        assert fallback.last_config.model_id == "test-model"
+
+    @pytest.mark.asyncio
+    async def test_fallback_model_switch_logged(self, caplog):
+        import logging
+
+        registry = ModelGatewayRegistry(max_retries=0, retry_base_delay_ms=1)
+        primary = FakeProvider("primary", errors=[RateLimitError("fail", "primary")])
+        fallback = RecordingProvider(
+            "fallback", responses=[_ok_response("ok")], default_model="fallback-default"
+        )
+        registry.register("primary", primary)
+        registry.register("fallback", fallback)
+        registry.set_fallback_chain("primary", ["fallback"])
+
+        with caplog.at_level(logging.INFO, logger="arcana.gateway.registry"):
+            await registry.generate(_make_request(), _make_config())
+
+        assert any("fallback-default" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_stream_fallback_uses_its_default_model(self):
+        registry = ModelGatewayRegistry(max_retries=0, retry_base_delay_ms=1)
+        primary = FakeProvider("primary", errors=[RateLimitError("fail", "primary")])
+        fallback = RecordingProvider("fallback", default_model="fallback-default")
+        registry.register("primary", primary)
+        registry.register("fallback", fallback)
+        registry.set_fallback_chain("primary", ["fallback"])
+
+        chunks = []
+        async for chunk in registry.stream(_make_request(), _make_config()):
+            chunks.append(chunk)
+
+        assert any(c.text == "streamed" for c in chunks)
+        assert fallback.last_config.provider == "fallback"
+        assert fallback.last_config.model_id == "fallback-default"
