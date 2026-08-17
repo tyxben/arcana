@@ -1,0 +1,77 @@
+name: Release
+
+# One-click release: Actions -> Release -> Run workflow -> enter version.
+# Dates the CHANGELOG's [Unreleased] section, bumps the version, commits,
+# tags, pushes, then runs the publish workflow (PyPI + GitHub Release).
+#
+# Prerequisite: CHANGELOG.md must have a curated `## [Unreleased]` section.
+# The tag push uses GITHUB_TOKEN, which does not chain-trigger workflows —
+# that is why publish is invoked here via workflow_call instead.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (e.g. 1.3.0)"
+        required: true
+        type: string
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Validate version input
+        run: |
+          VERSION="${{ inputs.version }}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$ ]]; then
+            echo "Invalid version: $VERSION (expected e.g. 1.3.0 or 1.3.0-rc.1)"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "Tag v$VERSION already exists"
+            exit 1
+          fi
+
+      - name: Date the CHANGELOG
+        run: |
+          VERSION="${{ inputs.version }}"
+          DATE="$(date +%Y-%m-%d)"
+          if ! grep -q '^## \[Unreleased\]' CHANGELOG.md; then
+            echo "CHANGELOG.md has no '## [Unreleased]' section — curate it first."
+            exit 1
+          fi
+          awk -v v="$VERSION" -v d="$DATE" '
+            /^## \[Unreleased\]/ && !done {
+              print; print ""; print "## [" v "] - " d; done=1; next
+            }
+            { print }
+          ' CHANGELOG.md > CHANGELOG.tmp && mv CHANGELOG.tmp CHANGELOG.md
+
+      - name: Bump version
+        run: |
+          sed -i "s/^version = \".*\"/version = \"${{ inputs.version }}\"/" pyproject.toml
+          sed -i "s/^__version__ = \".*\"/__version__ = \"${{ inputs.version }}\"/" src/arcana/__init__.py
+
+      - name: Commit, tag, push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pyproject.toml src/arcana/__init__.py CHANGELOG.md
+          git commit -m "release: v${{ inputs.version }}"
+          git tag "v${{ inputs.version }}"
+          git push origin main "v${{ inputs.version }}"
+
+  publish:
+    needs: tag
+    permissions:
+      id-token: write
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      tag: v${{ inputs.version }}
