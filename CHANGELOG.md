@@ -4,6 +4,228 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-04
+
+### Added
+
+- **Constitution v3.7 ratified** (`specs/constitution-amendment-6-self-evolution-boundaries.md`):
+  formalizes Arcana's self-evolution boundaries (proposal before mutation,
+  evidence before acceptance, human approval for authority surfaces, sandbox
+  before merge, rollback evidence, no self-preservation, and Chapter VI
+  semver discipline for evolved artifacts).
+- **Offline self-evolution pipeline & LLM proposer** (`arcana.eval.evolution`,
+  `arcana.eval.proposer`):
+  `build_evidence_bundle_from_traces`, `create_proposal`, `evaluate_proposal`,
+  `render_review_markdown`, `write_proposal_artifact`,
+  `DEFAULT_EVOLUTION_GATE_CONFIG`, `extract_failure_digest`,
+  `SkillImprovementDraft`, and `OfflineSkillProposer`. Connects persisted JSONL
+  traces -> F5 `TraceSignals` + scoped failure digest -> offline LLM candidate
+  `SKILL.md` draft + unified diff -> digest-anchored `EvidenceBundle` ->
+  `EvolutionProposal` -> `RegressionGate` + sandbox verification ->
+  `PromotionRecord` + reviewable artifact packets without ever mutating live
+  files or runtime state. Authority-touching targets (structural or behavioral)
+  automatically defer to `AWAITING_HUMAN` unless explicit non-proposer human
+  approval and attestation are provided.
+- **Zero-dependency persistent `SQLiteStorageBackend`** (`arcana.storage.SQLiteStorageBackend`):
+  implements `StorageBackend` (trace events, checkpoints, and namespaced KV) on
+  stdlib `sqlite3` with WAL mode, lock serialization, and `asyncio.to_thread`.
+  Wired into `StateManager(..., storage=...)` and `Runtime(..., storage=...)` so
+  `on_budget_exceeded="pause"` + `Runtime.resume()` persist and resume durably
+  across process restarts.
+- **Phase 4 DX & ops CLI** (`arcana.cli.dx`, wired into `arcana.cli.main`):
+  - `arcana doctor` — diagnoses local providers (env presence only, never prints
+    raw secrets), optional extras, trace/checkpoint dirs, and skill integrity.
+  - `arcana trace timeline <run_id>` — human-readable per-turn event timeline
+    with `--agent`, `--tool`, `--json`, and F5 signal summary.
+  - `arcana trace bundle-export <bundle_id> --out bundle.zip` (also via
+    `arcana trace bundle <id> --out bundle.zip`) — exports correlated runs +
+    manifest + per-run signals with default API-key/token redaction and an
+    explicit privacy warning.
+  - `arcana skills list` / `arcana skills show <name>` — inspects discovered
+    `SKILL.md` capabilities, lifecycle state, token estimate, and integrity digests.
+  - `arcana eval signals <run_id>`, `arcana eval propose ...`, and
+    `arcana eval evolve --run-id <id> --skill <SKILL.md>` — extracts
+    deterministic F5 trace signals, packages manual proposals, or runs
+    `OfflineSkillProposer` to draft a unified diff review packet from traces.
+- **Isolated `SubprocessBackend`** (`arcana.tool_gateway.SubprocessBackend`):
+  implements `ExecutionBackend` to run top-level importable Python tools in a
+  child subprocess with OS fd-level stdout isolation (`os.dup(1)`/`os.dup2(2, 1)`
+  so neither `print()` nor child commands corrupt the JSON protocol), strict
+  timeout + cancellation cleanup (never leaves orphan workers), optional `cwd`
+  scoping, and default credential-stripping (`*_API_KEY`, `*_SECRET`,
+  `*_TOKEN`, `*_PASSWORD`). Refuses un-isolatable closures without silent
+  in-process downgrade unless `allow_in_process_fallback=True` is set.
+- **Real-world integration suite & killer examples**:
+  added `tests/integration/test_real_scenarios.py` (memory survival, durable
+  SQLite pause/resume, live guardrail recovery, live trace-to-skill evolution),
+  `examples/19_durable_sqlite_pause_resume.py`, and
+  `examples/20_safe_tools_and_skill_evolution.py`.
+
+### Changed
+
+- **Internal modularization of `runtime_core.py` and `runtime/conversation.py`**:
+  extracted `ChatSession` / `ChatResponse` / `_PoolTaggedTraceWriter` into
+  `arcana._chat_session`, `Session` / `RunResult` into `arcana._session`, and
+  `ConversationAgent`'s turn parsing/assessment (`_turn_assessment.py`),
+  trace minimization/emission (`_conversation_trace.py`), and checkpoint/resume
+  logic (`_conversation_checkpoint.py`) into focused internal modules — cutting
+  `runtime_core.py` by ~940 lines and `conversation.py` by ~515 lines while
+  preserving 100% backward-compatible imports and stable surface guarantees.
+- **README & contributor docs refresh**: removed stale references to the
+  v1.0.0-deleted `runtime.team()` API in `README.md`, documented
+  `collaborate()`, budget pause/resume, permissions/guardrails,
+  `SubprocessBackend`, lazy skills, and the v1.3.0 CLI surface, and synchronized
+  `AGENTS.md` / `CLAUDE.md` to Constitution v3.7 and v1.3.0 (including fixing
+  a Key Design Pattern 1 phrasing conflict with `CONSTITUTION.md` Chapter IV).
+
+### Fixed
+
+- **Thinking assessment no longer overrides natural completion**
+  (`runtime/conversation.py`): verification keywords in extended thinking
+  (e.g. `"should check"`, `"let me confirm"`) now lower `TurnAssessment.confidence`
+  without flipping `completed=False`, preventing reasoning models from looping
+  until `max_turns` with no new input (pinned by
+  `TestThinkingNeverOverridesCompletion`).
+- **Direct-answer routing no longer silently strips capabilities or modalities**
+  (`runtime/conversation.py`): `_can_use_direct_answer()` now refuses the
+  direct-answer shortcut whenever multimodal `images` (`initial_user_content`),
+  prior history (`initial_messages`), `input_handler` (`ask_user`), opt-in
+  cognitive primitives, skills, tools, or `response_format` are present
+  (pinned by `TestRoutingNeverSilentlyDowngrades`).
+- **Non-idempotent `WRITE` tools no longer auto-retry on retryable errors**
+  (`tool_gateway/gateway.py`): `ToolGateway._execute_with_retry` now skips
+  automatic retries (`TIMEOUT`, `TRANSPORT`, `RATE_LIMIT`) for `SideEffect.WRITE`
+  calls unless `call.idempotency_key` is explicitly set, eliminating
+  duplicate-write risk (codified in `CONSTITUTION.md` Prohibition 4 and pinned
+  by `TestWriteToolsNeverAutoRetryWithoutIdempotency`).
+- **`arcana version` CLI** (`cli/main.py`) now reads `arcana.__version__`
+  directly instead of potentially stale installed package metadata.
+- **Checkpoint pause/resume now preserves full tool-call message history and run configuration**
+  (`runtime/_conversation_checkpoint.py`, `runtime/conversation.py`, `runtime_core.py`):
+  checkpoints now serialize complete `Message` objects via
+  `model_dump(mode="json", exclude_none=True)`, restore via
+  `Message.model_validate(...)`, preserve per-run `provider`/`model`/`system_prompt`/
+  `response_format_schema` (raising `ValueError` if the saved provider is not
+  registered on the resuming `Runtime`; note per-call `run(tools=...)` and
+  `run(max_turns=...)` are not persisted in checkpoints), and mark exhausted
+  resumed runs `FAILED` (never leaving `status == "running"`). The resume loop
+  also uses async `abuild_conversation_context` (folding compression usage into
+  budget) and `_add_tool_messages` for post-resume tool turns.
+- **Context compression preserves atomic tool-call pairing** (`context/builder.py`,
+  `gateway/providers/openai_compatible.py`): L1/L2 fidelity compression now uses
+  `model_copy(update={"content": ...})` with `_cached_tokens = None` so
+  `tool_calls` and `tool_call_id` are preserved, `middle`/`tail` splits never
+  bisect a tool-call group, and L3 demotion or dropping always acts on an
+  entire `assistant(tool_calls) + tool` group atomically. Message-history
+  pairing 400s no longer permanently degrade `ProviderProfile.tool_calls`.
+- **Anthropic native `tool_use` conversion and consecutive `tool_result` merging**
+  (`gateway/providers/anthropic.py`): `_convert_message` now converts
+  `assistant.tool_calls` into Anthropic `tool_use` blocks (omitting empty text
+  blocks) and `to_anthropic_request` merges consecutive same-role messages so
+  parallel tool calls and resumed runs satisfy Anthropic Messages API rules.
+- **Streaming token usage & `LLM_CALL` trace emission**
+  (`gateway/providers/openai_compatible.py`, `gateway/providers/anthropic.py`,
+  `runtime_core.py`): `OpenAICompatibleProvider.stream()` now extracts
+  `chunk.usage` even when attached to the final non-empty `choices` chunk
+  (DeepSeek format, making `max_cost_usd` enforcement accurate), `Runtime` now
+  wires `trace_writer` into all providers, and both `OpenAICompatibleProvider`
+  and `AnthropicProvider` emit `EventType.LLM_CALL` trace events on streaming
+  and non-streaming calls.
+- **`SubprocessBackend` process-group cleanup & bound-method refusal**
+  (`tool_gateway/execution_backend.py`): child workers run in their own process
+  group (`start_new_session=True`) with non-inheritable protocol fd and
+  concurrent stderr draining so background grandchildren never trigger false
+  timeouts and are force-killed (`os.killpg`) on exit, timeout, cancellation,
+  or `cleanup()`. Bound methods (`obj.method`) are rejected as
+  `SUBPROCESS_NOT_ISOLATABLE` unless `allow_in_process_fallback=True`.
+- **CLI Rich markup escaping & expanded secret redaction** (`cli/dx.py`):
+  dynamic trace/skill/error text is escaped with `rich.markup.escape` (preventing
+  crashes on bracketed paths like `[/etc/passwd]` and preserving literal
+  `[read]`/`[write]` tags), and `redact_secrets()` now also redacts Gemini
+  (`AIza...`), GLM (`<32-hex>.<secret>`), AWS (`AKIA...`), GitHub
+  (`gh[pousr]_...` / `github_pat_...`), `x-api-key`, and escaped JSON secrets.
+- **`SQLiteStorageBackend` lifecycle discipline** (`storage/sqlite.py`,
+  `runtime_core.py`): using a closed `SQLiteStorageBackend` now raises
+  `RuntimeError`, and `Runtime.close()` no longer closes caller-owned storage
+  passed via `Runtime(storage=...)`.
+- **Temperature default `None`, unified `providers` dict, & model capability table**
+  (`contracts/llm.py`, `utils/models.py`, `runtime_core.py`, `gateway/providers/`):
+  `ModelConfig.temperature` now defaults to `None` (omitted unless configured
+  via `RuntimeConfig(default_temperature=...)`, `run(temperature=...)`, or
+  `providers={name: {"temperature": ...}}`) so fixed-temperature models
+  (`gpt-5`, `o1`/`o3`/`o4`, `kimi-for-coding`) work out of the box. Built-in
+  and custom entries in `Runtime(providers={...})` now uniformly honor
+  `base_url`, `model`, `temperature`, `max_retries` (SDK default `0`),
+  `extra_headers`, and capability flags (`tool_calls`, `json_schema`,
+  `json_mode`, `streaming`, `stream_options`). Default models updated
+  (`gemini-2.5-flash`, `gpt-4.1-mini`, `kimi-k2-0711-preview`, `glm-4.5-flash`),
+  backed by an extensible `ModelCapabilities` registry.
+- **Streaming error mapping, SDK `max_retries=0`, & Gemini 3 `thought_signature`**
+  (`gateway/providers/openai_compatible.py`, `gateway/registry.py`,
+  `runtime/stream_accumulator.py`, `runtime/conversation.py`): `OpenAICompatibleProvider.stream()` now maps
+  all OpenAI SDK exceptions to `ProviderError` (restoring retries and fallback
+  chains on streaming calls; quota 429s advance immediately to the next fallback
+  provider), `AsyncOpenAI`/`AsyncAnthropic` default to `max_retries=0`, and
+  Gemini 3 `tool_calls[*].extra_content` (`thought_signature`) is preserved
+  losslessly across streaming, non-streaming, the conversation loop's
+  assistant tool-call message re-assembly, and checkpoints (previously
+  dropped by `ConversationAgent._add_tool_messages`, so every Gemini 2.5 / 3
+  tool turn failed with HTTP 400 "missing thought_signature").
+- **`ToolExecutionError(retryable=True)` actually retries**
+  (`sdk.py`, `tool_gateway/execution_backend.py`): `@arcana.tool` function
+  tools previously collapsed every exception into `UNEXPECTED`, so the
+  gateway's documented opt-in retry never fired. `ToolExecutionError` now maps
+  to `TRANSPORT` (retryable) or `LOGIC` with its `error_code`, both in-process
+  and across `SubprocessBackend`; other exceptions remain `UNEXPECTED` and are
+  not auto-retried (documented in `docs/guide/api.md`).
+- **Anthropic prompt-cache tokens counted in usage**
+  (`gateway/providers/anthropic.py`): Anthropic reports cached input outside
+  `input_tokens`. `TokenUsage.prompt_tokens` / `total_tokens` now include
+  `cache_creation_input_tokens` + `cache_read_input_tokens` (matching OpenAI
+  semantics, where cached tokens are a subset of `prompt_tokens`) on both
+  non-streaming and streaming paths; streaming previously dropped the cache
+  fields entirely, so budgets and cost estimates under-counted every cached
+  call (observed live: 303 cache-read input tokens recorded as 0). The cache
+  split remains available on the dedicated `TokenUsage` fields.
+- **Structured output with tools, repeat-call feedback, & parse-failure status**
+  (`gateway/providers/openai_compatible.py`, `runtime/conversation.py`,
+  `runtime/_conversation_checkpoint.py`, `_session.py`): whenever user tools
+  and `response_format` are both present, ALL providers (including native
+  `json_schema` providers such as OpenAI and Gemini 3) now run tool turns
+  unconstrained and format the final verified answer on a dedicated
+  `tools=None` turn, eliminating Gemini 3/OpenAI tool-JSON deadlock loops;
+  copyable dummy placeholder examples are removed; repeated identical tool calls
+  (and repeated `ask_user` calls without an `input_handler`) inject a factual
+  `[Runtime observation]` so the LLM can break spin loops; parse failures report
+  `status="failed"` (matching `success=False`) while preserving `status="paused"`
+  on budget-paused runs.
+- **`side_effect="write"` confirmation entrypoint & pre-call budget check**
+  (`runtime_core.py`, `sdk.py`, `tool_gateway/gateway.py`,
+  `runtime/conversation.py`): added sync/async `confirmation_handler` (and
+  `permission_policy`) support across `Runtime()`, `run()`, `chat()`,
+  `session()`, and `arcana.run()`, and wired `BudgetTracker.can_afford()`
+  pre-call input cost/token gating plus post-call `max_cost_usd` enforcement.
+
+### Deprecated
+
+- **V1 Policy/Reducer engine (`engine="adaptive"` and `arcana.runtime.agent.Agent`)**
+  is deprecated as of v1.3.0 and scheduled for removal in **v2.0.0** (Constitution
+  Chapter VI). Passing `engine="adaptive"` to `arcana.run()`, `Runtime.run()`,
+  `Runtime.session()`, or `Session()`, or instantiating `Agent(...)` directly,
+  now emits a `DeprecationWarning`.
+
+  **Migration**:
+
+  ```python
+  # Old (deprecated in v1.3.0, removed in v2.0.0)
+  result = await arcana.run("Solve task", engine="adaptive", api_key="sk-xxx")
+
+  # New (V2 ConversationAgent — default since v0.5.0)
+  result = await arcana.run("Solve task", engine="conversation", api_key="sk-xxx")
+  # or omit engine entirely:
+  result = await arcana.run("Solve task", api_key="sk-xxx")
+  ```
+
 ## [1.2.0] - 2026-08-17
 
 ### Added

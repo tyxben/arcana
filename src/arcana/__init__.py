@@ -1,6 +1,6 @@
 """Arcana Agent Platform - A controllable, reproducible, and evaluable Agent Platform."""
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 from arcana.contracts.context import ContextReport as ContextReport
 from arcana.contracts.context import ContextStrategy as ContextStrategy
