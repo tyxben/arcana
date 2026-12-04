@@ -1,7 +1,11 @@
 """Tool Gateway - controlled tool execution with authorization, validation, and audit."""
 
 from arcana.tool_gateway.base import ToolExecutionError, ToolProvider
-from arcana.tool_gateway.execution_backend import ExecutionBackend, InProcessBackend
+from arcana.tool_gateway.execution_backend import (
+    ExecutionBackend,
+    InProcessBackend,
+    SubprocessBackend,
+)
 from arcana.tool_gateway.formatter import format_tool_for_llm, format_tool_list_for_llm
 from arcana.tool_gateway.gateway import AuthorizationError, ConfirmationRequired, ToolGateway
 from arcana.tool_gateway.lazy_registry import (
@@ -21,6 +25,7 @@ __all__ = [
     "KeywordToolMatcher",
     "LazyToolRegistry",
     "LocalChannel",
+    "SubprocessBackend",
     "ToolExecutionError",
     "ToolExpansionEvent",
     "ToolGateway",

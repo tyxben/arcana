@@ -651,7 +651,10 @@ class ToolGateway:
             reason = (
                 permission_decision.reason
                 if policy_requires_approval and permission_decision is not None
-                else f"Tool '{tool_call.name}' requires human confirmation"
+                else (
+                    f"Tool '{tool_call.name}' requires human confirmation. "
+                    "Pass confirmation_handler=... to Runtime(), run(), or chat()."
+                )
             )
             return ToolResult(
                 tool_call_id=tool_call.id,
@@ -664,7 +667,8 @@ class ToolGateway:
                 ),
             )
 
-        confirmed = await self.confirmation_callback(tool_call, spec)
+        decision = self.confirmation_callback(tool_call, spec)
+        confirmed = bool(await decision) if inspect.isawaitable(decision) else bool(decision)
         if not confirmed:
             return ToolResult(
                 tool_call_id=tool_call.id,
@@ -693,8 +697,20 @@ class ToolGateway:
         Execute tool with retry for retryable errors.
 
         Uses exponential backoff: retry_delay_ms * 2^attempt.
+
+        Side-effect safety: non-idempotent ``SideEffect.WRITE`` tools never
+        auto-retry on timeout or transport failures (retrying an uncertain
+        write risks duplicate side effects). Pass ``call.idempotency_key`` to
+        explicitly declare that a write call is safe to retry (note: function
+        tools wrapped by ``@arcana.tool`` do not receive ``idempotency_key`` in
+        their kwargs, so setting it means either the caller guarantees the tool
+        is idempotent or a custom ``ToolProvider`` enforces deduplication using
+        ``call.idempotency_key``).
         """
         last_error: ToolError | None = None
+        can_retry_side_effect = (
+            spec.side_effect != SideEffect.WRITE or bool(call.idempotency_key)
+        )
 
         for attempt in range(1 + spec.max_retries):
             start_ms = int(time.monotonic() * 1000)
@@ -710,8 +726,13 @@ class ToolGateway:
                 if result.success:
                     return result
 
-                # Check if error is retryable
-                if result.error and result.error.is_retryable and attempt < spec.max_retries:
+                # Check if error is retryable and safe under side-effect rules
+                if (
+                    can_retry_side_effect
+                    and result.error
+                    and result.error.is_retryable
+                    and attempt < spec.max_retries
+                ):
                     delay = spec.retry_delay_ms * (2**attempt) / 1000.0
                     await asyncio.sleep(delay)
                     last_error = result.error
@@ -725,10 +746,11 @@ class ToolGateway:
                     message=f"Tool '{call.name}' timed out after {spec.timeout_ms}ms",
                     code="TIMEOUT",
                 )
-                if attempt < spec.max_retries:
+                if can_retry_side_effect and attempt < spec.max_retries:
                     delay = spec.retry_delay_ms * (2**attempt) / 1000.0
                     await asyncio.sleep(delay)
                     continue
+                break
 
             except ToolExecutionError as e:
                 # Tool authors flag transient failures via ``e.retryable``.
@@ -742,10 +764,11 @@ class ToolGateway:
                     message=str(e),
                     code=e.error_code,
                 )
-                if e.retryable and attempt < spec.max_retries:
+                if can_retry_side_effect and e.retryable and attempt < spec.max_retries:
                     delay = spec.retry_delay_ms * (2**attempt) / 1000.0
                     await asyncio.sleep(delay)
                     continue
+                break
 
             except Exception as e:
                 last_error = ToolError(

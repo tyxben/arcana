@@ -99,6 +99,13 @@ class Agent:
                         dropped-context keys are stored in working_memory for
                         policies to reference.
         """
+        from arcana.utils.deprecation import emit_deprecation_warning
+
+        emit_deprecation_warning(
+            "Arcana V1 Agent (Policy+Reducer loop) is deprecated as of v1.3.0 "
+            "and scheduled for removal in v2.0.0. Migrate to ConversationAgent "
+            "(engine='conversation'). See CHANGELOG.md for the migration recipe."
+        )
         self.policy = policy
         self.reducer = reducer
         self.gateway = gateway

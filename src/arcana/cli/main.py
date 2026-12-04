@@ -44,7 +44,7 @@ def run(
     api_key: str = typer.Option(None, "--api-key", "-k", help="API key (or set env var)"),
     max_turns: int = typer.Option(None, "--max-turns", help="Maximum turns"),
     max_cost: float = typer.Option(None, "--max-cost", help="Maximum cost in USD"),
-    engine: str = typer.Option(None, "--engine", "-e", help="Engine: conversation or adaptive"),
+    engine: str = typer.Option(None, "--engine", "-e", help="Engine: conversation (default) or adaptive (deprecated V1)"),
     override: str = typer.Option(None, "--override", help="Override goal from config file"),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
@@ -192,8 +192,11 @@ async def _run_agent(
 
 @app.command()
 def trace(
-    action: str = typer.Argument(..., help="Action: list, show, summary, serve, replay, pool-replay, explain, flow"),
-    run_id: str = typer.Argument(None, help="Run ID for show / replay / pool-replay / explain / flow"),
+    action: str = typer.Argument(
+        ...,
+        help="Action: list, show, summary, serve, replay, pool-replay, explain, flow, timeline, bundles, bundle, bundle-export",
+    ),
+    run_id: str = typer.Argument(None, help="Run ID or Bundle ID"),
     trace_dir: str = typer.Option("./traces", "--dir", help="Trace directory"),
     port: int = typer.Option(8100, "--port", help="Port for serve"),
     last: int = typer.Option(0, "--last", help="Limit to last N traces (summary)"),
@@ -207,6 +210,9 @@ def trace(
     decision_only: bool = typer.Option(False, "--decision-only", help="Replay: only show the context decision"),
     as_json: bool = typer.Option(False, "--json", help="Emit raw JSON instead of formatted output"),
     agent: str = typer.Option(None, "--agent", help="Filter events by pool agent name (metadata.source_agent)"),
+    tool: str = typer.Option(None, "--tool", help="Filter timeline events by tool name"),
+    out: str = typer.Option(None, "--out", help="Output zip path for bundle-export"),
+    no_redact: bool = typer.Option(False, "--no-redact", help="Disable secret redaction on bundle-export"),
     explain: bool = typer.Option(False, "--explain", help="With show --errors: auto-unfold explain view for each error's turn"),
 ) -> None:
     """View agent execution traces."""
@@ -461,19 +467,56 @@ def trace(
             as_json=as_json,
         )
 
+    elif action == "timeline" and run_id:
+        from arcana.cli.dx import run_trace_timeline
+
+        run_trace_timeline(
+            console,
+            trace_path=trace_path,
+            run_id=run_id,
+            agent=agent,
+            tool=tool,
+            as_json=as_json,
+        )
+
     elif action == "bundles":
         _trace_bundles(trace_path=trace_path, as_json=as_json)
 
     elif action == "bundle" and run_id:
-        _trace_bundle_show(trace_path=trace_path, bundle_id=run_id, as_json=as_json)
+        if out:
+            from arcana.cli.dx import run_trace_bundle_export
+
+            run_trace_bundle_export(
+                console,
+                trace_path=trace_path,
+                bundle_id=run_id,
+                out_path=Path(out),
+                redact=not no_redact,
+                as_json=as_json,
+            )
+        else:
+            _trace_bundle_show(trace_path=trace_path, bundle_id=run_id, as_json=as_json)
+
+    elif action == "bundle-export" and run_id:
+        from arcana.cli.dx import run_trace_bundle_export
+
+        export_path = Path(out) if out else Path(f"{run_id}.zip")
+        run_trace_bundle_export(
+            console,
+            trace_path=trace_path,
+            bundle_id=run_id,
+            out_path=export_path,
+            redact=not no_redact,
+            as_json=as_json,
+        )
 
     else:
         console.print(
             "[red]Usage: arcana trace list | show <run_id> [--agent NAME] [--errors --explain] | "
             "summary | serve | replay <run_id> --turn N [--agent NAME] | "
             "pool-replay <run_id> [--agent NAME --turn N] | "
-            "explain <run_id> --turn N | flow <run_id> | "
-            "bundles | bundle <bundle_id>[/red]"
+            "explain <run_id> --turn N | flow <run_id> | timeline <run_id> | "
+            "bundles | bundle <bundle_id> | bundle-export <bundle_id> --out FILE.zip[/red]"
         )
 
 
@@ -1494,13 +1537,9 @@ async def _chat_session(
 @app.command()
 def version() -> None:
     """Show Arcana version."""
-    from importlib.metadata import version as get_version
+    from arcana import __version__
 
-    try:
-        v = get_version("arcana-agent")
-    except Exception:
-        v = "dev"
-    console.print(f"arcana {v}")
+    console.print(f"arcana {__version__}")
 
 
 @app.command()
@@ -1629,24 +1668,133 @@ engine: conversation
 '''
 
 
-@app.command(name="eval")
-def eval_cmd(
-    action: str = typer.Argument("run", help="Action: run"),
-    category: str = typer.Option(None, "--category", "-c", help="Filter by category"),
+@app.command()
+def doctor(
+    trace_dir: str = typer.Option("./traces", "--dir", help="Trace directory"),
+    checkpoint_dir: str = typer.Option("./checkpoints", "--checkpoints", help="Checkpoint directory"),
+    skill_path: list[str] | None = typer.Option(None, "--skill-path", help="Skill directory to inspect"),  # noqa: B008
     json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
-    """Run the eval gate suite.
+    """Diagnose local Arcana configuration, providers, extras, traces, and skills."""
+    from arcana.cli.dx import run_doctor
+
+    run_doctor(
+        console,
+        trace_dir=trace_dir,
+        checkpoint_dir=checkpoint_dir,
+        skill_paths=list(skill_path) if skill_path else None,
+        as_json=json_output,
+    )
+
+
+@app.command()
+def skills(
+    action: str = typer.Argument("list", help="Action: list, show"),
+    name: str = typer.Argument(None, help="Skill name for show"),
+    path: list[str] | None = typer.Option(None, "--path", "-p", help="Skill search directory"),  # noqa: B008
+    json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """List or inspect discovered SKILL.md capabilities."""
+    from arcana.cli.dx import run_skills_command
+
+    run_skills_command(
+        console,
+        action=action,
+        name=name,
+        paths=list(path) if path else None,
+        as_json=json_output,
+    )
+
+
+@app.command(name="eval")
+def eval_cmd(
+    action: str = typer.Argument("run", help="Action: run, signals, propose, evolve"),
+    target_arg: str = typer.Argument(None, help="Run ID for signals"),
+    category: str = typer.Option(None, "--category", "-c", help="Filter by category (run)"),
+    trace_dir: str = typer.Option("./traces", "--dir", help="Trace directory (signals / propose / evolve)"),
+    run_id: list[str] | None = typer.Option(None, "--run-id", help="Trace run ID(s) cited by propose / evolve"),  # noqa: B008
+    target_kind: str = typer.Option("skill", "--kind", help="EvolutionTargetKind for propose"),
+    target_id: str = typer.Option(None, "--target", help="Target identifier for propose"),
+    candidate: str = typer.Option(None, "--candidate", help="Path to candidate patch / SKILL.md (propose)"),
+    skill: str = typer.Option(None, "--skill", help="Path to existing SKILL.md to evolve offline"),
+    provider: str = typer.Option("deepseek", "--provider", help="LLM provider for offline evolve"),
+    model: str = typer.Option(None, "--model", help="Optional model override for offline evolve"),
+    out: str = typer.Option("./proposals", "--out", help="Output directory for propose / evolve artifact"),
+    rationale: str = typer.Option("", "--rationale", help="Human rationale (non-evidence)"),
+    json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Run eval suites, extract trace signals, or generate offline evolution proposals.
 
     Usage:
-        arcana eval run
-        arcana eval run --category tool_use
-        arcana eval run --json
+        arcana eval run [--category CAT] [--json]
+        arcana eval signals <run_id> [--dir ./traces] [--json]
+        arcana eval propose --run-id <id> --target <id> --candidate <file> [--kind skill]
+        arcana eval evolve --run-id <id> --skill <SKILL.md> [--provider deepseek] [--out ./proposals]
     """
-    if action != "run":
-        console.print("[red]Usage: arcana eval run [--category CAT][/red]")
-        raise typer.Exit(1)
+    if action == "run":
+        asyncio.run(_run_eval(category=category, json_output=json_output))
+        return
 
-    asyncio.run(_run_eval(category=category, json_output=json_output))
+    if action == "signals":
+        resolved_run = target_arg or (run_id[0] if run_id else None)
+        if not resolved_run:
+            console.print("[red]Usage: arcana eval signals <run_id> [--dir ./traces][/red]")
+            raise typer.Exit(1)
+        from arcana.cli.dx import run_eval_signals
+
+        run_eval_signals(
+            console,
+            run_id=resolved_run,
+            trace_dir=trace_dir,
+            as_json=json_output,
+        )
+        return
+
+    if action == "propose":
+        if not run_id or not target_id or not candidate:
+            console.print(
+                "[red]Usage: arcana eval propose --run-id <id> --target <id> "
+                "--candidate <file> [--kind skill] [--out ./proposals][/red]"
+            )
+            raise typer.Exit(1)
+        from arcana.cli.dx import run_eval_propose
+
+        run_eval_propose(
+            console,
+            run_ids=list(run_id),
+            trace_dir=trace_dir,
+            target_kind=target_kind,
+            target_id=target_id,
+            candidate_file=Path(candidate),
+            out_dir=Path(out),
+            rationale=rationale,
+            as_json=json_output,
+        )
+        return
+
+    if action == "evolve":
+        if not run_id or not skill:
+            console.print(
+                "[red]Usage: arcana eval evolve --run-id <id> --skill <SKILL.md> "
+                "[--provider deepseek] [--out ./proposals][/red]"
+            )
+            raise typer.Exit(1)
+        from arcana.cli.dx import run_eval_evolve
+
+        run_eval_evolve(
+            console,
+            run_ids=list(run_id),
+            trace_dir=trace_dir,
+            skill_path=Path(skill),
+            out_dir=Path(out),
+            provider=provider,
+            model=model,
+            as_json=json_output,
+        )
+        return
+
+    console.print("[red]Usage: arcana eval run | signals <run_id> | propose ... | evolve ...[/red]")
+    raise typer.Exit(1)
 
 
 async def _run_eval(
