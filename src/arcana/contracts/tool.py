@@ -113,6 +113,11 @@ class ToolCall(BaseModel):
     id: str
     name: str
     arguments: dict[str, Any]
+    # Caller-supplied idempotency token. Note: ``@arcana.tool`` function tools
+    # receive only ``arguments`` (not ``idempotency_key``); setting this field
+    # on a ``SideEffect.WRITE`` call is therefore an explicit caller guarantee
+    # that the target operation is safe to retry (or handled by a custom
+    # ``ToolProvider.execute(call)`` that consumes ``call.idempotency_key``).
     idempotency_key: str | None = None
 
     # Context

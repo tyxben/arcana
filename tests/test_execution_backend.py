@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+import os
+import time
+
 import pytest
 
 from arcana.contracts.tool import (
     SideEffect,
     ToolCall,
+    ToolErrorCategory,
     ToolResult,
     ToolSpec,
 )
+from arcana.sdk import _FunctionToolProvider
 from arcana.tool_gateway.base import ToolProvider
-from arcana.tool_gateway.execution_backend import ExecutionBackend, InProcessBackend
+from arcana.tool_gateway.execution_backend import (
+    ExecutionBackend,
+    InProcessBackend,
+    SubprocessBackend,
+)
 from arcana.tool_gateway.gateway import ToolGateway
 from arcana.tool_gateway.registry import ToolRegistry
 
@@ -220,3 +229,192 @@ class TestToolGatewayBackendIntegration:
         assert len(tracking.calls) == 2
         msgs = [c[1].arguments["msg"] for c in tracking.calls]
         assert sorted(msgs) == ["a", "b"]
+
+
+# ── SubprocessBackend tests ─────────────────────────────────────────
+
+
+def _subprocess_add(a: int, b: int) -> int:
+    return a + b
+
+
+def _subprocess_read_env(key: str) -> str:
+    return os.environ.get(key, "MISSING")
+
+
+def _subprocess_slow(seconds: float) -> str:
+    time.sleep(seconds)
+    return "done"
+
+
+def _subprocess_noisy_print(x: int) -> int:
+    print("debug log line 1")
+    print("debug log line 2")
+    return x * 2
+
+
+def _subprocess_external_cmd(tag: str) -> str:
+    import subprocess
+
+    subprocess.run(["echo", f"external stdout {tag}"], check=True)
+    os.write(1, b"direct fd1 bytes\n")
+    return f"ok:{tag}"
+
+
+def _subprocess_write_pid_and_sleep(pid_file: str, seconds: float) -> str:
+    with open(pid_file, "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
+    time.sleep(seconds)
+    return "done"
+
+
+def _make_fn_provider(fn, name: str) -> _FunctionToolProvider:
+    spec = ToolSpec(
+        name=name,
+        description=name,
+        input_schema={"type": "object", "properties": {}},
+        side_effect=SideEffect.READ,
+    )
+    return _FunctionToolProvider(spec=spec, func=fn)
+
+
+class TestSubprocessBackend:
+    def test_satisfies_protocol(self) -> None:
+        assert isinstance(SubprocessBackend(), ExecutionBackend)
+
+    @pytest.mark.asyncio
+    async def test_executes_importable_function_in_child_process(self) -> None:
+        backend = SubprocessBackend(timeout_ms=10_000)
+        provider = _make_fn_provider(_subprocess_add, "add")
+        res = await backend.execute(
+            provider,
+            ToolCall(id="c1", name="add", arguments={"a": 19, "b": 23}),
+        )
+        assert res.success is True
+        assert res.output == 42
+        await backend.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_strips_api_keys_from_child_env_by_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-must-not-leak")
+        monkeypatch.setenv("ARCANA_SAFE_VAR", "visible-value")
+
+        backend = SubprocessBackend(timeout_ms=10_000)
+        provider = _make_fn_provider(_subprocess_read_env, "read_env")
+
+        leaked = await backend.execute(
+            provider,
+            ToolCall(id="c2", name="read_env", arguments={"key": "OPENAI_API_KEY"}),
+        )
+        assert leaked.success is True
+        assert leaked.output == "MISSING"
+
+        safe = await backend.execute(
+            provider,
+            ToolCall(id="c3", name="read_env", arguments={"key": "ARCANA_SAFE_VAR"}),
+        )
+        assert safe.success is True
+        assert safe.output == "visible-value"
+
+    @pytest.mark.asyncio
+    async def test_enforces_timeout_and_returns_timeout_category(self) -> None:
+        backend = SubprocessBackend(timeout_ms=150)
+        provider = _make_fn_provider(_subprocess_slow, "slow")
+        res = await backend.execute(
+            provider,
+            ToolCall(id="c4", name="slow", arguments={"seconds": 5.0}),
+        )
+        assert res.success is False
+        assert res.error is not None
+        assert res.error.category == ToolErrorCategory.TIMEOUT
+        assert res.error.code == "SUBPROCESS_TIMEOUT"
+        assert res.error.is_retryable is True
+
+    @pytest.mark.asyncio
+    async def test_refuses_unisolatable_closure_without_silent_downgrade(self) -> None:
+        def local_closure(x: int) -> int:
+            return x + 1
+
+        backend = SubprocessBackend()
+        provider = _make_fn_provider(local_closure, "local_fn")
+        res = await backend.execute(
+            provider,
+            ToolCall(id="c5", name="local_fn", arguments={"x": 1}),
+        )
+        assert res.success is False
+        assert res.error is not None
+        assert res.error.category == ToolErrorCategory.PERMISSION
+        assert res.error.code == "SUBPROCESS_NOT_ISOLATABLE"
+        assert res.error.is_retryable is False
+
+        # Explicit opt-in allows fallback
+        opt_in = SubprocessBackend(allow_in_process_fallback=True)
+        res_ok = await opt_in.execute(
+            provider,
+            ToolCall(id="c6", name="local_fn", arguments={"x": 1}),
+        )
+        assert res_ok.success is True
+        assert res_ok.output == 2
+
+    @pytest.mark.asyncio
+    async def test_tool_using_print_does_not_corrupt_stdout_json(self) -> None:
+        backend = SubprocessBackend(timeout_ms=10_000)
+        provider = _make_fn_provider(_subprocess_noisy_print, "noisy")
+        res = await backend.execute(
+            provider,
+            ToolCall(id="c7", name="noisy", arguments={"x": 21}),
+        )
+        assert res.success is True
+        assert res.output == 42
+
+    @pytest.mark.asyncio
+    async def test_tool_spawning_external_command_does_not_corrupt_stdout_json(
+        self,
+    ) -> None:
+        backend = SubprocessBackend(timeout_ms=10_000)
+        provider = _make_fn_provider(_subprocess_external_cmd, "ext_cmd")
+        res = await backend.execute(
+            provider,
+            ToolCall(id="c9", name="ext_cmd", arguments={"tag": "clean"}),
+        )
+        assert res.success is True
+        assert res.output == "ok:clean"
+
+    @pytest.mark.asyncio
+    async def test_outer_cancellation_kills_child_process_without_orphan(
+        self, tmp_path
+    ) -> None:
+        import asyncio
+
+        pid_file = tmp_path / "worker.pid"
+        backend = SubprocessBackend(timeout_ms=30_000)
+        provider = _make_fn_provider(_subprocess_write_pid_and_sleep, "sleep_pid")
+
+        task = asyncio.create_task(
+            backend.execute(
+                provider,
+                ToolCall(
+                    id="c8",
+                    name="sleep_pid",
+                    arguments={"pid_file": str(pid_file), "seconds": 30.0},
+                ),
+            )
+        )
+        # Wait until the child process has started and written its PID.
+        deadline = time.monotonic() + 5.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert pid_file.exists(), "child worker did not start in time"
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+        # Simulate outer ToolGateway asyncio.wait_for cancelling backend.execute().
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert len(backend._active_procs) == 0
+        # Verify the child process is actually dead (no orphan left behind).
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)

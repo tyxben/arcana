@@ -14,6 +14,7 @@ from arcana.utils.hashing import canonical_hash, verify_hash
 if TYPE_CHECKING:
     from arcana.contracts.runtime import RuntimeConfig
     from arcana.contracts.trace import TraceContext
+    from arcana.storage.base import StorageBackend
     from arcana.trace.writer import TraceWriter
 
 
@@ -49,6 +50,7 @@ class StateManager:
         trace_writer: TraceWriter | None = None,
         config: RuntimeConfig | None = None,
         checkpoint_dir: str | Path = "./checkpoints",
+        storage: StorageBackend | None = None,
     ) -> None:
         """
         Initialize the state manager.
@@ -56,11 +58,15 @@ class StateManager:
         Args:
             trace_writer: Optional trace writer for logging
             config: Runtime configuration
-            checkpoint_dir: Directory for checkpoint storage
+            checkpoint_dir: Directory for JSONL checkpoint storage (used when
+                ``storage`` is None)
+            storage: Optional :class:`StorageBackend` (e.g.
+                :class:`SQLiteStorageBackend`) for durable checkpoint storage
         """
         self.trace_writer = trace_writer
         self.config = config
         self.checkpoint_dir = Path(checkpoint_dir)
+        self.storage = storage
 
     def transition(
         self,
@@ -162,6 +168,18 @@ class StateManager:
         Returns:
             Loaded snapshot or None if not found
         """
+        if self.storage is not None:
+            if step_id is not None:
+                if hasattr(self.storage, "get_checkpoint"):
+                    raw = await self.storage.get_checkpoint(run_id, step_id)
+                    return StateSnapshot.model_validate(raw) if raw is not None else None
+                for snap in await self.list_checkpoints(run_id):
+                    if snap.step_id == step_id:
+                        return snap
+                return None
+            raw_latest = await self.storage.get_latest_checkpoint(run_id)
+            return StateSnapshot.model_validate(raw_latest) if raw_latest is not None else None
+
         checkpoint_file = self._get_checkpoint_file(run_id)
         if not checkpoint_file.exists():
             return None
@@ -188,6 +206,13 @@ class StateManager:
         Returns:
             List of snapshots ordered by creation time
         """
+        if self.storage is not None:
+            if hasattr(self.storage, "list_checkpoints"):
+                raws = await self.storage.list_checkpoints(run_id)
+                return [StateSnapshot.model_validate(r) for r in raws]
+            latest = await self.storage.get_latest_checkpoint(run_id)
+            return [StateSnapshot.model_validate(latest)] if latest is not None else []
+
         checkpoint_file = self._get_checkpoint_file(run_id)
         if not checkpoint_file.exists():
             return []
@@ -219,6 +244,14 @@ class StateManager:
 
     async def _persist_snapshot(self, snapshot: StateSnapshot) -> None:
         """Persist snapshot to storage."""
+        if self.storage is not None:
+            await self.storage.store_checkpoint(
+                snapshot.run_id,
+                snapshot.step_id,
+                snapshot.model_dump(mode="json"),
+            )
+            return
+
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         checkpoint_file = self._get_checkpoint_file(snapshot.run_id)
 
