@@ -353,7 +353,7 @@ pip install arcana-agent[gemini]
 |---------|-------|
 | Environment variable | `GEMINI_API_KEY` |
 | Base URL | `https://generativelanguage.googleapis.com/v1beta/openai` |
-| Default model | `gemini-2.0-flash` |
+| Default model | `gemini-2.5-flash` |
 
 ### Example
 
@@ -379,10 +379,29 @@ result = await runtime.run("Summarize the history of the internet")
 
 | Model | Description |
 |-------|-------------|
-| `gemini-2.0-flash` | Fast multimodal (default) |
-| `gemini-2.0-flash-lite` | Ultra lightweight |
-| `gemini-1.5-flash` | Previous generation fast |
-| `gemini-1.5-flash-8b` | 8B parameter variant |
+| `gemini-2.5-flash` | Fast reasoning & multimodal (default) |
+| `gemini-2.5-pro` | High-capability reasoning model |
+| `gemini-2.5-flash-lite` | Ultra lightweight |
+| `gemini-3-flash-preview` | Gemini 3 fast reasoning (preserves `thought_signature` on tool calls) |
+| `gemini-3-pro-preview` | Gemini 3 flagship reasoning |
+
+> **Tip — Structured Output on Gemini 3.x:** Native `json_schema` mode on
+> Gemini 3.x models can exhibit high tail latency (30–140s per request). For
+> faster and more predictable `response_format` runs, opt into `json_object` +
+> schema prompting via the provider dict:
+>
+> ```python
+> runtime = arcana.Runtime(
+>     providers={
+>         "gemini": {
+>             "api_key": "AIza-xxx",
+>             "model": "gemini-3-flash-preview",
+>             "json_schema": False,
+>         }
+>     },
+>     config=arcana.RuntimeConfig(default_provider="gemini"),
+> )
+> ```
 | `gemini-1.5-pro` | Previous generation pro |
 
 ### Capabilities

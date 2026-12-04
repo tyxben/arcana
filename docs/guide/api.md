@@ -150,6 +150,31 @@ def tool(
 - Input schema is auto-inferred from the function signature (type hints map to JSON Schema types).
 - Both sync and async functions are supported.
 - Pass the decorated function directly in the `tools=` list to `arcana.run()` or `Runtime()`.
+- `side_effect="write"` tools (and `requires_confirmation=True` tools) only run when a
+  `confirmation_handler` approves them (`Runtime(confirmation_handler=...)`, or per call on
+  `run()` / `chat()` / `session()`). Without a handler the call is refused and the LLM is told why.
+- **Automatic retry is opt-in per failure.** The gateway retries a tool call (with exponential
+  backoff, up to the tool's `max_retries`) only when the tool raises
+  `arcana.tool_gateway.base.ToolExecutionError(message, tool_name=..., retryable=True)` or times out. Any other
+  exception — including built-ins such as `ConnectionError` — is reported to the LLM once as an
+  `UNEXPECTED` error and is not retried automatically. WRITE tools are never retried unless the
+  call carries an `idempotency_key`. Raise `ToolExecutionError(retryable=True)` for transient
+  failures you want the runtime to absorb:
+
+  ```python
+  from arcana.tool_gateway.base import ToolExecutionError
+
+  @arcana.tool(when_to_use="Get a stock price", side_effect="read")
+  async def stock_price(ticker: str) -> str:
+      try:
+          return await quote_api(ticker)
+      except ConnectionError as exc:
+          raise ToolExecutionError(
+              f"quote service unavailable: {exc}",
+              tool_name="stock_price",
+              retryable=True,
+          ) from exc
+  ```
 
 **Example**
 

@@ -125,14 +125,14 @@ flowchart TD
 | `TurnFacts` | LLM (provider response) | `assistant_text` · `tool_calls` · `usage` · `finish_reason` · `thinking` |
 | `TurnAssessment` | Runtime | `completed` · `failed` · `answer` · `completion_reason` · `confidence` |
 
-> *The LLM does not judge its own output; the runtime does not generate content.*
+> *The LLM owns strategy and completion judgment; the runtime assesses operational signals without overriding a natural stop or generating content.*
 
 `_parse_turn()` 只做 provider → framework 的纯映射，**禁止**填写任何 `completed / failed`。`_assess_turn()` 才做解读：
 
 - 有 `tool_calls` → 未完成（LLM 还想做事）
 - 既无文本也无工具 → `failed = empty_response`
 - `finish_reason == "stop"` 且有文本 → `completed`，置信度 0.85
-- 若 thinking 含"need to verify / 需要验证"等 → `completed = False`（**Thinking as Signal**）
+- 若 thinking 含"need to verify / 需要验证"等 → `confidence *= 0.7`（**仅调低置信度，绝不推翻 LLM 的自然停止**）
 - 若 thinking 含"not sure / 不确定" → `confidence *= 0.6`
 
 > **关键约束**：Runtime 听 thinking 信号是为了改善自身判断，**不是**反过来约束 LLM 的策略。"听" ≠ "强迫思考"。

@@ -158,7 +158,7 @@ V1 path (still compatible):
 
 ### Key Design Patterns
 
-1. **TurnFacts / TurnAssessment Separation**: The LLM produces facts (what it said, what tools it called). The runtime produces assessment (should we continue, is budget exceeded, did a tool fail). Never mix the two -- the LLM does not judge its own output; the runtime does not generate content.
+1. **TurnFacts / TurnAssessment Separation**: The LLM produces facts (what it said, what tools it called) and owns strategy and completion judgment. The runtime produces assessment (operational signals: budget limits, tool failures, thinking-informed confidence) without overriding the LLM's natural stop or generating content.
 
 2. **Canonical Hashing**: All digests use SHA-256 on sorted JSON, truncated to 16 chars. See `utils/hashing.py`.
 
@@ -170,7 +170,7 @@ V1 path (still compatible):
 
 6. **Ask User as Capability**: `ask_user` is a tool the LLM can call, not a forced interaction step. Intercepted at runtime level (bypasses ToolGateway). When no `input_handler` is provided, the LLM gets a fallback message and proceeds with best judgment. The user is never forced to interact.
 
-7. **Thinking as Signal**: The runtime listens to extended thinking blocks (Anthropic, Gemini) for uncertainty, verification intent, and incomplete information signals. It adjusts confidence and completion decisions accordingly. It never constrains what the LLM thinks.
+7. **Thinking as Signal**: The runtime listens to extended thinking blocks (Anthropic, Gemini) for uncertainty, verification intent, and incomplete information signals. It adjusts confidence and records signals in trace without overriding the LLM's natural stop or constraining what the LLM thinks.
 
 8. **Prompt Caching**: Transparent, provider-level optimization. Anthropic system prompts and tool schemas get `cache_control` tags automatically. OpenAI `cached_tokens` are tracked in usage. No application-level changes needed.
 
@@ -236,7 +236,7 @@ Runtime methods also include:
 
 ## Constitution
 
-`CONSTITUTION.md` -- v3.6, **nine principles** plus the **four prohibitions**
+`CONSTITUTION.md` -- v3.7, **nine principles** plus the **four prohibitions**
 (No Premature Structuring · No Controllability Theater · No Context Hoarding ·
 No Mechanical Retry). Defines the division of responsibility between LLM,
 runtime, and user, the contributor compact, and (Chapter VI added in v3.3)
@@ -247,13 +247,17 @@ surfacing only as labeled evidence after opt-in. v3.6 (2026-05-27) adds the
 protocol/safety boundary: MCP, connectors, A2A, browser/computer-use, and
 future remote protocols are capability transports, not trust boundaries;
 guardrails are boundaries, not hidden workflows; evals are release evidence,
-not runtime governance. The PR-level constitutional checklist lives at
-`.github/pull_request_template.md` and a full set of runtime-enforced
-invariants lives at `tests/test_constitutional_invariants.py`.
+not runtime governance. v3.7 (2026-12-02) ratifies Amendment 6 (self-evolution
+boundaries): evolution loops operate offline on cited evidence, verify patches
+in sandboxes with rollback pointers, never mutate running state in place, and
+always require human approval for authority-touching changes. The PR-level
+constitutional checklist lives at `.github/pull_request_template.md` and a
+full set of runtime-enforced invariants lives at
+`tests/test_constitutional_invariants.py`.
 
 ## Project Status
 
-Current: v1.0.0 -- 1504 tests passing. v1.0.0 is the first release under the binding stability promise (Constitution Chapter VI); the names listed in `specs/v1.0.0-stability.md` §1 follow strict semver from this point on. Major features:
+Current: v1.3.0 (stable public surface under Constitution Chapter VI; names listed in `specs/v1.0.0-stability.md` §1 follow strict semver). Major features:
 
 - V2 default engine: parallel tools (read concurrent, write sequential by
   side-effect), prompt caching, thinking-informed assessment, structured
