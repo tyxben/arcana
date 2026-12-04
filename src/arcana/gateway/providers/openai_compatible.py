@@ -34,25 +34,36 @@ from arcana.contracts.llm import (
     ToolCallRequest,
 )
 from arcana.contracts.trace import EventType, TraceContext, TraceEvent
-from arcana.gateway.base import ModelGateway, ProviderError
+from arcana.gateway.base import (
+    AuthenticationError,
+    ModelGateway,
+    ModelNotFoundError,
+    ProviderError,
+)
 from arcana.trace.writer import TraceWriter
 from arcana.utils.hashing import canonical_hash
 
 try:
     from openai import (
         APIConnectionError,
+        APIStatusError,
         APITimeoutError,
         AsyncOpenAI,
         BadRequestError,
         RateLimitError,
+    )
+    from openai import (
+        AuthenticationError as OpenAIAuthenticationError,
     )
 
     OPENAI_AVAILABLE = True
 except ImportError:
     OPENAI_AVAILABLE = False
     APIConnectionError = None  # type: ignore
+    APIStatusError = None  # type: ignore
     APITimeoutError = None  # type: ignore
     BadRequestError = None  # type: ignore
+    OpenAIAuthenticationError = None  # type: ignore
     RateLimitError = None  # type: ignore
 
 logger = logging.getLogger(__name__)
@@ -322,6 +333,8 @@ class OpenAICompatibleProvider(ModelGateway):
         extra_headers: dict[str, str] | None = None,
         supports_json_schema: bool | None = None,
         profile: ProviderProfile | None = None,
+        default_temperature: float | None = None,
+        max_retries: int = 0,
     ):
         """
         Initialize the OpenAI-compatible provider.
@@ -337,6 +350,11 @@ class OpenAICompatibleProvider(ModelGateway):
             supports_json_schema: Deprecated — use profile instead.
             profile: Capability profile. If None, uses known profile for
                 provider_name or a conservative default for custom providers.
+            default_temperature: Optional provider-level default temperature
+                used when ``ModelConfig.temperature`` is ``None``.
+            max_retries: SDK-level retry count passed to ``AsyncOpenAI``.
+                Defaults to ``0`` so retries and fallbacks stay explicitly
+                controlled by ``ModelGatewayRegistry``.
         """
         if not OPENAI_AVAILABLE:
             raise ImportError(
@@ -346,6 +364,8 @@ class OpenAICompatibleProvider(ModelGateway):
 
         self._provider_name = provider_name
         self._default_model = default_model
+        self._default_temperature = default_temperature
+        self._max_retries = max_retries
         self._supported_models = supported_models or []
         self.trace_writer = trace_writer
 
@@ -365,11 +385,13 @@ class OpenAICompatibleProvider(ModelGateway):
         # Backward compat property
         self._supports_json_schema = self.profile.json_schema
 
-        # Create AsyncOpenAI client
+        # Create AsyncOpenAI client (max_retries=0 by default so SDK does not
+        # silently sleep 5-10s retrying before Arcana's fallback chain runs).
         self.client = AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
             default_headers=extra_headers,
+            max_retries=max_retries,
         )
 
     @property
@@ -421,16 +443,22 @@ class OpenAICompatibleProvider(ModelGateway):
                         tc_id = tc.get("id", "")
                         tc_name = tc.get("name", "")
                         tc_args = tc.get("arguments", "")
+                        tc_extra = tc.get("extra_content")
                     else:
                         # Pydantic model
                         tc_id = tc.id if hasattr(tc, "id") else ""
                         tc_name = tc.name if hasattr(tc, "name") else ""
                         tc_args = tc.arguments if hasattr(tc, "arguments") else ""
-                    openai_calls.append({
+                        tc_extra = getattr(tc, "extra_content", None)
+                    call_entry: dict[str, Any] = {
                         "id": tc_id,
                         "type": "function",
                         "function": {"name": tc_name, "arguments": tc_args},
-                    })
+                    }
+                    # Preserve Gemini 3 thought_signature / provider extra_content
+                    if tc_extra:
+                        call_entry["extra_content"] = tc_extra
+                    openai_calls.append(call_entry)
                 converted["tool_calls"] = openai_calls
                 # OpenAI requires content to be null/None for tool_call messages
                 if not converted.get("content"):
@@ -443,6 +471,103 @@ class OpenAICompatibleProvider(ModelGateway):
             result.append(converted)
         return result
 
+    @staticmethod
+    def _extract_extra_content(tc: Any) -> dict[str, Any] | None:
+        """Extract provider-specific tool-call metadata (e.g. Gemini 3 thought_signature)."""
+        extra = getattr(tc, "extra_content", None)
+        if isinstance(extra, dict) and extra:
+            return dict(extra)
+        model_extra = getattr(tc, "model_extra", None)
+        if isinstance(model_extra, dict):
+            ec = model_extra.get("extra_content")
+            if isinstance(ec, dict) and ec:
+                return dict(ec)
+        return None
+
+    def _effective_temperature(self, config: ModelConfig) -> float | None:
+        if config.temperature is not None:
+            return config.temperature
+        return self._default_temperature
+
+    @staticmethod
+    def _apply_max_tokens(params: dict[str, Any], config: ModelConfig) -> None:
+        """Set ``max_completion_tokens`` for OpenAI reasoning models, else ``max_tokens``."""
+        from arcana.utils.models import get_model_capabilities
+
+        if get_model_capabilities(config.model_id).use_max_completion_tokens:
+            params["max_completion_tokens"] = config.max_tokens
+        else:
+            params["max_tokens"] = config.max_tokens
+
+    def _map_openai_error(self, exc: Exception, config: ModelConfig) -> ProviderError:
+        """Map an OpenAI SDK exception to Arcana's ``ProviderError`` hierarchy."""
+        if isinstance(exc, ProviderError):
+            return exc
+        if OpenAIAuthenticationError is not None and isinstance(exc, OpenAIAuthenticationError):
+            return AuthenticationError(
+                f"Authentication failed on provider '{self._provider_name}': {exc}",
+                provider=self._provider_name,
+            )
+        if RateLimitError is not None and isinstance(exc, RateLimitError):
+            return ProviderError(
+                f"Rate limit hit on provider '{self._provider_name}': {exc}. "
+                f"Wait a moment and retry, or set up a fallback provider.",
+                provider=self._provider_name,
+                retryable=True,
+                status_code=429,
+            )
+        if (
+            APIConnectionError is not None
+            and APITimeoutError is not None
+            and isinstance(exc, (APIConnectionError, APITimeoutError))
+        ):
+            return ProviderError(
+                f"Connection error with provider '{self._provider_name}': {exc}. "
+                f"Check your network connection and the provider's status page.",
+                provider=self._provider_name,
+                retryable=True,
+            )
+        if BadRequestError is not None and isinstance(exc, BadRequestError):
+            return ProviderError(
+                f"Provider '{self._provider_name}' bad request: {exc}",
+                provider=self._provider_name,
+                retryable=False,
+                status_code=400,
+            )
+        error_msg = str(exc)
+        error_lower = error_msg.lower()
+        if any(
+            phrase in error_lower
+            for phrase in ["model not found", "model_not_found", "does not exist", "invalid model"]
+        ):
+            model_hint = (
+                f"Model '{config.model_id}' not found on provider '{self._provider_name}'. "
+            )
+            if self._supported_models:
+                model_hint += f"Known models: {self._supported_models}. "
+            model_hint += "Check available models in your provider's documentation."
+            return ModelNotFoundError(model_hint, provider=self._provider_name)
+        status_code = getattr(exc, "status_code", None)
+        if status_code == 401 or "authentication" in error_lower or "unauthorized" in error_lower:
+            return AuthenticationError(
+                f"Authentication failed on provider '{self._provider_name}': {exc}",
+                provider=self._provider_name,
+            )
+        retryable = (
+            status_code in (429, 500, 502, 503, 504)
+            if isinstance(status_code, int)
+            else any(
+                code in error_lower
+                for code in ["429", "500", "502", "503", "504", "timeout", "connection"]
+            )
+        )
+        return ProviderError(
+            f"Provider '{self._provider_name}' error: {exc}",
+            provider=self._provider_name,
+            retryable=retryable,
+            status_code=status_code if isinstance(status_code, int) else None,
+        )
+
     def _apply_response_format(
         self,
         params: dict[str, Any],
@@ -450,13 +575,28 @@ class OpenAICompatibleProvider(ModelGateway):
     ) -> None:
         """Apply response_format to API params, auto-downgrading if needed.
 
-        When ``_supports_json_schema`` is True (OpenAI, Gemini), send the full
+        When ``profile.json_schema`` is True (OpenAI, Gemini), send the full
         ``json_schema`` response format.  When False (DeepSeek, Ollama, Kimi,
-        GLM, MiniMax), fall back to ``json_object`` and inject the schema
-        instruction into the system message so the model still knows the
-        expected shape.
+        GLM, MiniMax), fall back to ``json_object`` ONLY when no tools are
+        attached — forcing ``json_object`` during tool turns suppresses tool
+        calls. Schema instructions never include copyable dummy placeholder
+        examples, preventing models from echoing fabricated defaults.
         """
         if request.response_format:
+            # Never combine provider-level structured output (json_schema OR
+            # json_object) with user tool definitions on the same turn: both
+            # json_object providers (DeepSeek/Kimi/GLM) and native json_schema
+            # providers (Gemini 3 / OpenAI) can stall or loop tools when forced
+            # to emit JSON while tools are active. ConversationAgent handles
+            # tools + response_format via a dedicated final tools=None turn.
+            has_user_tools = any(
+                (t.get("function") or {}).get("name") != "ask_user"
+                for t in (request.tools or [])
+                if isinstance(t, dict)
+            )
+            if has_user_tools:
+                return
+
             if self.profile.json_schema:
                 params["response_format"] = {
                     "type": "json_schema",
@@ -470,41 +610,24 @@ class OpenAICompatibleProvider(ModelGateway):
 
                 params["response_format"] = {"type": "json_object"}
 
-                # Extract required field names from the schema for emphasis
                 props = request.response_format.get("properties", {})
                 field_names = list(props.keys())
-                # Build a concrete example with placeholder values
-                example_obj: dict[str, Any] = {}
-                for fname, fschema in props.items():
-                    ftype = fschema.get("type", "string")
-                    if ftype == "integer":
-                        example_obj[fname] = 0
-                    elif ftype == "number":
-                        example_obj[fname] = 0.0
-                    elif ftype == "boolean":
-                        example_obj[fname] = True
-                    elif ftype == "array":
-                        example_obj[fname] = []
-                    elif ftype == "object":
-                        example_obj[fname] = {}
-                    else:
-                        example_obj[fname] = "..."
-
                 field_list = ", ".join(f'"{f}"' for f in field_names)
                 schema_instruction = (
                     "\n\nYou MUST respond with valid JSON matching this exact schema:\n"
                     f"```json\n{_json.dumps(request.response_format, indent=2)}\n```\n\n"
                     f"Required fields: {field_list}\n"
-                    f"You MUST use exactly these field names. Do not rename or omit any fields.\n\n"
-                    f"Example response format:\n"
-                    f"```json\n{_json.dumps(example_obj, ensure_ascii=False)}\n```"
+                    "You MUST use exactly these field names. Do not rename or omit any fields.\n"
+                    "- Populate every field strictly from observed facts or tool results in this conversation.\n"
+                    "- NEVER invent or copy placeholder values (such as '...', 0, 0.0, or dummy strings).\n"
+                    "- Return ONLY the raw JSON object with no surrounding prose."
                 )
                 # Messages are already serialized to dicts by _convert_messages
                 for msg in params.get("messages", []):
                     if isinstance(msg, dict) and msg.get("role") == "system":
-                        msg["content"] = msg["content"] + schema_instruction
+                        msg["content"] = (msg.get("content") or "") + schema_instruction
                         break
-        elif request.response_schema:
+        elif request.response_schema and not request.tools:
             params["response_format"] = {"type": "json_object"}
 
     async def generate(
@@ -528,9 +651,11 @@ class OpenAICompatibleProvider(ModelGateway):
             params: dict[str, Any] = {
                 "model": config.model_id,
                 "messages": messages,
-                "temperature": config.temperature,
-                "max_tokens": config.max_tokens,
             }
+            self._apply_max_tokens(params, config)
+            effective_temp = self._effective_temperature(config)
+            if effective_temp is not None:
+                params["temperature"] = effective_temp
 
             # Add seed if specified (for reproducibility)
             if config.seed is not None:
@@ -563,13 +688,31 @@ class OpenAICompatibleProvider(ModelGateway):
                 )
 
         except BadRequestError as e:
-            # Auto-degrade: if the API rejects tool-related messages,
-            # mark tool_calls as unsupported and retry via text fallback.
+            # Auto-degrade: if the API rejects tool-related requests because the
+            # provider lacks native tool support, mark tool_calls as unsupported
+            # and retry via text fallback. Never degrade on message-history
+            # pairing 400s (e.g. orphaned tool_call_id), which are caller/history
+            # errors rather than missing provider capability.
             error_lower = str(e).lower()
             has_tools = bool(request.tools) and self.profile.tool_calls
-            is_tool_error = has_tools and any(
+            is_history_pairing_error = any(
                 phrase in error_lower
-                for phrase in ["tool", "function", "unsupported", "invalid"]
+                for phrase in [
+                    "preceding message",
+                    "tool_call_id",
+                    "role 'tool'",
+                    'role "tool"',
+                    "must be a response to",
+                    "must follow",
+                ]
+            )
+            is_tool_error = (
+                has_tools
+                and not is_history_pairing_error
+                and any(
+                    phrase in error_lower
+                    for phrase in ["tool", "function", "unsupported", "invalid"]
+                )
             )
             if is_tool_error:
                 self.profile.degrade("tool_calls")
@@ -582,70 +725,15 @@ class OpenAICompatibleProvider(ModelGateway):
                     request, config, messages,
                 )
             else:
-                raise ProviderError(
-                    f"Provider '{self._provider_name}' bad request: {e}",
-                    provider=self._provider_name,
-                    retryable=False,
-                    status_code=400,
-                ) from e
-        except RateLimitError as e:
-            raise ProviderError(
-                f"Rate limit hit on provider '{self._provider_name}': {e}. "
-                f"Wait a moment and retry, or set up a fallback provider.",
-                provider=self._provider_name,
-                retryable=True,
-                status_code=429,
-            ) from e
-        except (APIConnectionError, APITimeoutError) as e:
-            raise ProviderError(
-                f"Connection error with provider '{self._provider_name}': {e}. "
-                f"Check your network connection and the provider's status page.",
-                provider=self._provider_name,
-                retryable=True,
-            ) from e
+                raise self._map_openai_error(e, config) from e
         except Exception as e:
-            error_msg = str(e)
-            error_lower = error_msg.lower()
-            # Detect model-not-found errors
-            if any(phrase in error_lower for phrase in ["model not found", "model_not_found", "does not exist", "invalid model"]):
-                model_hint = (
-                    f"Model '{config.model_id}' not found on provider '{self._provider_name}'. "
-                )
-                if self._supported_models:
-                    model_hint += f"Known models: {self._supported_models}. "
-                model_hint += "Check available models in your provider's documentation."
-                raise ProviderError(
-                    model_hint,
-                    provider=self._provider_name,
-                    retryable=False,
-                    status_code=404,
-                ) from e
-            # Detect auth errors
-            if any(phrase in error_lower for phrase in ["401", "unauthorized", "invalid api key", "invalid_api_key", "authentication"]):
-                env_var = f"{self._provider_name.upper()}_API_KEY"
-                raise ProviderError(
-                    f"Authentication failed for provider '{self._provider_name}'. "
-                    f"Check your API key. Pass it directly: Runtime(providers={{'{self._provider_name}': 'your-key'}}) "
-                    f"or set the {env_var} environment variable.",
-                    provider=self._provider_name,
-                    retryable=False,
-                    status_code=401,
-                ) from e
-            # Check for retryable status codes in error message as fallback
-            retryable = any(
-                code in error_msg for code in ["503", "529", "502", "504"]
-            )
-            raise ProviderError(
-                f"Provider '{self._provider_name}' error: {error_msg}",
-                provider=self._provider_name,
-                retryable=retryable,
-            ) from e
+            raise self._map_openai_error(e, config) from e
 
         # Parse response
         choice = response.choices[0]
         content = choice.message.content
 
-        # Parse tool calls if any
+        # Parse tool calls if any (preserving Gemini 3 extra_content / thought_signature)
         tool_calls = None
         if choice.message.tool_calls:
             tool_calls = [
@@ -653,6 +741,7 @@ class OpenAICompatibleProvider(ModelGateway):
                     id=tc.id,
                     name=tc.function.name,
                     arguments=tc.function.arguments,
+                    extra_content=self._extract_extra_content(tc),
                 )
                 for tc in choice.message.tool_calls
             ]
@@ -787,9 +876,11 @@ class OpenAICompatibleProvider(ModelGateway):
         params: dict[str, Any] = {
             "model": config.model_id,
             "messages": clean_messages,
-            "temperature": config.temperature,
-            "max_tokens": config.max_tokens,
         }
+        self._apply_max_tokens(params, config)
+        effective_temp = self._effective_temperature(config)
+        if effective_temp is not None:
+            params["temperature"] = effective_temp
         if config.extra_params:
             params.update(config.extra_params)
 
@@ -839,6 +930,30 @@ class OpenAICompatibleProvider(ModelGateway):
         )
         return list(results)
 
+    @staticmethod
+    def _extract_usage(raw_usage: Any) -> TokenUsage:
+        """Convert an OpenAI-compatible usage object into ``TokenUsage``."""
+        cached_tokens: int | None = None
+        details = getattr(raw_usage, "prompt_tokens_details", None)
+        if details is not None:
+            cached_tokens = getattr(details, "cached_tokens", None)
+        if cached_tokens is None:
+            # DeepSeek also reports prompt_cache_hit_tokens at top level
+            cached_tokens = getattr(raw_usage, "prompt_cache_hit_tokens", None)
+
+        prompt_tokens = getattr(raw_usage, "prompt_tokens", None) or 0
+        completion_tokens = getattr(raw_usage, "completion_tokens", None) or 0
+        total_tokens = getattr(raw_usage, "total_tokens", None)
+        if total_tokens is None:
+            total_tokens = prompt_tokens + completion_tokens
+
+        return TokenUsage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            cached_tokens=cached_tokens,
+        )
+
     async def stream(
         self,
         request: LLMRequest,
@@ -878,14 +993,23 @@ class OpenAICompatibleProvider(ModelGateway):
             return
 
         messages = self._convert_messages(request.messages)
+        request_digest = canonical_hash(
+            {
+                "model": config.model_id,
+                "messages": messages,
+                "temperature": config.temperature,
+            }
+        )
 
         params: dict[str, Any] = {
             "model": config.model_id,
             "messages": messages,
-            "temperature": config.temperature,
-            "max_tokens": config.max_tokens,
             "stream": True,
         }
+        self._apply_max_tokens(params, config)
+        effective_temp = self._effective_temperature(config)
+        if effective_temp is not None:
+            params["temperature"] = effective_temp
 
         # Only add stream_options if the provider supports it
         if self.profile.stream_options:
@@ -899,65 +1023,107 @@ class OpenAICompatibleProvider(ModelGateway):
         if config.extra_params:
             params.update(config.extra_params)
 
-        stream_response = await self.client.chat.completions.create(
-            **params, timeout=config.timeout_ms / 1000,
-        )
+        try:
+            stream_response = await self.client.chat.completions.create(
+                **params, timeout=config.timeout_ms / 1000,
+            )
+        except Exception as e:
+            raise self._map_openai_error(e, config) from e
 
-        # Track tool call state across incremental deltas
+        # Track tool call state, text, model, and usage across incremental deltas
         tool_call_state: dict[int, dict[str, str]] = {}
+        text_parts: list[str] = []
+        stream_model = config.model_id
+        final_usage: TokenUsage | None = None
 
-        async for chunk in stream_response:
-            # Usage-only chunk (typically the last one with stream_options)
-            if not chunk.choices:
-                if chunk.usage:
+        try:
+            async for chunk in stream_response:
+                if getattr(chunk, "model", None):
+                    stream_model = chunk.model
+
+                # Extract usage whenever present — OpenAI sends a final usage-only
+                # chunk with empty `choices`, whereas DeepSeek/others attach `usage`
+                # directly to the final choice chunk alongside `finish_reason`.
+                raw_usage = getattr(chunk, "usage", None)
+                chunk_usage = self._extract_usage(raw_usage) if raw_usage else None
+                if chunk_usage is not None:
+                    final_usage = chunk_usage
+
+                # Usage-only chunk (typically the last one with stream_options)
+                if not chunk.choices:
+                    if chunk_usage is not None:
+                        yield StreamChunk(type="usage", usage=chunk_usage)
+                    continue
+
+                choice = chunk.choices[0]
+                delta = choice.delta
+
+                # Text content
+                if delta.content:
+                    text_parts.append(delta.content)
+                    yield StreamChunk(type="text_delta", text=delta.content)
+
+                # Tool call deltas (accumulated by index; preserves extra_content)
+                if delta.tool_calls:
+                    for tc_delta in delta.tool_calls:
+                        idx = tc_delta.index
+                        if idx not in tool_call_state:
+                            tool_call_state[idx] = {"id": "", "name": ""}
+                        entry = tool_call_state[idx]
+                        if tc_delta.id:
+                            entry["id"] = tc_delta.id
+                        if tc_delta.function and tc_delta.function.name:
+                            entry["name"] = tc_delta.function.name
+                        yield StreamChunk(
+                            type="tool_call_delta",
+                            tool_call_id=entry["id"] or None,
+                            tool_name=entry["name"] or None,
+                            arguments_delta=(
+                                tc_delta.function.arguments
+                                if tc_delta.function and tc_delta.function.arguments
+                                else None
+                            ),
+                            extra_content=self._extract_extra_content(tc_delta),
+                        )
+
+                # Finish reason signals end of this choice
+                if choice.finish_reason:
                     yield StreamChunk(
-                        type="usage",
-                        usage=TokenUsage(
-                            prompt_tokens=chunk.usage.prompt_tokens,
-                            completion_tokens=chunk.usage.completion_tokens,
-                            total_tokens=chunk.usage.total_tokens,
-                        ),
+                        type="done",
+                        usage=chunk_usage,
+                        metadata={
+                            "finish_reason": choice.finish_reason,
+                            "model": stream_model,
+                        },
                     )
-                continue
+                elif chunk_usage is not None:
+                    yield StreamChunk(type="usage", usage=chunk_usage)
+        except Exception as e:
+            raise self._map_openai_error(e, config) from e
 
-            choice = chunk.choices[0]
-            delta = choice.delta
-
-            # Text content
-            if delta.content:
-                yield StreamChunk(type="text_delta", text=delta.content)
-
-            # Tool call deltas (accumulated by index)
-            if delta.tool_calls:
-                for tc_delta in delta.tool_calls:
-                    idx = tc_delta.index
-                    if idx not in tool_call_state:
-                        tool_call_state[idx] = {"id": "", "name": ""}
-                    entry = tool_call_state[idx]
-                    if tc_delta.id:
-                        entry["id"] = tc_delta.id
-                    if tc_delta.function and tc_delta.function.name:
-                        entry["name"] = tc_delta.function.name
-                    yield StreamChunk(
-                        type="tool_call_delta",
-                        tool_call_id=entry["id"] or None,
-                        tool_name=entry["name"] or None,
-                        arguments_delta=(
-                            tc_delta.function.arguments
-                            if tc_delta.function and tc_delta.function.arguments
-                            else None
-                        ),
-                    )
-
-            # Finish reason signals end of this choice
-            if choice.finish_reason:
-                yield StreamChunk(
-                    type="done",
-                    metadata={
-                        "finish_reason": choice.finish_reason,
-                        "model": chunk.model or config.model_id,
-                    },
-                )
+        # Log LLM_CALL trace event for streaming calls (parity with generate())
+        if self.trace_writer and trace_ctx:
+            usage_for_trace = final_usage or TokenUsage(
+                prompt_tokens=0, completion_tokens=0, total_tokens=0
+            )
+            response_digest = canonical_hash(
+                {
+                    "content": "".join(text_parts) if text_parts else None,
+                    "usage": usage_for_trace.model_dump(),
+                }
+            )
+            event = TraceEvent(
+                run_id=trace_ctx.run_id,
+                task_id=trace_ctx.task_id,
+                step_id=trace_ctx.new_step_id(),
+                timestamp=datetime.now(UTC),
+                event_type=EventType.LLM_CALL,
+                llm_request_digest=request_digest,
+                llm_response_digest=response_digest,
+                model=stream_model,
+                metadata={"provider": self.provider_name},
+            )
+            self.trace_writer.write(event)
 
     async def close(self) -> None:
         """Close the underlying HTTP client to release connection pool resources."""
@@ -987,16 +1153,25 @@ def create_deepseek_provider(
     api_key: str,
     base_url: str = "https://api.deepseek.com",
     trace_writer: TraceWriter | None = None,
+    *,
+    default_model: str = "deepseek-chat",
+    default_temperature: float | None = None,
+    max_retries: int = 0,
+    extra_headers: dict[str, str] | None = None,
+    profile: ProviderProfile | None = None,
 ) -> OpenAICompatibleProvider:
     """Create a DeepSeek provider."""
     return OpenAICompatibleProvider(
         provider_name="deepseek",
         api_key=api_key,
         base_url=base_url,
-        default_model="deepseek-chat",
-        supported_models=["deepseek-chat", "deepseek-coder", "deepseek-reasoner"],
+        default_model=default_model,
+        supported_models=["deepseek-chat", "deepseek-reasoner"],
         trace_writer=trace_writer,
-        profile=ProviderProfile(**PROFILES["deepseek"].__dict__),
+        extra_headers=extra_headers,
+        profile=profile or ProviderProfile(**PROFILES["deepseek"].__dict__),
+        default_temperature=default_temperature,
+        max_retries=max_retries,
     )
 
 
@@ -1004,20 +1179,31 @@ def create_gemini_provider(
     api_key: str,
     base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai",
     trace_writer: TraceWriter | None = None,
+    *,
+    default_model: str = "gemini-2.5-flash",
+    default_temperature: float | None = None,
+    max_retries: int = 0,
+    extra_headers: dict[str, str] | None = None,
+    profile: ProviderProfile | None = None,
 ) -> OpenAICompatibleProvider:
     """Create a Gemini provider (via OpenAI-compatible endpoint)."""
     return OpenAICompatibleProvider(
         provider_name="gemini",
         api_key=api_key,
         base_url=base_url,
-        default_model="gemini-2.0-flash",
+        default_model=default_model,
         supported_models=[
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
-            "gemini-1.5-flash",
-            "gemini-1.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash-lite",
+            "gemini-3-flash-preview",
+            "gemini-3-pro-preview",
         ],
         trace_writer=trace_writer,
+        extra_headers=extra_headers,
+        profile=profile or ProviderProfile(**PROFILES["gemini"].__dict__),
+        default_temperature=default_temperature,
+        max_retries=max_retries,
     )
 
 
@@ -1025,6 +1211,11 @@ def create_ollama_provider(
     base_url: str = "http://localhost:11434/v1",
     default_model: str = "llama3.2",
     trace_writer: TraceWriter | None = None,
+    *,
+    default_temperature: float | None = None,
+    max_retries: int = 0,
+    extra_headers: dict[str, str] | None = None,
+    profile: ProviderProfile | None = None,
 ) -> OpenAICompatibleProvider:
     """Create an Ollama provider (local)."""
     return OpenAICompatibleProvider(
@@ -1033,7 +1224,10 @@ def create_ollama_provider(
         base_url=base_url,
         default_model=default_model,
         trace_writer=trace_writer,
-        profile=ProviderProfile(**PROFILES["ollama"].__dict__),
+        extra_headers=extra_headers,
+        profile=profile or ProviderProfile(**PROFILES["ollama"].__dict__),
+        default_temperature=default_temperature,
+        max_retries=max_retries,
     )
 
 
@@ -1045,46 +1239,83 @@ def create_ollama_provider(
 def create_kimi_provider(
     api_key: str,
     trace_writer: TraceWriter | None = None,
+    *,
+    base_url: str = "https://api.moonshot.cn/v1",
+    default_model: str = "kimi-k2-0711-preview",
+    default_temperature: float | None = None,
+    max_retries: int = 0,
+    extra_headers: dict[str, str] | None = None,
+    profile: ProviderProfile | None = None,
 ) -> OpenAICompatibleProvider:
     """Create a Kimi (Moonshot) provider."""
     return OpenAICompatibleProvider(
         provider_name="kimi",
         api_key=api_key,
-        base_url="https://api.moonshot.cn/v1",
-        default_model="moonshot-v1-8k",
-        supported_models=["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"],
+        base_url=base_url,
+        default_model=default_model,
+        supported_models=[
+            "kimi-k2-0711-preview",
+            "kimi-k2-thinking",
+            "kimi-for-coding",
+            "moonshot-v1-8k",
+            "moonshot-v1-32k",
+            "moonshot-v1-128k",
+        ],
         trace_writer=trace_writer,
-        profile=ProviderProfile(**PROFILES["kimi"].__dict__),
+        extra_headers=extra_headers,
+        profile=profile or ProviderProfile(**PROFILES["kimi"].__dict__),
+        default_temperature=default_temperature,
+        max_retries=max_retries,
     )
 
 
 def create_glm_provider(
     api_key: str,
     trace_writer: TraceWriter | None = None,
+    *,
+    base_url: str = "https://open.bigmodel.cn/api/paas/v4",
+    default_model: str = "glm-4.5-flash",
+    default_temperature: float | None = None,
+    max_retries: int = 0,
+    extra_headers: dict[str, str] | None = None,
+    profile: ProviderProfile | None = None,
 ) -> OpenAICompatibleProvider:
     """Create a GLM (Zhipu AI) provider."""
     return OpenAICompatibleProvider(
         provider_name="glm",
         api_key=api_key,
-        base_url="https://open.bigmodel.cn/api/paas/v4",
-        default_model="glm-4-flash",
-        supported_models=["glm-4", "glm-4-flash", "glm-4v", "glm-4-long"],
+        base_url=base_url,
+        default_model=default_model,
+        supported_models=["glm-4.5-flash", "glm-4.5", "glm-4-flash", "glm-4-plus"],
         trace_writer=trace_writer,
-        profile=ProviderProfile(**PROFILES["glm"].__dict__),
+        extra_headers=extra_headers,
+        profile=profile or ProviderProfile(**PROFILES["glm"].__dict__),
+        default_temperature=default_temperature,
+        max_retries=max_retries,
     )
 
 
 def create_minimax_provider(
     api_key: str,
     trace_writer: TraceWriter | None = None,
+    *,
+    base_url: str = "https://api.minimax.chat/v1",
+    default_model: str = "abab6.5s-chat",
+    default_temperature: float | None = None,
+    max_retries: int = 0,
+    extra_headers: dict[str, str] | None = None,
+    profile: ProviderProfile | None = None,
 ) -> OpenAICompatibleProvider:
     """Create a MiniMax provider."""
     return OpenAICompatibleProvider(
         provider_name="minimax",
         api_key=api_key,
-        base_url="https://api.minimax.chat/v1",
-        default_model="abab6.5s-chat",
+        base_url=base_url,
+        default_model=default_model,
         supported_models=["abab6.5s-chat", "abab6.5-chat", "abab5.5-chat"],
         trace_writer=trace_writer,
-        profile=ProviderProfile(**PROFILES["minimax"].__dict__),
+        extra_headers=extra_headers,
+        profile=profile or ProviderProfile(**PROFILES["minimax"].__dict__),
+        default_temperature=default_temperature,
+        max_retries=max_retries,
     )

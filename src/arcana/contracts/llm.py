@@ -158,7 +158,7 @@ class ModelConfig(BaseModel):
 
     provider: str  # Provider name, validated at registry level
     model_id: str
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     seed: int | None = None
     max_tokens: int = Field(default=4096, gt=0)
     timeout_ms: int = Field(default=30000, gt=0)
@@ -178,6 +178,8 @@ class ToolCallRequest(BaseModel):
     id: str
     name: str
     arguments: str  # JSON string
+    # Provider-specific tool-call metadata (e.g. Gemini 3 `{"google": {"thought_signature": "..."}}`)
+    extra_content: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +386,7 @@ class StreamChunk(BaseModel):
     tool_call_id: str | None = None
     tool_name: str | None = None
     arguments_delta: str | None = None
+    extra_content: dict[str, Any] | None = None
 
     # thinking_delta
     thinking: str | None = None

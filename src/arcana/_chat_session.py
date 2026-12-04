@@ -1,0 +1,701 @@
+"""Internal module for ChatSession, ChatResponse, and _PoolTaggedTraceWriter.
+
+Extracted from ``arcana.runtime_core`` to keep the runtime module maintainable.
+Public callers should continue importing ``ChatSession`` and ``ChatResponse``
+from ``arcana`` or ``arcana.runtime_core``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Callable
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+from pydantic import BaseModel
+
+from arcana.contracts.lifecycle import RunEndStats
+from arcana.contracts.streaming import StreamEvent
+
+if TYPE_CHECKING:
+    from arcana.contracts.llm import Message
+    from arcana.runtime_core import Budget, Runtime
+
+
+class ChatResponse(BaseModel):
+    """Response from a single chat turn."""
+
+    content: str = ""
+    tool_calls_made: int = 0
+    tokens_used: int = 0
+    cost_usd: float = 0.0
+    context_report: Any = None  # ContextReport | None
+
+
+class _PoolTaggedTraceWriter:
+    """Trace-writer wrapper that stamps ``metadata["source_agent"]`` (and any
+    additional correlation keys) on every event emitted by a pool-member or
+    subagent :class:`ChatSession`.
+
+    Does not introduce a new ``TraceEvent`` field — the pool name and any
+    extra correlation keys (e.g. ``bundle_id`` / ``delegated_by_run_id`` for
+    the experimental subagent service) live inside the existing ``metadata``
+    dict so v0.6.0/v0.7.0 trace readers continue to work unchanged.
+    Pre-existing ``metadata`` keys are never overwritten (if an upstream call
+    already set a key, we keep it; otherwise we write our own).
+
+    Only :meth:`write` is customised; every other attribute is proxied to
+    the wrapped ``TraceWriter``.
+    """
+
+    __slots__ = ("_inner", "_source_agent", "_extra_metadata")
+
+    def __init__(
+        self,
+        inner: Any,
+        source_agent: str,
+        extra_metadata: dict[str, Any] | None = None,
+    ) -> None:
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_source_agent", source_agent)
+        object.__setattr__(self, "_extra_metadata", dict(extra_metadata or {}))
+
+    def write(self, event: Any) -> None:
+        # Mutate metadata in place (TraceEvent is a regular pydantic model,
+        # not frozen). Keep existing key if caller already tagged it.
+        try:
+            meta = event.metadata
+            if "source_agent" not in meta:
+                meta["source_agent"] = self._source_agent
+            for key, value in self._extra_metadata.items():
+                if key not in meta:
+                    meta[key] = value
+        except AttributeError:
+            # Not a TraceEvent-shaped object; nothing to tag.
+            pass
+        self._inner.write(event)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class ChatSession:
+    """Multi-turn conversational session.
+
+    Unlike Session (single goal -> result), ChatSession maintains conversation
+    history across multiple user messages. Each ``send()`` is one conversation
+    turn where the agent may use tools before responding.
+
+    The LLM sees the full conversation history (subject to context compression)
+    and can use tools across turns. Budget accumulates across the entire chat.
+    """
+
+    def __init__(
+        self,
+        runtime: Runtime,
+        *,
+        system_prompt: str | None = None,
+        max_turns_per_message: int = 10,
+        budget: Budget | None = None,
+        input_handler: Callable | None = None,  # type: ignore[type-arg]
+        max_history: int | None = None,
+        _budget_tracker: Any = None,  # Pre-existing BudgetTracker (for pool sharing)
+        _provider: str | None = None,  # Provider override (for pool agents)
+        _model: str | None = None,  # Model override (for pool agents)
+        _tools: list[Any] | None = None,  # Per-session tools (for pool agents)
+        _cognitive_primitives: list[str] | None = None,  # Per-session cognitive primitives override
+        _pool_agent_name: str | None = None,  # Pool agent name for trace source_agent metadata
+        _extra_trace_metadata: dict[str, Any] | None = None,  # Extra correlation keys stamped on trace events
+        _permission_policy: Any = None,  # PermissionPolicy | None -- governs per-session tools
+        _confirmation_callback: Callable | None = None,  # type: ignore[type-arg]  # Approval handler for ASK/write tools
+    ) -> None:
+        self._runtime = runtime
+        self._system_prompt = system_prompt or "You are a helpful assistant."
+        self._max_turns = max_turns_per_message
+        self._budget_config = budget or runtime._budget_policy
+        self._input_handler = input_handler
+        self._max_history: int | None = max_history  # None = unlimited (backward compat)
+        self._session_id = str(uuid4())
+        self._provider_override = _provider
+        self._model_override = _model
+        self._per_session_tools = _tools
+        # None → inherit from runtime._config.cognitive_primitives
+        # []   → explicit opt-out
+        # [...] → explicit opt-in list (overrides runtime default)
+        self._cognitive_primitives_override = _cognitive_primitives
+        # Pool membership (None for non-pool sessions)
+        self._pool_agent_name = _pool_agent_name
+        # Extra trace correlation metadata (empty for plain sessions; the
+        # experimental subagent service stamps bundle_id / delegated_by_run_id)
+        self._extra_trace_metadata = dict(_extra_trace_metadata or {})
+        # run_id of the most recent send()/stream(); internal only -- read by
+        # the experimental subagent service for delegation/trace correlation.
+        self._last_run_id = ""
+        # Optional per-session permission policy + approval handler, applied to
+        # the per-session tool gateway (used by the experimental subagent
+        # service to narrow a subagent's authority and gate high-authority
+        # tools behind approval). None = no policy / legacy behavior.
+        self._permission_policy = _permission_policy
+        self._confirmation_callback = _confirmation_callback
+
+        # Persistent state across send() calls
+        from arcana.contracts.llm import Message, MessageRole
+
+        self._messages: list[Message] = [
+            Message(role=MessageRole.SYSTEM, content=self._system_prompt),
+        ]
+
+        # Shared budget tracker for the entire chat session
+        if _budget_tracker is not None:
+            self._budget_tracker = _budget_tracker
+        else:
+            from arcana.gateway.budget import BudgetTracker
+
+            self._budget_tracker = BudgetTracker(
+                max_cost_usd=self._budget_config.max_cost_usd,
+                max_tokens=self._budget_config.max_tokens,
+                max_time_ms=self._budget_config.max_time_ms,
+                max_iterations=self._budget_config.max_iterations,
+            )
+
+        self._total_tokens = 0
+        self._total_cost_usd = 0.0
+        self._turn_count = 0
+
+    def _trim_history(self) -> None:
+        """Trim message history to max_history non-system messages.
+
+        System messages are always preserved. When ``max_history`` is ``None``
+        (default), no trimming occurs.
+        """
+        if self._max_history is None:
+            return
+        from arcana.contracts.llm import MessageRole
+
+        system_msgs = [m for m in self._messages if m.role == MessageRole.SYSTEM]
+        non_system = [m for m in self._messages if m.role != MessageRole.SYSTEM]
+        if len(non_system) <= self._max_history:
+            return
+        if self._max_history == 0:
+            self._messages = system_msgs
+        else:
+            self._messages = system_msgs + non_system[-self._max_history:]
+
+    async def send(
+        self,
+        message: str,
+        *,
+        images: list[str] | None = None,
+    ) -> ChatResponse:
+        """Send a message and get the agent's response.
+
+        Delegates to ``ConversationAgent`` for the full turn loop, gaining
+        all V2 features: ask_user, lazy tools, diagnostics, fidelity
+        compression, thinking assessment, and rich
+        streaming events.
+
+        Args:
+            message: The user's message text.
+            images: Optional list of image inputs (URLs, file paths, or
+                data URIs) to include with this message.
+
+        Returns:
+            ChatResponse with the agent's reply and usage metrics.
+        """
+        from arcana.contracts.llm import Message, MessageRole
+        from arcana.contracts.streaming import StreamEventType
+
+        # 1. Append user message to persistent history
+        if images:
+            from arcana.sdk import build_content_blocks
+
+            content_blocks = build_content_blocks(message, images)
+            user_message = Message(role=MessageRole.USER, content=content_blocks)
+        else:
+            user_message = Message(role=MessageRole.USER, content=message)
+        self._messages.append(user_message)
+        self._turn_count += 1
+
+        # Run-level observer hooks for the chat path. Keyed by session_id
+        # (the stable conversation handle); per-turn run_ids ride on the
+        # turn_start/turn_end events. Emission is fail-open via _EventBus.
+        events = self._runtime._events
+        await events.emit("run_start", run_id=self._session_id, goal=message)
+
+        try:
+            # 2. Build ConversationAgent for this send()
+            agent = self._build_agent(message)
+
+            # 3. Run agent (consume all stream events)
+            tool_calls_made = 0
+            async for event in agent.astream(message):
+                if event.event_type == StreamEventType.TOOL_END:
+                    tool_calls_made += 1
+
+            # 4. Extract results from agent state
+            state = agent._state
+            turn_tokens = state.tokens_used if state else 0
+            turn_cost = state.cost_usd if state else 0.0
+            answer = state.working_memory.get("answer", "") if state else ""
+            self._last_run_id = state.run_id if state else ""
+
+            # 5. Update persistent state from agent's final messages
+            self._messages = agent.final_messages
+
+            # ConversationAgent does not append the final answer to messages
+            # when the turn is assessed as "completed" (it stores it in
+            # working_memory instead). For multi-turn chat we need the
+            # assistant reply in the history so the next send() sees it.
+            if answer:
+                from arcana.contracts.llm import Message, MessageRole
+
+                last_is_assistant = (
+                    self._messages
+                    and self._messages[-1].role == MessageRole.ASSISTANT
+                )
+                if not last_is_assistant:
+                    self._messages.append(
+                        Message(role=MessageRole.ASSISTANT, content=answer)
+                    )
+
+            self._total_tokens += turn_tokens
+            self._total_cost_usd += turn_cost
+
+            # 6. Trim history
+            self._trim_history()
+
+            # 7. Build response
+            context_report = state.last_context_report if state else None
+
+            response = ChatResponse(
+                content=answer,
+                tool_calls_made=tool_calls_made,
+                tokens_used=turn_tokens,
+                cost_usd=turn_cost,
+                context_report=context_report,
+            )
+        except Exception as exc:
+            # Roll back the user message appended in step 1. The agent works
+            # on a copy of the history, so on failure the only mutation to
+            # persistent history is that message -- leaving it would dangle
+            # a user turn with no assistant reply and duplicate it on retry.
+            if self._messages and self._messages[-1] is user_message:
+                self._messages.pop()
+            await events.emit("error", run_id=self._session_id, error=exc)
+            raise
+
+        await events.emit(
+            "run_end",
+            run_id=self._session_id,
+            result=response,
+            stats=RunEndStats(
+                total_turns=state.current_step if state else 0,
+                total_tokens=turn_tokens,
+                total_cost_usd=turn_cost,
+            ),
+        )
+        return response
+
+    async def stream(self, message: str) -> AsyncGenerator[StreamEvent, None]:
+        """Stream version of send(). Yields events including the response.
+
+        Delegates to ``ConversationAgent`` for the full turn loop, gaining
+        all V2 features. Yields ``StreamEvent`` objects for LLM chunks,
+        tool results, and the final response. After this generator is
+        exhausted the message history is updated just like ``send()``.
+        """
+        from arcana.contracts.llm import Message, MessageRole
+
+        # 1. Append user message to persistent history
+        user_message = Message(role=MessageRole.USER, content=message)
+        self._messages.append(user_message)
+        self._turn_count += 1
+
+        # 2. Build ConversationAgent for this send
+        agent = self._build_agent(message)
+
+        # 3. Stream events from agent. Same rollback as send(): the agent
+        # works on a copy of the history, so an abort mid-stream — error,
+        # cancellation, or the consumer closing the generator before
+        # completion — leaves exactly one mutation, the appended user
+        # message. Roll it back so it cannot dangle unanswered.
+        try:
+            async for event in agent.astream(message):
+                yield event
+        except (GeneratorExit, asyncio.CancelledError):
+            # Abandonment, not an error: no full reply was delivered. Roll
+            # back and re-raise (GeneratorExit must propagate for generator
+            # cleanup); no error event for these.
+            if self._messages and self._messages[-1] is user_message:
+                self._messages.pop()
+            raise
+        except Exception as exc:
+            if self._messages and self._messages[-1] is user_message:
+                self._messages.pop()
+            await self._runtime._events.emit(
+                "error", run_id=self._session_id, error=exc
+            )
+            raise
+
+        # 4. Update persistent state
+        state = agent._state
+        turn_tokens = state.tokens_used if state else 0
+        turn_cost = state.cost_usd if state else 0.0
+        self._last_run_id = state.run_id if state else ""
+
+        self._messages = agent.final_messages
+
+        # Ensure final assistant answer is in message history (see send())
+        answer = state.working_memory.get("answer", "") if state else ""
+        if answer:
+            from arcana.contracts.llm import Message, MessageRole
+
+            last_is_assistant = (
+                self._messages
+                and self._messages[-1].role == MessageRole.ASSISTANT
+            )
+            if not last_is_assistant:
+                self._messages.append(
+                    Message(role=MessageRole.ASSISTANT, content=answer)
+                )
+
+        self._total_tokens += turn_tokens
+        self._total_cost_usd += turn_cost
+
+        # 5. Trim history
+        self._trim_history()
+
+    # ------------------------------------------------------------------
+    # Agent builder
+    # ------------------------------------------------------------------
+
+    def _build_agent(self, goal: str) -> Any:
+        """Build a ConversationAgent for a single send/stream call."""
+        from arcana.context.builder import WorkingSetBuilder
+        from arcana.contracts.context import ContextStrategy, TokenBudget
+        from arcana.runtime.conversation import ConversationAgent
+
+        # Resolve model config: per-session override > runtime default
+        if self._provider_override or self._model_override:
+            resolved_provider = self._provider_override or self._runtime._config.default_provider
+
+            # If provider was overridden but model wasn't, query the new provider's default
+            resolved_model: str | None
+            if self._provider_override and not self._model_override:
+                p = self._runtime._gateway.get(self._provider_override)
+                if p and hasattr(p, "default_model") and isinstance(p.default_model, str):
+                    resolved_model = p.default_model
+                else:
+                    raise ValueError(f"No default model for provider '{self._provider_override}'")
+            else:
+                resolved_model = self._model_override or self._runtime._config.default_model
+
+            if not resolved_model:
+                p = self._runtime._gateway.get(resolved_provider)
+                if p and hasattr(p, "default_model") and isinstance(p.default_model, str):
+                    resolved_model = p.default_model
+                else:
+                    raise ValueError(f"No default model for provider '{resolved_provider}'")
+            model_config = self._runtime._build_model_config(resolved_provider, resolved_model)
+        else:
+            model_config = self._runtime._resolve_model_config()
+
+        # Resolve context window from provider
+        context_window = 128_000
+        provider = self._runtime._gateway.get(model_config.provider)
+        if provider and hasattr(provider, "profile") and provider.profile:
+            context_window = getattr(
+                provider.profile, "context_window", context_window,
+            )
+
+        context_builder = WorkingSetBuilder(
+            identity=self._system_prompt,
+            token_budget=TokenBudget(total_window=context_window),
+            goal=goal,
+            gateway=self._runtime._gateway,
+            strategy=(
+                getattr(self._runtime, "_context_strategy", None)
+                or ContextStrategy()
+            ),
+            skill_registry=getattr(self._runtime, "_skill_registry", None),
+            max_skills=self._runtime._config.max_skills,
+        )
+
+        # For pool / subagent sessions, wrap the shared TraceWriter so every
+        # emitted event gets stamped with metadata["source_agent"] =
+        # <pool_name> plus any extra correlation keys (bundle_id /
+        # delegated_by_run_id for the experimental subagent service). The
+        # wrapper is duck-typed to TraceWriter; widen the annotation so mypy
+        # accepts both the bare writer and the wrapped variant.
+        trace_writer: Any = self._runtime._trace_writer
+        if (
+            self._pool_agent_name or self._extra_trace_metadata
+        ) and trace_writer is not None:
+            trace_writer = _PoolTaggedTraceWriter(
+                trace_writer,
+                self._pool_agent_name or "",
+                extra_metadata=self._extra_trace_metadata,
+            )
+
+        agent_kwargs: dict[str, Any] = {
+            "gateway": self._runtime._gateway,
+            "model_config": model_config,
+            "budget_tracker": self._budget_tracker,
+            "trace_writer": trace_writer,
+            "max_turns": self._max_turns,
+            "system_prompt": self._system_prompt,
+            "context_builder": context_builder,
+            "initial_messages": list(self._messages),  # Copy
+            "input_handler": self._input_handler,
+            "trace_include_prompt_snapshots": self._runtime._config.trace_include_prompt_snapshots,
+            "trace_include_turn_content": self._runtime._config.trace_include_turn_content,
+            "cognitive_primitives": list(self._resolve_cognitive_primitives()),
+            "pin_budget_fraction": self._runtime._config.pin_budget_fraction,
+            "tool_calling_hint": self._runtime._config.tool_calling_hint,
+            "tool_calling_hints": dict(self._runtime._config.tool_calling_hints),
+            "event_emitter": self._runtime._events,
+        }
+
+        # Tool gateway: per-session tools override > runtime tools
+        tool_gw = self._resolve_tool_gateway()
+        if tool_gw:
+            agent_kwargs["tool_gateway"] = tool_gw
+
+        return ConversationAgent(**agent_kwargs)
+
+    def _resolve_cognitive_primitives(self) -> list[str]:
+        """Resolve the effective cognitive_primitives list for this session.
+
+        Per-session override takes priority over the runtime default. An
+        explicit empty list (``[]``) opts this session out even when the
+        runtime default enables primitives.
+        """
+        if self._cognitive_primitives_override is not None:
+            return list(self._cognitive_primitives_override)
+        return list(self._runtime._config.cognitive_primitives)
+
+    def _resolve_tool_gateway(self) -> Any:
+        """Resolve the tool gateway for this session.
+
+        Per-session tools (from pool.add) take priority; if none, falls
+        back to the runtime's shared tool gateway. When a per-session
+        permission policy or confirmation handler is set (subagent service),
+        they are applied to the per-session gateway so the session's tool
+        calls are governed and high-authority tools gate behind approval.
+        """
+        if self._per_session_tools is not None:
+            from arcana.sdk import _FunctionToolProvider
+            from arcana.tool_gateway.gateway import ToolGateway
+            from arcana.tool_gateway.registry import ToolRegistry
+
+            registry = ToolRegistry()
+            for func in self._per_session_tools:
+                if hasattr(func, "_fn"):
+                    func = func._fn
+                spec = getattr(func, "_arcana_tool_spec", None)
+                if spec is None:
+                    continue
+                registry.register(_FunctionToolProvider(spec=spec, func=func))
+            return ToolGateway(
+                registry=registry,
+                trace_writer=self._runtime._trace_writer,
+                guardrails=list(self._runtime._tool_guardrails),
+                permission_policy=self._permission_policy,
+                confirmation_callback=self._confirmation_callback,
+            )
+        if self._confirmation_callback is not None or self._permission_policy is not None:
+            base = self._runtime._tool_gateway
+            if base is not None:
+                from arcana.tool_gateway.gateway import ToolGateway
+
+                return ToolGateway(
+                    registry=base.registry,
+                    trace_writer=base.trace_writer,
+                    granted_capabilities=set(base.granted_capabilities),
+                    permission_policy=self._permission_policy or base.permission_policy,
+                    confirmation_callback=(
+                        self._confirmation_callback
+                        if self._confirmation_callback is not None
+                        else base.confirmation_callback
+                    ),
+                    guardrails=list(base.guardrails),
+                    backend=base.backend,
+                    idempotency_cache_limit=base._idempotency_cache_limit,
+                )
+        return self._runtime._tool_gateway
+
+    # ------------------------------------------------------------------
+    # Properties
+    # ------------------------------------------------------------------
+
+    @property
+    def total_cost_usd(self) -> float:
+        """Total cost across all send() calls in this session."""
+        return self._total_cost_usd
+
+    @property
+    def total_tokens(self) -> int:
+        """Total tokens used across all send() calls in this session."""
+        return self._total_tokens
+
+    @property
+    def message_count(self) -> int:
+        """Number of messages in the conversation (including system prompt)."""
+        return len(self._messages)
+
+    @property
+    def history(self) -> list[dict[str, str]]:
+        """Return conversation history as a list of role/content dicts.
+
+        Only includes user and assistant messages (excludes system, tool).
+        """
+        result = []
+        for msg in self._messages:
+            role = msg.role if isinstance(msg.role, str) else msg.role.value
+            if role in ("user", "assistant"):
+                content = msg.content if isinstance(msg.content, str) else ""
+                result.append({"role": role, "content": content})
+        return result
+
+    @property
+    def session_id(self) -> str:
+        """Unique identifier for this chat session."""
+        return self._session_id
+
+    @property
+    def turn_count(self) -> int:
+        """Number of completed send() turns in this session.
+
+        Incremented at the start of each ``send()``; not affected by
+        ``seed_history()`` (the seed is pre-existing history, not a
+        turn this session executed).
+        """
+        return self._turn_count
+
+    @property
+    def max_history(self) -> int | None:
+        """Configured non-system message retention limit, or ``None`` if unlimited.
+
+        Mirrors the constructor's ``max_history`` argument. ``None`` (default)
+        retains unlimited history; an integer caps non-system messages and
+        triggers trimming inside ``send()``.
+        """
+        return self._max_history
+
+    def seed_history(
+        self,
+        messages: list[Message] | list[dict[str, Any]],
+    ) -> None:
+        """Inject prior conversation messages into this session's history.
+
+        Restores a chat session from external storage — e.g. cold-start a
+        chatbot with a user's previous conversation. Seeded messages are
+        appended after the session's system prompt and before any future
+        ``send()`` content. Calling twice extends.
+
+        Accepts ``Message`` instances (canonical) or dict entries of the
+        form ``{"role": <str>, "content": <str>}`` for convenience. Roles
+        ``user``, ``assistant``, ``tool`` are accepted and seeded;
+        ``system`` entries in the seed are skipped — the session's system
+        prompt is owned by the constructor (``system_prompt=...``).
+
+        Args:
+            messages: Prior conversation history. Each entry must be a
+                ``Message`` or a dict with non-empty ``role`` and
+                ``content``.
+
+        Raises:
+            ValueError: If an entry has an unknown role, an unsupported
+                type, or empty content.
+
+        Notes:
+            - Idempotent only by user discipline — calling twice extends.
+            - Does not increment ``turn_count`` (those count turns this
+              session executed, not pre-existing history).
+            - Mid-stream seeding (after ``send()`` has been called) is
+              allowed but may collide with active compression state.
+              The user owns that timing call.
+            - Emits an ``EventType.HISTORY_SEEDED`` trace event with
+              seed message count, role counts, and a content digest.
+        """
+        from arcana.contracts.llm import Message, MessageRole
+
+        if not messages:
+            return
+
+        appended: list[Message] = []
+        role_counts: dict[str, int] = {}
+        skipped_system = 0
+
+        for entry in messages:
+            if isinstance(entry, Message):
+                msg = entry
+            elif isinstance(entry, dict):
+                role_value = entry.get("role")
+                content = entry.get("content")
+                if not role_value:
+                    raise ValueError(
+                        f"seed_history: dict entry missing 'role'; got {entry!r}"
+                    )
+                if content is None or content == "":
+                    raise ValueError(
+                        f"seed_history: dict entry has empty 'content'; got {entry!r}"
+                    )
+                try:
+                    role = MessageRole(role_value)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"seed_history: unknown role {role_value!r}; "
+                        f"valid: user / assistant / system / tool"
+                    ) from exc
+                msg = Message(role=role, content=content)
+            else:
+                raise ValueError(
+                    f"seed_history: entries must be Message or dict; "
+                    f"got {type(entry).__name__}"
+                )
+
+            if msg.role == MessageRole.SYSTEM:
+                skipped_system += 1
+                continue
+
+            role_str = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
+            role_counts[role_str] = role_counts.get(role_str, 0) + 1
+            appended.append(msg)
+
+        if not appended:
+            return
+
+        self._messages.extend(appended)
+        self._trim_history()
+
+        if self._runtime._trace_writer is not None:
+            from arcana.contracts.trace import EventType, TraceEvent
+            from arcana.utils.hashing import canonical_hash
+
+            digest_payload = [
+                {
+                    "role": (
+                        m.role.value if hasattr(m.role, "value") else str(m.role)
+                    ),
+                    "content": (
+                        m.content
+                        if isinstance(m.content, str)
+                        else "<content_blocks>"
+                    ),
+                }
+                for m in appended
+            ]
+            self._runtime._trace_writer.write(
+                TraceEvent(
+                    run_id=self._session_id,
+                    event_type=EventType.HISTORY_SEEDED,
+                    metadata={
+                        "seed_count": len(appended),
+                        "role_counts": role_counts,
+                        "skipped_system": skipped_system,
+                        "content_digest": canonical_hash(digest_payload),
+                        "message_count_after": len(self._messages),
+                    },
+                )
+            )

@@ -28,8 +28,8 @@ class DefaultModelConfig(BaseModel):
     """Default model configuration."""
 
     provider: str = "gemini"
-    model_id: str = "gemini-2.0-flash"
-    temperature: float = 0.0
+    model_id: str = "gemini-2.5-flash"
+    temperature: float | None = None
     max_tokens: int = 4096
     timeout_ms: int = 30000
 
@@ -114,8 +114,12 @@ def load_config(env_file: str | Path | None = None) -> ArcanaConfig:
         ),
         default_model=DefaultModelConfig(
             provider=get_env("DEFAULT_PROVIDER", "gemini"),
-            model_id=get_env("DEFAULT_MODEL", "gemini-2.0-flash"),
-            temperature=get_float("DEFAULT_TEMPERATURE", 0.0),
+            model_id=get_env("DEFAULT_MODEL", "gemini-2.5-flash"),
+            temperature=(
+                float(raw_temp)
+                if (raw_temp := get_env("DEFAULT_TEMPERATURE")) is not None
+                else None
+            ),
             max_tokens=get_int("DEFAULT_MAX_TOKENS", 4096),
             timeout_ms=get_int("DEFAULT_TIMEOUT_MS", 30000),
         ),

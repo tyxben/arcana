@@ -1383,7 +1383,7 @@ class TestExtendedProviderConfig:
         ds_provider = rt._gateway.get("deepseek")
         assert ds_provider.default_model == "deepseek-reasoner"
         oai_provider = rt._gateway.get("openai")
-        assert oai_provider.default_model == "gpt-4o-mini"
+        assert oai_provider.default_model == "gpt-4.1-mini"
 
 
 class TestRuntimeFallbackOrder:

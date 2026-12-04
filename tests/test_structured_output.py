@@ -1509,23 +1509,22 @@ class TestSchemaPromptStrengthening:
         assert "You MUST use exactly these field names" in system_content
         assert "Do not rename or omit any fields" in system_content
 
-    def test_prompt_includes_example(self) -> None:
-        """The prompt should include a concrete example JSON."""
+    def test_prompt_omits_copyable_placeholder_example(self) -> None:
+        """The prompt must NOT inject dummy placeholder JSON that models echo back."""
         params, _ = self._build_params()
         system_content = params["messages"][0]["content"]
-        assert "Example response format:" in system_content
-        # The example should contain the field names
+        assert "Example response format:" not in system_content
+        assert "NEVER invent or copy placeholder values" in system_content
         assert '"expression"' in system_content
         assert '"result"' in system_content
 
-    def test_prompt_example_is_valid_json(self) -> None:
-        """The example in the prompt should be parseable JSON."""
+    def test_prompt_schema_block_is_valid_json(self) -> None:
+        """The injected schema block in the prompt should be parseable JSON."""
         params, _ = self._build_params()
         system_content = params["messages"][0]["content"]
-        # Find the example JSON block (second ```json block)
         import re
         blocks = re.findall(r"```json\n(.*?)\n```", system_content, re.DOTALL)
-        assert len(blocks) >= 2, "Expected at least 2 JSON blocks (schema + example)"
-        example = json.loads(blocks[-1])
-        assert "expression" in example
-        assert "result" in example
+        assert len(blocks) == 1, "Expected exactly 1 JSON block (the schema, no dummy example)"
+        schema = json.loads(blocks[0])
+        assert "expression" in schema["properties"]
+        assert "result" in schema["properties"]

@@ -85,18 +85,20 @@ class TestThinkingInformedAssessment:
         assert assessment.confidence == pytest.approx(0.85 * 0.6)
 
     # ------------------------------------------------------------------
-    # Verification intent → NOT completed
+    # Verification intent → lowers confidence, NEVER overrides completion
+    # (Constitution Principle 4 Corollary: Thinking as Signal, Not Contract)
     # ------------------------------------------------------------------
 
-    def test_verification_intent_not_completed(self) -> None:
+    def test_verification_intent_lowers_confidence_keeps_completed(self) -> None:
         facts = TurnFacts(
             assistant_text="Let me check the database.",
             finish_reason="stop",
             thinking="I need to verify this against the actual data before answering.",
         )
         assessment = ConversationAgent._assess_turn(facts, self._state())
-        assert assessment.completed is False
-        assert assessment.completion_reason == "thinking_wants_verification"
+        assert assessment.completed is True
+        assert assessment.completion_reason == "natural_stop"
+        assert assessment.confidence == pytest.approx(0.85 * 0.7)
 
     def test_verification_should_check(self) -> None:
         facts = TurnFacts(
@@ -105,8 +107,9 @@ class TestThinkingInformedAssessment:
             thinking="I should check whether this file really exists.",
         )
         assessment = ConversationAgent._assess_turn(facts, self._state())
-        assert assessment.completed is False
-        assert assessment.completion_reason == "thinking_wants_verification"
+        assert assessment.completed is True
+        assert assessment.completion_reason == "natural_stop"
+        assert assessment.confidence == pytest.approx(0.85 * 0.7)
 
     def test_verification_double_check(self) -> None:
         facts = TurnFacts(
@@ -115,8 +118,9 @@ class TestThinkingInformedAssessment:
             thinking="Wait, I need to double-check the port number.",
         )
         assessment = ConversationAgent._assess_turn(facts, self._state())
-        assert assessment.completed is False
-        assert assessment.completion_reason == "thinking_wants_verification"
+        assert assessment.completed is True
+        assert assessment.completion_reason == "natural_stop"
+        assert assessment.confidence == pytest.approx(0.85 * 0.7)
 
     # ------------------------------------------------------------------
     # Incomplete information → lower confidence, still completed
@@ -158,20 +162,20 @@ class TestThinkingInformedAssessment:
         assert assessment.confidence == pytest.approx(0.85 * 0.6 * 0.5)
 
     # ------------------------------------------------------------------
-    # Verification takes priority over uncertainty
+    # Combined: uncertainty + verification both lower confidence, still completed
     # ------------------------------------------------------------------
 
-    def test_verification_priority_over_uncertainty(self) -> None:
-        """If both uncertainty and verification are present, verification wins."""
+    def test_uncertainty_and_verification_stack_without_blocking(self) -> None:
+        """Both signals lower confidence; neither overrides the LLM's natural stop."""
         facts = TurnFacts(
             assistant_text="Not sure yet.",
             finish_reason="stop",
             thinking="I'm not sure about this. I should check the docs first.",
         )
         assessment = ConversationAgent._assess_turn(facts, self._state())
-        # Verification pattern found → not completed (returns early)
-        assert assessment.completed is False
-        assert assessment.completion_reason == "thinking_wants_verification"
+        assert assessment.completed is True
+        assert assessment.completion_reason == "natural_stop"
+        assert assessment.confidence == pytest.approx(0.85 * 0.6 * 0.7)
 
     # ------------------------------------------------------------------
     # Thinking with positive/neutral content → confidence unchanged
@@ -240,8 +244,9 @@ class TestThinkingInformedAssessment:
             thinking="这个数据需要验证一下。",
         )
         assessment = ConversationAgent._assess_turn(facts, self._state())
-        assert assessment.completed is False
-        assert assessment.completion_reason == "thinking_wants_verification"
+        assert assessment.completed is True
+        assert assessment.completion_reason == "natural_stop"
+        assert assessment.confidence == pytest.approx(0.85 * 0.7)
 
     def test_chinese_verification_confirm(self) -> None:
         facts = TurnFacts(
@@ -250,8 +255,9 @@ class TestThinkingInformedAssessment:
             thinking="应该确认一下端口号。",
         )
         assessment = ConversationAgent._assess_turn(facts, self._state())
-        assert assessment.completed is False
-        assert assessment.completion_reason == "thinking_wants_verification"
+        assert assessment.completed is True
+        assert assessment.completion_reason == "natural_stop"
+        assert assessment.confidence == pytest.approx(0.85 * 0.7)
 
     def test_chinese_incomplete(self) -> None:
         facts = TurnFacts(

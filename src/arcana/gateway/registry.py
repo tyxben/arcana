@@ -183,6 +183,12 @@ class ModelGatewayRegistry:
                     reasoning_mt = default_max_tokens_for(default_model)
                     if reasoning_mt is not None:
                         update["max_tokens"] = reasoning_mt
+                if config.timeout_ms == ModelConfig.model_fields["timeout_ms"].default:
+                    from arcana.utils.models import default_timeout_ms_for
+
+                    reasoning_to = default_timeout_ms_for(default_model)
+                    if reasoning_to is not None:
+                        update["timeout_ms"] = reasoning_to
             return config.model_copy(update=update)
         return config.model_copy(update={"provider": fallback_name})
 
@@ -230,6 +236,10 @@ class ModelGatewayRegistry:
                 if not e.retryable:
                     raise
                 last_error = e
+                # Quota exhaustion will not clear within backoff; skip retries
+                # and advance directly to the fallback provider.
+                if e.status_code == 429 and "quota" in str(e).lower():
+                    break
 
         # Retries exhausted — try fallback chain
         if not use_fallback or last_error is None:
@@ -365,6 +375,8 @@ class ModelGatewayRegistry:
                     if not e.retryable or yielded:
                         raise
                     last_error = e
+                    if e.status_code == 429 and "quota" in str(e).lower():
+                        break
             # Retries exhausted for this provider, try next candidate
 
         if last_error is not None:

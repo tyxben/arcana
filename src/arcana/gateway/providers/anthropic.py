@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from arcana.contracts.llm import (
@@ -25,6 +26,7 @@ from arcana.contracts.llm import (
     TokenUsage,
     ToolCallRequest,
 )
+from arcana.contracts.trace import EventType, TraceEvent
 from arcana.gateway.base import (
     AuthenticationError,
     ContentFilterError,
@@ -33,6 +35,7 @@ from arcana.gateway.base import (
     ProviderError,
     RateLimitError,
 )
+from arcana.utils.hashing import canonical_hash
 
 if TYPE_CHECKING:
     from arcana.contracts.trace import TraceContext
@@ -89,17 +92,50 @@ def to_anthropic_request(request: LLMRequest, config: ModelConfig) -> dict[str, 
                     system_text = "\n".join(parts)
             continue
 
-        api_messages.append(_convert_message(msg, role))
+        converted = _convert_message(msg, role)
+        # Anthropic Messages API requires alternating user/assistant roles.
+        # Parallel tool calls produce consecutive `role="tool"` messages that
+        # each map to `role="user"` with a `tool_result` block; merge adjacent
+        # same-role messages so their content blocks sit in one turn.
+        if (
+            api_messages
+            and api_messages[-1]["role"] == converted["role"]
+            and isinstance(api_messages[-1].get("content"), list)
+            and isinstance(converted.get("content"), list)
+        ):
+            api_messages[-1]["content"] = [
+                *api_messages[-1]["content"],
+                *converted["content"],
+            ]
+        else:
+            api_messages.append(converted)
 
     # -- structured output (response_format) --------------------------------
     # Anthropic has no native response_format param.  Inject the schema into
     # the system prompt so the model returns valid JSON, consistent with the
     # json_object fallback used by DeepSeek / Ollama / Kimi / etc.
     if request.response_format:
+        has_user_tools = any(
+            (t.get("function") or {}).get("name") != "ask_user"
+            and t.get("name") != "ask_user"
+            for t in (request.tools or [])
+            if isinstance(t, dict)
+        )
+        if has_user_tools:
+            timing_note = (
+                "First use the available tools to gather all required facts. "
+                "When you are ready to deliver your final answer (with no more tool calls), "
+                "You MUST respond with valid JSON matching this exact schema:\n"
+            )
+        else:
+            timing_note = (
+                "You MUST respond with valid JSON matching this exact schema:\n"
+            )
         schema_instruction = (
-            "\n\nYou MUST respond with valid JSON matching this exact schema:\n"
+            f"\n\n{timing_note}"
             f"```json\n{json.dumps(request.response_format, indent=2)}\n```\n"
-            "Return ONLY the JSON object, no other text."
+            "Populate every field strictly from observed facts or tool results; "
+            "never invent placeholder values. Return ONLY the JSON object, no other text."
         )
         if system_text:
             system_text += schema_instruction
@@ -139,7 +175,7 @@ def to_anthropic_request(request: LLMRequest, config: ModelConfig) -> dict[str, 
         and request.anthropic.thinking.enabled
     )
 
-    if not thinking_enabled:
+    if not thinking_enabled and config.temperature is not None:
         params["temperature"] = config.temperature
 
     # Extended thinking
@@ -180,6 +216,33 @@ def to_anthropic_request(request: LLMRequest, config: ModelConfig) -> dict[str, 
     return params
 
 
+def _anthropic_usage(
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    cache_creation: int = 0,
+    cache_read: int = 0,
+) -> TokenUsage:
+    """Build ``TokenUsage`` from Anthropic usage fields.
+
+    Anthropic reports prompt-cache traffic *outside* ``input_tokens``:
+    ``input_tokens`` only counts uncached input, while
+    ``cache_creation_input_tokens`` / ``cache_read_input_tokens`` carry the
+    rest. ``prompt_tokens`` here is the full input the model processed
+    (matching OpenAI semantics, where cached tokens are a subset of
+    ``prompt_tokens``), so budgets and cost estimates never silently drop
+    cached input. The cache split stays available on the dedicated fields.
+    """
+    prompt_total = input_tokens + cache_creation + cache_read
+    return TokenUsage(
+        prompt_tokens=prompt_total,
+        completion_tokens=output_tokens,
+        total_tokens=prompt_total + output_tokens,
+        cache_creation_input_tokens=cache_creation or None,
+        cache_read_input_tokens=cache_read or None,
+    )
+
+
 def from_anthropic_response(raw: Any) -> LLMResponse:
     """Convert an Anthropic ``Message`` object into an ``LLMResponse``.
 
@@ -217,12 +280,11 @@ def from_anthropic_response(raw: Any) -> LLMResponse:
     cache_creation = getattr(raw.usage, "cache_creation_input_tokens", None)
     cache_read = getattr(raw.usage, "cache_read_input_tokens", None)
 
-    usage = TokenUsage(
-        prompt_tokens=raw.usage.input_tokens,
-        completion_tokens=raw.usage.output_tokens,
-        total_tokens=raw.usage.input_tokens + raw.usage.output_tokens,
-        cache_creation_input_tokens=cache_creation if cache_creation else None,
-        cache_read_input_tokens=cache_read if cache_read else None,
+    usage = _anthropic_usage(
+        input_tokens=raw.usage.input_tokens or 0,
+        output_tokens=raw.usage.output_tokens or 0,
+        cache_creation=cache_creation or 0,
+        cache_read=cache_read or 0,
     )
 
     # stop_reason mapping
@@ -292,12 +354,16 @@ def from_anthropic_stream_event(event: Any) -> StreamChunk | None:
     if event_type == "message_delta":
         usage_info = getattr(event, "usage", None)
         if usage_info:
+            # Input / cache counts usually arrive on message_start; some
+            # servers (and newer API versions) repeat them cumulatively here.
+            # ``AnthropicProvider.stream`` merges both sources.
             return StreamChunk(
                 type="usage",
-                usage=TokenUsage(
-                    prompt_tokens=0,  # input tokens come from message_start
-                    completion_tokens=getattr(usage_info, "output_tokens", 0),
-                    total_tokens=getattr(usage_info, "output_tokens", 0),
+                usage=_anthropic_usage(
+                    input_tokens=getattr(usage_info, "input_tokens", 0) or 0,
+                    output_tokens=getattr(usage_info, "output_tokens", 0) or 0,
+                    cache_creation=getattr(usage_info, "cache_creation_input_tokens", 0) or 0,
+                    cache_read=getattr(usage_info, "cache_read_input_tokens", 0) or 0,
                 ),
             )
 
@@ -367,32 +433,78 @@ def _map_anthropic_error(exc: Exception) -> ProviderError:
 # ---------------------------------------------------------------------------
 
 
+def _parse_tool_input(raw_args: Any) -> dict[str, Any]:
+    """Parse tool-call arguments into the dict required by Anthropic ``tool_use``."""
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                return parsed
+            return {"value": parsed}
+        except json.JSONDecodeError:
+            return {"raw": raw_args}
+    return {}
+
+
 def _convert_message(msg: Any, role: str) -> dict[str, Any]:
     """Convert a single ``Message`` into an Anthropic API message dict."""
 
     # Tool results are sent as ``user`` messages with tool_result blocks
     if role == "tool":
+        if isinstance(msg.content, str):
+            tool_content: Any = msg.content
+        elif isinstance(msg.content, list):
+            tool_content = [_convert_content_block(b) for b in msg.content]
+        else:
+            tool_content = ""
         return {
             "role": "user",
             "content": [
                 {
                     "type": "tool_result",
                     "tool_use_id": msg.tool_call_id or "",
-                    "content": msg.content if isinstance(msg.content, str) else "",
+                    "content": tool_content,
                 }
             ],
         }
 
-    # Build content
-    content: str | list[dict[str, Any]]
+    # Build content blocks
+    blocks: list[dict[str, Any]] = []
     if isinstance(msg.content, str):
-        content = [{"type": "text", "text": msg.content}]
+        # Omit empty text blocks when assistant carries tool_calls (Anthropic rejects empty text)
+        if msg.content or not getattr(msg, "tool_calls", None):
+            blocks.append({"type": "text", "text": msg.content})
     elif isinstance(msg.content, list):
-        content = [_convert_content_block(b) for b in msg.content]
-    else:
-        content = [{"type": "text", "text": ""}]
+        blocks.extend(_convert_content_block(b) for b in msg.content)
+    elif not getattr(msg, "tool_calls", None):
+        blocks.append({"type": "text", "text": ""})
 
-    return {"role": role, "content": content}
+    # Assistant messages with tool_calls -> append Anthropic tool_use blocks
+    if role == "assistant" and getattr(msg, "tool_calls", None):
+        for tc in msg.tool_calls:
+            if isinstance(tc, dict):
+                tc_id = tc.get("id", "")
+                tc_name = tc.get("name", "")
+                raw_args = tc.get("arguments", "")
+            else:
+                tc_id = getattr(tc, "id", "")
+                tc_name = getattr(tc, "name", "")
+                raw_args = getattr(tc, "arguments", "")
+            blocks.append(
+                {
+                    "type": "tool_use",
+                    "id": tc_id,
+                    "name": tc_name,
+                    "input": _parse_tool_input(raw_args),
+                }
+            )
+
+    if not blocks:
+        blocks.append({"type": "text", "text": ""})
+
+    return {"role": role, "content": blocks}
 
 
 def _convert_content_block(block: Any) -> dict[str, Any]:
@@ -525,14 +637,35 @@ class AnthropicProvider:
     Anthropic-only features.
     """
 
-    def __init__(self, api_key: str, trace_writer: TraceWriter | None = None) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        trace_writer: TraceWriter | None = None,
+        *,
+        base_url: str | None = None,
+        default_model: str | None = None,
+        default_temperature: float | None = None,
+        max_retries: int = 0,
+    ) -> None:
         if not ANTHROPIC_AVAILABLE:
             raise ImportError(
                 "anthropic SDK is required for the Anthropic provider but not installed. "
                 "Install with: pip install anthropic  (or: uv add anthropic)"
             )
-        self._client = anthropic.AsyncAnthropic(api_key=api_key)
+        client_kwargs: dict[str, Any] = {
+            "api_key": api_key,
+            "max_retries": max_retries,
+        }
+        if base_url:
+            client_kwargs["base_url"] = base_url
+        self._client = anthropic.AsyncAnthropic(**client_kwargs)
         self._trace_writer = trace_writer
+        self._default_model = default_model or "claude-sonnet-4-20250514"
+        self._default_temperature = default_temperature
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model
 
     # -- BaseProvider protocol properties -----------------------------------
 
@@ -548,6 +681,36 @@ class AnthropicProvider:
             "claude-haiku-4-20250414",
         ]
 
+    def _write_llm_trace(
+        self,
+        *,
+        request_digest: str,
+        content: str | None,
+        usage: TokenUsage,
+        model: str,
+        trace_ctx: TraceContext | None,
+    ) -> None:
+        if not (self._trace_writer and trace_ctx):
+            return
+        response_digest = canonical_hash(
+            {
+                "content": content,
+                "usage": usage.model_dump(),
+            }
+        )
+        event = TraceEvent(
+            run_id=trace_ctx.run_id,
+            task_id=trace_ctx.task_id,
+            step_id=trace_ctx.new_step_id(),
+            timestamp=datetime.now(UTC),
+            event_type=EventType.LLM_CALL,
+            llm_request_digest=request_digest,
+            llm_response_digest=response_digest,
+            model=model,
+            metadata={"provider": self.provider_name},
+        )
+        self._trace_writer.write(event)
+
     # -- generate -----------------------------------------------------------
 
     async def generate(
@@ -557,15 +720,31 @@ class AnthropicProvider:
         trace_ctx: TraceContext | None = None,
     ) -> LLMResponse:
         """Send a non-streaming request and return the full response."""
-
+        if config.temperature is None and self._default_temperature is not None:
+            config = config.model_copy(update={"temperature": self._default_temperature})
         params = to_anthropic_request(request, config)
+        request_digest = canonical_hash(
+            {
+                "model": config.model_id,
+                "messages": params.get("messages", []),
+                "temperature": params.get("temperature"),
+            }
+        )
         try:
             raw = await self._client.messages.create(
                 **params, timeout=config.timeout_ms / 1000,
             )
         except Exception as exc:
             raise _map_anthropic_error(exc) from exc
-        return from_anthropic_response(raw)
+        response = from_anthropic_response(raw)
+        self._write_llm_trace(
+            request_digest=request_digest,
+            content=response.content,
+            usage=response.usage,
+            model=response.model or config.model_id,
+            trace_ctx=trace_ctx,
+        )
+        return response
 
     # -- stream -------------------------------------------------------------
 
@@ -576,18 +755,87 @@ class AnthropicProvider:
         trace_ctx: TraceContext | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Stream the response, yielding ``StreamChunk`` objects."""
-
+        if config.temperature is None and self._default_temperature is not None:
+            config = config.model_copy(update={"temperature": self._default_temperature})
         params = to_anthropic_request(request, config)
+        request_digest = canonical_hash(
+            {
+                "model": config.model_id,
+                "messages": params.get("messages", []),
+                "temperature": params.get("temperature"),
+            }
+        )
+        # Cumulative usage counters. message_start carries input + cache
+        # counts; message_delta carries output (and, on some servers, a
+        # cumulative repeat of the input/cache counts). Take the max per field.
+        usage_counts = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        }
+
+        def _merge_usage(raw_usage: Any) -> None:
+            for field_name in usage_counts:
+                value = getattr(raw_usage, field_name, None)
+                if isinstance(value, int) and value > usage_counts[field_name]:
+                    usage_counts[field_name] = value
+
+        def _current_usage() -> TokenUsage:
+            return _anthropic_usage(
+                input_tokens=usage_counts["input_tokens"],
+                output_tokens=usage_counts["output_tokens"],
+                cache_creation=usage_counts["cache_creation_input_tokens"],
+                cache_read=usage_counts["cache_read_input_tokens"],
+            )
+
+        active_tool_id: str | None = None
+        text_parts: list[str] = []
+        stream_model = config.model_id
+
         try:
             async with self._client.messages.stream(
                 **params, timeout=config.timeout_ms / 1000,
             ) as stream:
                 async for event in stream:
+                    event_type = getattr(event, "type", None)
+                    if event_type == "message_start":
+                        msg_obj = getattr(event, "message", None)
+                        if msg_obj is not None:
+                            if getattr(msg_obj, "model", None):
+                                stream_model = msg_obj.model
+                            msg_usage = getattr(msg_obj, "usage", None)
+                            if msg_usage is not None:
+                                _merge_usage(msg_usage)
+                        continue
+
                     chunk = from_anthropic_stream_event(event)
-                    if chunk is not None:
-                        yield chunk
+                    if chunk is None:
+                        continue
+
+                    if chunk.type == "text_delta" and chunk.text:
+                        text_parts.append(chunk.text)
+                    elif chunk.type == "tool_call_delta":
+                        if chunk.tool_call_id:
+                            active_tool_id = chunk.tool_call_id
+                        elif active_tool_id is not None:
+                            chunk = chunk.model_copy(update={"tool_call_id": active_tool_id})
+                    elif chunk.type == "usage" and chunk.usage is not None:
+                        raw_delta_usage = getattr(event, "usage", None)
+                        if raw_delta_usage is not None:
+                            _merge_usage(raw_delta_usage)
+                        chunk = StreamChunk(type="usage", usage=_current_usage())
+                    yield chunk
         except Exception as exc:
             raise _map_anthropic_error(exc) from exc
+
+        self._write_llm_trace(
+            request_digest=request_digest,
+            content="".join(text_parts) if text_parts else None,
+            usage=_current_usage(),
+            model=stream_model,
+            trace_ctx=trace_ctx,
+        )
 
     # -- close --------------------------------------------------------------
 

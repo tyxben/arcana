@@ -10,7 +10,9 @@ import arcana
 from arcana.runtime_core import Runtime, RuntimeConfig
 from arcana.utils.models import (
     DEFAULT_REASONING_MAX_TOKENS,
+    DEFAULT_REASONING_TIMEOUT_MS,
     default_max_tokens_for,
+    default_timeout_ms_for,
     is_reasoning_model,
 )
 
@@ -75,6 +77,17 @@ class TestReasoningMaxTokensDefault:
         rt = Runtime(providers={"deepseek": "sk-xxx"})
         mc = rt._build_model_config("deepseek", "o3-mini")
         assert mc.max_tokens == DEFAULT_REASONING_MAX_TOKENS
+        assert mc.timeout_ms == DEFAULT_REASONING_TIMEOUT_MS
+
+    def test_explicit_timeout_wins_over_reasoning_default(self):
+        rt = Runtime(
+            providers={"gemini": {"api_key": "AIza-xxx", "model": "gemini-3-flash-preview"}},
+            config=RuntimeConfig(default_provider="gemini", default_timeout_ms=60_000),
+        )
+        mc = rt._resolve_model_config()
+        assert mc.timeout_ms == 60_000
+        assert default_timeout_ms_for("gemini-3-flash-preview") == DEFAULT_REASONING_TIMEOUT_MS
+        assert default_timeout_ms_for("deepseek-chat") is None
 
 
 class TestSdkRunSignature:

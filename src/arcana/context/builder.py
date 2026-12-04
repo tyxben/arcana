@@ -652,6 +652,12 @@ class WorkingSetBuilder:
                     break
 
         kept.reverse()
+        # Never leave an orphaned leading tool message without its preceding
+        # assistant tool_calls message.
+        while kept and (
+            kept[0].role.value if hasattr(kept[0].role, "value") else str(kept[0].role)
+        ) == "tool":
+            kept.pop(0)
         return head + kept
 
     def build_conversation_context(
@@ -853,6 +859,89 @@ class WorkingSetBuilder:
         self.last_report = report
         return self._apply_context_injections(result, skill_messages, pin_messages)
 
+    @staticmethod
+    def _msg_role(msg: Message) -> str:
+        return msg.role if isinstance(msg.role, str) else msg.role.value
+
+    @classmethod
+    def _align_tail_start(
+        cls,
+        messages: list[Message],
+        keep_head: int,
+        tail_start_idx: int,
+    ) -> int:
+        """Ensure the middle/tail split never bisects an assistant(tool_calls)+tool group."""
+        idx = max(keep_head, min(tail_start_idx, len(messages)))
+        # If tail begins on a tool result, pull the entire preceding tool-call
+        # group (including its owning assistant message) into tail.
+        while idx > keep_head and idx < len(messages) and cls._msg_role(messages[idx]) == "tool":
+            idx -= 1
+        return idx
+
+    @classmethod
+    def _group_atomic_units(cls, messages: list[Message]) -> list[list[int]]:
+        """Group message indices so assistant(tool_calls) + its tool results stay atomic."""
+        groups: list[list[int]] = []
+        i = 0
+        n = len(messages)
+        while i < n:
+            msg = messages[i]
+            if cls._msg_role(msg) == "assistant" and msg.tool_calls:
+                group = [i]
+                j = i + 1
+                while j < n and cls._msg_role(messages[j]) == "tool":
+                    group.append(j)
+                    j += 1
+                groups.append(group)
+                i = j
+            else:
+                groups.append([i])
+                i += 1
+        return groups
+
+    @classmethod
+    def _apply_fidelity(cls, msg: Message, level: int) -> Message:
+        """Build a compressed copy of ``msg`` at fidelity level L0..L3.
+
+        L0/L1/L2 preserve ``role``, ``tool_calls``, ``tool_call_id``, and ``name``
+        so OpenAI/DeepSeek/Anthropic wire pairing stays valid. L3 converts the
+        message (always together with its entire atomic tool group) into a plain
+        user summary tag without tool metadata.
+        """
+        if level == 0:
+            new_msg = msg.model_copy()
+            new_msg._fidelity = 0
+            return new_msg
+
+        content = _content_text(msg.content)
+        role_str = cls._msg_role(msg)
+
+        if level == 1:
+            if msg.content is None and msg.tool_calls:
+                new_content: str | None = None
+            else:
+                new_content = content[:300] + "..." if len(content) > 300 else content
+            new_msg = msg.model_copy(update={"content": new_content})
+            new_msg._cached_tokens = None
+            new_msg._fidelity = 1
+            return new_msg
+
+        if level == 2:
+            if msg.content is None and msg.tool_calls:
+                new_content = None
+            else:
+                trunc = content[:80] + "..." if len(content) > 80 else content
+                new_content = f"[compressed] {trunc}"
+            new_msg = msg.model_copy(update={"content": new_content})
+            new_msg._cached_tokens = None
+            new_msg._fidelity = 2
+            return new_msg
+
+        # L3: tag only (caller guarantees entire tool group moves to L3 atomically)
+        new_msg = Message(role=MessageRole.USER, content=f"[{role_str}] (earlier message)")
+        new_msg._fidelity = 3
+        return new_msg
+
     def _compress_with_relevance(
         self,
         messages: list[Message],
@@ -867,18 +956,22 @@ class WorkingSetBuilder:
         """Compress messages using relevance-aware strategy.
 
         Instead of blindly truncating middle messages to 150 chars each,
-        we score them and give more detail to relevant ones.
+        we score them and give more detail to relevant ones. Tool-call groups
+        (assistant with ``tool_calls`` + matching ``tool`` results) are treated
+        atomically so wire-level tool pairing is never broken.
         """
         p0_info = p0_info or {}
         keep_head = 1  # system prompt
         keep_tail = min(len(messages) - keep_head, self._strategy.tail_preserve_keep_recent)
 
+        raw_tail_start = len(messages) - keep_tail if keep_tail > 0 else len(messages)
+        tail_start_idx = self._align_tail_start(messages, keep_head, raw_tail_start)
+
         head = messages[:keep_head]
-        tail = messages[-keep_tail:] if keep_tail > 0 else []
-        middle = messages[keep_head: len(messages) - keep_tail] if keep_tail > 0 else messages[keep_head:]
+        tail = messages[tail_start_idx:]
+        middle = messages[keep_head:tail_start_idx]
         # Original absolute index in `messages` for each middle position
         middle_orig_indices = list(range(keep_head, keep_head + len(middle)))
-        tail_start_idx = len(messages) - keep_tail if keep_tail > 0 else len(messages)
 
         head_tokens = sum(m.token_count for m in head)
         tail_tokens = sum(m.token_count for m in tail)
@@ -886,7 +979,7 @@ class WorkingSetBuilder:
 
         compressed_descs: list[str] = []
         for msg in middle:
-            role = msg.role if isinstance(msg.role, str) else msg.role.value
+            role = self._msg_role(msg)
             content = _content_text(msg.content)
             trunc = content[:80] + "..." if len(content) > 80 else content
             compressed_descs.append(f"{role}:{trunc}")
@@ -926,93 +1019,87 @@ class WorkingSetBuilder:
             )
             return head + tail
 
-        # Score middle messages for relevance
-        scored = [(msg, self._relevance_score(msg)) for msg in middle]
+        # Score middle messages and group assistant(tool_calls)+tool atomically
+        per_msg_scores = [self._relevance_score(msg) for msg in middle]
+        raw_groups = self._group_atomic_units(middle)
 
-        # Build fidelity-graded messages
-        fidelity_msgs: list[Message] = []
+        # Each active group tracks:
+        #   {"score": float, "level": int, "orig_indices": list[int],
+        #    "orig_msgs": list[Message], "msg_scores": list[float],
+        #    "fidelity_msgs": list[Message]}
+        active_groups: list[dict[str, Any]] = []
         fidelity_counts: dict[str, int] = {"L0": 0, "L1": 0, "L2": 0, "L3": 0}
 
-        for msg, score in scored:
-            role = msg.role
-            content = _content_text(msg.content)
-            role_str = role if isinstance(role, str) else role.value
-
-            if score >= 0.7:
-                # L0: keep original (copy to avoid mutating caller's message)
-                new_msg = msg.model_copy()
-                new_msg._fidelity = 0
-                fidelity_counts["L0"] += 1
-            elif score >= 0.4:
-                # L1: truncate to 300 chars, keep role
-                trunc = content[:300] + "..." if len(content) > 300 else content
-                new_msg = Message(role=role, content=trunc)
-                new_msg._fidelity = 1
-                fidelity_counts["L1"] += 1
-            elif score >= 0.2:
-                # L2: one-line summary
-                trunc = content[:80] + "..." if len(content) > 80 else content
-                new_msg = Message(role=role, content=f"[compressed] {trunc}")
-                new_msg._fidelity = 2
-                fidelity_counts["L2"] += 1
+        for g_indices in raw_groups:
+            group_score = max(per_msg_scores[idx] for idx in g_indices)
+            if group_score >= 0.7:
+                init_level = 0
+            elif group_score >= 0.4:
+                init_level = 1
+            elif group_score >= 0.2:
+                init_level = 2
             else:
-                # L3: tag only
-                new_msg = Message(role=MessageRole.USER, content=f"[{role_str}] (earlier message)")
-                new_msg._fidelity = 3
-                fidelity_counts["L3"] += 1
+                init_level = 3
 
-            fidelity_msgs.append(new_msg)
+            g_orig_indices = [middle_orig_indices[idx] for idx in g_indices]
+            g_orig_msgs = [middle[idx] for idx in g_indices]
+            g_msg_scores = [per_msg_scores[idx] for idx in g_indices]
+            g_fidelity_msgs = [self._apply_fidelity(m, init_level) for m in g_orig_msgs]
+            fidelity_counts[f"L{init_level}"] += len(g_fidelity_msgs)
+            active_groups.append(
+                {
+                    "score": group_score,
+                    "level": init_level,
+                    "orig_indices": g_orig_indices,
+                    "orig_msgs": g_orig_msgs,
+                    "msg_scores": g_msg_scores,
+                    "fidelity_msgs": g_fidelity_msgs,
+                }
+            )
 
         # Track which middle messages got dropped entirely during budget enforcement.
         # keyed by original absolute index in `messages`.
         dropped_orig_indices: set[int] = set()
 
-        # Budget enforcement: demote lowest-scored messages until under budget
+        def _flatten_middle() -> list[Message]:
+            out: list[Message] = []
+            for grp in active_groups:
+                out.extend(grp["fidelity_msgs"])
+            return out
+
+        # Budget enforcement: demote or drop lowest-scored atomic group until under budget
+        fidelity_msgs = _flatten_middle()
         result = head + fidelity_msgs + tail
-        while sum(m.token_count for m in result) > budget and fidelity_msgs:
-            # Find lowest-scored message that can still be demoted
-            min_idx = -1
+        while sum(m.token_count for m in result) > budget and active_groups:
+            # Find lowest-scored group that can still be demoted
+            min_grp_idx = -1
             min_score = 999.0
-            for i, (_, s) in enumerate(scored[:len(fidelity_msgs)]):
-                fid = fidelity_msgs[i]._fidelity
-                if s < min_score and fid is not None and fid < 3:
-                    min_score = s
-                    min_idx = i
+            for gi, grp in enumerate(active_groups):
+                if grp["score"] < min_score and grp["level"] < 3:
+                    min_score = grp["score"]
+                    min_grp_idx = gi
 
-            if min_idx == -1:
-                # All at L3, drop the lowest-scored one entirely
-                min_idx = 0
+            if min_grp_idx == -1:
+                # All groups at L3 — drop the lowest-scored group atomically
+                min_grp_idx = 0
                 min_score = 999.0
-                for i, (_, s) in enumerate(scored[:len(fidelity_msgs)]):
-                    if s < min_score:
-                        min_score = s
-                        min_idx = i
-                # Record the original absolute index of the dropped message
-                dropped_orig_indices.add(middle_orig_indices.pop(min_idx))
-                fidelity_msgs.pop(min_idx)
-                scored.pop(min_idx)
+                for gi, grp in enumerate(active_groups):
+                    if grp["score"] < min_score:
+                        min_score = grp["score"]
+                        min_grp_idx = gi
+                dropped_grp = active_groups.pop(min_grp_idx)
+                dropped_orig_indices.update(dropped_grp["orig_indices"])
             else:
-                # Demote: increase fidelity level
-                fmsg = fidelity_msgs[min_idx]
-                orig_msg, _score = scored[min_idx]
-                orig_role = orig_msg.role
-                orig_role_str = orig_role if isinstance(orig_role, str) else orig_role.value
-                orig_content = _content_text(orig_msg.content)
+                # Demote the entire group to the next fidelity level atomically
+                grp = active_groups[min_grp_idx]
+                next_level = grp["level"] + 1
+                grp["level"] = next_level
+                grp["fidelity_msgs"] = [
+                    self._apply_fidelity(orig_m, next_level)
+                    for orig_m in grp["orig_msgs"]
+                ]
 
-                current_level = fmsg._fidelity or 0
-                if current_level == 0:
-                    trunc = orig_content[:300] + "..." if len(orig_content) > 300 else orig_content
-                    demoted = Message(role=orig_role, content=trunc)
-                    demoted._fidelity = 1
-                elif current_level == 1:
-                    trunc = orig_content[:80] + "..." if len(orig_content) > 80 else orig_content
-                    demoted = Message(role=orig_role, content=f"[compressed] {trunc}")
-                    demoted._fidelity = 2
-                else:  # current_level == 2
-                    demoted = Message(role=MessageRole.USER, content=f"[{orig_role_str}] (earlier message)")
-                    demoted._fidelity = 3
-                fidelity_msgs[min_idx] = demoted
-
+            fidelity_msgs = _flatten_middle()
             result = head + fidelity_msgs + tail
 
         used_tokens = sum(m.token_count for m in result)
@@ -1024,19 +1111,18 @@ class WorkingSetBuilder:
         per_index = {}
         for i in range(keep_head):
             per_index[i] = {"outcome": "kept", "reason": "tail_preserve_head"}
-        # middle_orig_indices and fidelity_msgs/scored are now aligned;
-        # dropped_orig_indices holds those removed during budget enforcement.
-        for pos, orig_idx in enumerate(middle_orig_indices):
-            fmsg = fidelity_msgs[pos]
-            _orig_msg, score = scored[pos]
-            level = fmsg._fidelity if fmsg._fidelity is not None else 0
-            per_index[orig_idx] = {
-                "outcome": "compressed",
-                "reason": "tail_preserve_middle_compressed",
-                "fidelity": f"L{level}",
-                "relevance_score": score,
-                "token_count_after": fmsg.token_count,
-            }
+        for grp in active_groups:
+            level = grp["level"]
+            for orig_idx, fmsg, mscore in zip(
+                grp["orig_indices"], grp["fidelity_msgs"], grp["msg_scores"], strict=True
+            ):
+                per_index[orig_idx] = {
+                    "outcome": "compressed",
+                    "reason": "tail_preserve_middle_compressed",
+                    "fidelity": f"L{level}",
+                    "relevance_score": mscore,
+                    "token_count_after": fmsg.token_count,
+                }
         for orig_idx in dropped_orig_indices:
             per_index[orig_idx] = {
                 "outcome": "dropped",
@@ -1360,9 +1446,12 @@ class WorkingSetBuilder:
         keep_head = 1
         keep_tail = min(len(messages) - keep_head, self._strategy.tail_preserve_keep_recent)
 
+        raw_tail_start = len(messages) - keep_tail if keep_tail > 0 else len(messages)
+        tail_start_idx = self._align_tail_start(messages, keep_head, raw_tail_start)
+
         head = messages[:keep_head]
-        tail = messages[-keep_tail:] if keep_tail > 0 else []
-        middle = messages[keep_head: len(messages) - keep_tail] if keep_tail > 0 else messages[keep_head:]
+        tail = messages[tail_start_idx:]
+        middle = messages[keep_head:tail_start_idx]
 
         head_tokens = sum(m.token_count for m in head)
         tail_tokens = sum(m.token_count for m in tail)
