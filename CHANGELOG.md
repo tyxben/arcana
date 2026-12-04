@@ -4,6 +4,16 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-04
+
+### Fixed
+
+- **`arcana doctor` crash on core-only installs** (`arcana.cli.dx`): wrapped
+  `importlib.util.find_spec()` in `_is_module_installed()` catching
+  `ModuleNotFoundError` and `ValueError`. Previously, checking dotted optional
+  extras such as `google.genai` crashed with `ModuleNotFoundError: No module
+  named 'google'` whenever the `[gemini]` extra was not installed.
+
 ## [1.3.0] - 2026-12-04
 
 ### Added

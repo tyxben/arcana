@@ -69,6 +69,29 @@ def test_doctor_json_never_leaks_api_key_values(tmp_path: Path, monkeypatch) -> 
     assert "arcana_version" in data
 
 
+def test_doctor_handles_missing_parent_namespace_for_dotted_extra(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """importlib.util.find_spec('google.genai') raises ModuleNotFoundError when 'google' is absent."""
+    import importlib.util
+
+    def _fake_find_spec(name: str, package: str | None = None):
+        if "." in name:
+            parent = name.split(".", 1)[0]
+            raise ModuleNotFoundError(f"No module named {parent!r}", name=parent)
+        return None
+
+    monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec)
+    result = runner.invoke(
+        app,
+        ["doctor", "--dir", str(tmp_path / "traces"), "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["optional_extras"]["gemini (google-genai)"] is False
+    assert all(installed is False for installed in data["optional_extras"].values())
+
+
 def test_trace_timeline_json_and_filter(tmp_path: Path) -> None:
     trace_dir = tmp_path / "traces"
     _seed_trace(trace_dir, "run-tl-1", bundle_id="b-1")
