@@ -240,8 +240,20 @@ class TestAnthropicCacheMetrics:
         raw = _make_raw_response(cache_creation=500, cache_read=300)
         response = from_anthropic_response(raw)
 
-        assert response.usage.prompt_tokens == 100
+        # Anthropic reports cached input outside ``input_tokens``; Arcana's
+        # ``prompt_tokens`` is the full processed input (100 uncached +
+        # 500 cache-write + 300 cache-read) so budgets never drop it.
+        assert response.usage.prompt_tokens == 900
         assert response.usage.completion_tokens == 50
+        assert response.usage.total_tokens == 950
+        assert response.usage.cache_creation_input_tokens == 500
+        assert response.usage.cache_read_input_tokens == 300
+
+    def test_no_cache_usage_unchanged(self) -> None:
+        raw = _make_raw_response()
+        response = from_anthropic_response(raw)
+
+        assert response.usage.prompt_tokens == 100
         assert response.usage.total_tokens == 150
 
 

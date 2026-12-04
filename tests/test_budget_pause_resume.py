@@ -10,6 +10,7 @@ The default ``"raise"`` path is byte-for-byte unchanged.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -462,3 +463,160 @@ class TestBatchPause:
         )
         assert resumed.status == "completed"
         assert resumed.output == "done"
+
+
+class TestResumeToolMessageFidelity:
+    """Pausing after tool calls must preserve valid OpenAI/DeepSeek message pairing."""
+
+    @staticmethod
+    def _assert_valid_tool_pairing(messages: list) -> int:
+        """Assert every TOOL message has a tool_call_id matched by a preceding
+        ASSISTANT message's tool_calls list. Returns number of TOOL messages checked."""
+        seen_tool_call_ids: set[str] = set()
+        tool_msg_count = 0
+        for msg in messages:
+            role_val = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
+            if role_val == "assistant" and msg.tool_calls:
+                for tc in msg.tool_calls:
+                    seen_tool_call_ids.add(tc.id)
+            elif role_val == "tool":
+                tool_msg_count += 1
+                assert msg.tool_call_id, "TOOL message missing tool_call_id (API 400!)"
+                assert msg.tool_call_id in seen_tool_call_ids, (
+                    f"TOOL message tool_call_id={msg.tool_call_id!r} has no preceding "
+                    f"ASSISTANT message with matching tool_calls (seen={seen_tool_call_ids})"
+                )
+        return tool_msg_count
+
+    @pytest.mark.asyncio
+    async def test_resume_after_tool_call_preserves_tool_calls_and_tool_call_id(
+        self, tmp_path: Path
+    ) -> None:
+        """Pause after turn-1 tool call -> resumed request keeps assistant.tool_calls + tool.tool_call_id."""
+        @arcana.tool(when_to_use="inspect")
+        def look(x: str) -> str:
+            return f"saw:{x}"
+
+        captured_requests: list = []
+        responses = [
+            _call_with_text("Checking first...", "look", '{"x": "alpha"}'),
+            _text("All done: saw:alpha"),
+        ]
+        idx = 0
+
+        class _CapturingProvider:
+            provider_name = "mock"
+            default_model = "mock-1"
+
+            async def generate(self, request, config, trace_ctx=None):
+                nonlocal idx
+                captured_requests.append(request)
+                resp = responses[idx]
+                idx += 1
+                return resp
+
+            async def close(self) -> None:
+                pass
+
+        rt = Runtime(
+            tools=[look],
+            budget=Budget(max_tokens=10),
+            on_budget_exceeded="pause",
+            config=RuntimeConfig(
+                default_provider="mock",
+                default_model="mock-1",
+                checkpoint_dir=str(tmp_path),
+            ),
+        )
+        rt._gateway.register("mock", _CapturingProvider())
+        rt._gateway.set_default("mock")
+
+        paused = await rt.run("inspect alpha", auto_route=False)
+        assert paused.status == "paused"
+        assert len(captured_requests) == 1
+
+        resumed = await rt.resume(
+            paused.run_id, additional_budget=Budget(max_tokens=1000)
+        )
+        assert resumed.status == "completed"
+        assert len(captured_requests) == 2
+
+        # Request sent on resume MUST carry the valid assistant.tool_calls + tool.tool_call_id pair.
+        tool_count = self._assert_valid_tool_pairing(captured_requests[1].messages)
+        assert tool_count == 1
+
+    @pytest.mark.asyncio
+    async def test_resumed_run_second_tool_call_keeps_native_tool_messages(
+        self, tmp_path: Path
+    ) -> None:
+        """A resumed run calling another tool must also use native tool_calls/tool_call_id."""
+        @arcana.tool(when_to_use="inspect")
+        def look(x: str) -> str:
+            return f"saw:{x}"
+
+        captured_requests: list = []
+        responses = [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCallRequest(id="call-turn1", name="look", arguments='{"x": "first"}')
+                ],
+                finish_reason="tool_calls",
+                usage=TokenUsage(prompt_tokens=6, completion_tokens=6, total_tokens=12),
+                model="mock-1",
+            ),
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCallRequest(id="call-turn2", name="look", arguments='{"x": "second"}')
+                ],
+                finish_reason="tool_calls",
+                usage=TokenUsage(prompt_tokens=6, completion_tokens=6, total_tokens=12),
+                model="mock-1",
+            ),
+            _text("Got both: first and second"),
+        ]
+        idx = 0
+
+        class _CapturingProvider:
+            provider_name = "mock"
+            default_model = "mock-1"
+
+            async def generate(self, request, config, trace_ctx=None):
+                nonlocal idx
+                captured_requests.append(request)
+                resp = responses[idx]
+                idx += 1
+                return resp
+
+            async def close(self) -> None:
+                pass
+
+        rt = Runtime(
+            tools=[look],
+            budget=Budget(max_tokens=10),
+            on_budget_exceeded="pause",
+            config=RuntimeConfig(
+                default_provider="mock",
+                default_model="mock-1",
+                checkpoint_dir=str(tmp_path),
+            ),
+        )
+        rt._gateway.register("mock", _CapturingProvider())
+        rt._gateway.set_default("mock")
+
+        paused = await rt.run("inspect first then second", auto_route=False)
+        assert paused.status == "paused"
+
+        resumed = await rt.resume(
+            paused.run_id, additional_budget=Budget(max_tokens=1000)
+        )
+        assert resumed.status == "completed"
+        assert len(captured_requests) == 3
+
+        # Third request (after a post-resume tool call) must have BOTH valid pairs.
+        tool_count = self._assert_valid_tool_pairing(captured_requests[2].messages)
+        assert tool_count == 2
+        for msg in captured_requests[2].messages:
+            if isinstance(msg.content, str):
+                assert "[tool_call:" not in msg.content

@@ -40,6 +40,7 @@ from arcana.contracts.tool import (
     ToolResult,
     ToolSpec,
 )
+from arcana.tool_gateway.base import ToolExecutionError
 
 # --- Tool Decorator ---
 
@@ -383,12 +384,14 @@ async def run(
     stream: bool = False,
     response_format: type[BaseModel] | None = None,
     input_handler: Callable | None = None,  # type: ignore[type-arg]
+    confirmation_handler: Callable[..., Any] | None = None,
     system: str | None = None,
     context: dict[str, Any] | str | None = None,
     on_parse_error: Callable | None = None,  # type: ignore[type-arg]
     skill_paths: list[str] | None = None,
     skills: list[str] | None = None,
     on_budget_exceeded: Literal["raise", "pause"] | None = None,
+    temperature: float | None = None,
     timeout_ms: int | None = None,
     max_tokens: int | None = None,
 ) -> RunResult:
@@ -411,7 +414,8 @@ async def run(
         max_turns: Maximum execution turns (default: 20)
         max_cost_usd: Maximum cost in USD (default: 1.0)
         auto_route: Enable intent routing (default: True)
-        engine: Execution engine - "conversation" (V2, default) or "adaptive" (V1)
+        engine: Execution engine - "conversation" (V2, default) or "adaptive"
+            (deprecated V1, scheduled for removal in v2.0.0)
         stream: Enable streaming output (reserved for future use)
         response_format: Pydantic BaseModel class for structured output.
             When provided, the LLM is instructed to return JSON matching
@@ -481,6 +485,7 @@ async def run(
     config = RuntimeConfig(
         default_provider=provider,
         default_model=model,
+        default_temperature=temperature,
         default_timeout_ms=timeout_ms,
         default_max_tokens=max_tokens,
         skill_paths=skill_paths or [],
@@ -488,23 +493,29 @@ async def run(
     rt = Runtime(
         providers=providers,
         tools=tools,
+        confirmation_handler=confirmation_handler,
         budget=RuntimeBudget(max_cost_usd=max_cost_usd),
         config=config,
     )
-    result = await rt.run(
-        goal,
-        engine=engine,
-        max_turns=max_turns,
-        auto_route=auto_route,
-        images=images,
-        response_format=response_format,
-        input_handler=input_handler,
-        system=system,
-        context=context,
-        on_parse_error=on_parse_error,
-        skills=skills,
-        on_budget_exceeded=on_budget_exceeded,
-    )
+    try:
+        result = await rt.run(
+            goal,
+            engine=engine,
+            max_turns=max_turns,
+            auto_route=auto_route,
+            images=images,
+            response_format=response_format,
+            input_handler=input_handler,
+            confirmation_handler=confirmation_handler,
+            system=system,
+            context=context,
+            temperature=temperature,
+            on_parse_error=on_parse_error,
+            skills=skills,
+            on_budget_exceeded=on_budget_exceeded,
+        )
+    finally:
+        await rt.close()
 
     # Convert to sdk.RunResult (keep backward compat)
     return RunResult(
@@ -541,6 +552,23 @@ class _FunctionToolProvider:
                 name=call.name,
                 success=True,
                 output=result,
+            )
+        except ToolExecutionError as e:
+            # Preserve the author's transient/permanent signal so the
+            # gateway's retry loop can act on ``retryable=True``.
+            return ToolResult(
+                tool_call_id=call.id,
+                name=call.name,
+                success=False,
+                error=ToolError(
+                    category=(
+                        ToolErrorCategory.TRANSPORT
+                        if e.retryable
+                        else ToolErrorCategory.LOGIC
+                    ),
+                    message=str(e),
+                    code=e.error_code,
+                ),
             )
         except Exception as e:
             return ToolResult(

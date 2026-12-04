@@ -156,6 +156,7 @@ class ConversationAgent:
         # Built-in ask_user tool handler
         from arcana.runtime.ask_user import AskUserHandler
 
+        self._has_input_handler = input_handler is not None
         self._ask_user_handler = AskUserHandler(input_handler)
 
         # Pre-built initial messages (e.g. from ChatSession with history)
@@ -303,16 +304,12 @@ class ConversationAgent:
         # ------------------------------------------------------------------
         # Phase 1: Optional intent routing
         # ------------------------------------------------------------------
-        if (
-            self._auto_route
-            and self.intent_classifier
-            and not self._response_format_schema
-        ):
-            # Gather available tool names so the classifier can consider them
-            available_tools: list[str] | None = None
-            if self.tool_gateway and self.tool_gateway.registry:
-                available_tools = self.tool_gateway.registry.list_tools()
+        available_tools: list[str] | None = None
+        if self.tool_gateway and self.tool_gateway.registry:
+            available_tools = self.tool_gateway.registry.list_tools()
 
+        if self._can_use_direct_answer(available_tools):
+            assert self.intent_classifier is not None
             classification = await self.intent_classifier.classify(
                 goal, available_tools=available_tools,
             )
@@ -378,6 +375,10 @@ class ConversationAgent:
         )
 
         prev_turn_step_id: str | None = None
+        # Track repeated identical tool calls across turns for non-coercive
+        # runtime feedback (Constitution Principle 4: framework informs, LLM decides).
+        seen_tool_calls: dict[tuple[str, str], dict[str, Any]] = {}
+        ask_user_no_handler_count = 0
         for _turn in range(self.max_turns):
             # ── Steps 1-6: happen EVERY turn ──
 
@@ -410,7 +411,8 @@ class ConversationAgent:
             # exactly what was added this turn.
             _turn_start_idx = len(messages)
 
-            # 1. Budget check + consume iteration
+            # 1. Budget check (iteration is consumed after pre-call affordability
+            #    check passes so a blocked/paused turn never burns an iteration).
             if self.budget_tracker:
                 try:
                     self.budget_tracker.check_budget()
@@ -439,7 +441,6 @@ class ConversationAgent:
                         ),
                     )
                     break
-                self.budget_tracker.consume_iteration()
 
             # 2. Context rebuild — delegate to WorkingSetBuilder
             #    Always include tools. Token optimization for tools belongs in
@@ -496,15 +497,83 @@ class ConversationAgent:
             # Trace the context decision (full structured evidence)
             self._emit_context_decision_event(state)
 
-            # 3. LLM call
+            # 3. Pre-call budget affordability check (avoid issuing a call whose
+            #    known input cost/tokens already exceeds the remaining budget)
+            if self.budget_tracker:
+                est_input_tokens = sum(m.token_count for m in curated) + tool_token_cost
+                est_input_cost = TokenUsage(
+                    prompt_tokens=est_input_tokens,
+                    completion_tokens=0,
+                    total_tokens=est_input_tokens,
+                ).cost_estimate
+                check_tokens = est_input_tokens if _turn > 0 else 0
+                if not self.budget_tracker.can_afford(
+                    estimated_tokens=check_tokens,
+                    estimated_cost=est_input_cost,
+                ):
+                    if (
+                        self.budget_tracker.max_cost_usd is not None
+                        and (self.budget_tracker.cost_usd + est_input_cost)
+                        > self.budget_tracker.max_cost_usd
+                    ):
+                        pre_exc = BudgetExceededError(
+                            f"Estimated next call input cost (${est_input_cost:.5f}) would exceed "
+                            f"cost budget (spent so far: ${self.budget_tracker.cost_usd:.5f} / "
+                            f"limit: ${self.budget_tracker.max_cost_usd:.5f}).",
+                            budget_type="cost",
+                        )
+                    else:
+                        pre_exc = BudgetExceededError(
+                            f"Estimated next call input tokens ({est_input_tokens:,}) would exceed "
+                            f"token budget (used so far: {self.budget_tracker.tokens_used:,} / "
+                            f"limit: {self.budget_tracker.max_tokens:,}).",
+                            budget_type="tokens",
+                        )
+                    if self._on_budget_exceeded != "pause":
+                        raise pre_exc
+                    state = await self._pause_for_budget(state, messages, pre_exc)
+                    yield StreamEvent(
+                        event_type=StreamEventType.TURN_END,
+                        run_id=run_id,
+                        step_id=str(state.current_step),
+                        turn_tokens=0,
+                        turn_cost_usd=0.0,
+                    )
+                    await self._emit_lifecycle(
+                        "turn_end",
+                        TurnEndEvent(
+                            run_id=run_id,
+                            turn=self._current_turn,
+                            paused=True,
+                        ),
+                    )
+                    break
+                self.budget_tracker.consume_iteration()
+
+            # 3b. LLM call
             config = self._resolve_model_config()
             curated = self._maybe_inject_tool_calling_hint(
                 curated, active_tools, config,
             )
+            # When user tools are present alongside response_format, do NOT
+            # attach response_format on tool-using turns (applies uniformly to
+            # ALL providers — including OpenAI and Gemini json_schema — so tool
+            # turns never deadlock/loop). A dedicated final tools=None turn
+            # formats the verified answer into the schema upon completion.
+            turn_has_user_tools = any(
+                (t.get("function") or {}).get("name") != ASK_USER_TOOL_NAME
+                for t in (active_tools or [])
+                if isinstance(t, dict)
+            )
+            turn_response_format = (
+                None
+                if (self._response_format_schema is not None and turn_has_user_tools)
+                else self._response_format_schema
+            )
             request = LLMRequest(
                 messages=curated,
                 tools=active_tools,
-                response_format=self._response_format_schema,
+                response_format=turn_response_format,
             )
 
             # Trace full prompt snapshot if opted in (off by default)
@@ -529,8 +598,8 @@ class ConversationAgent:
 
             response: LLMResponse
             try:
-                if self._response_format_schema:
-                    # Structured output: use non-streaming for reliable usage
+                if turn_response_format:
+                    # Structured output turn: use non-streaming for reliable usage
                     # tracking and because we need complete JSON anyway
                     response = await self.gateway.generate(
                         request=request, config=config, trace_ctx=trace_ctx,
@@ -767,9 +836,122 @@ class ConversationAgent:
                         )
                         break  # one diagnosis per turn
 
+                # 10b. Repeat-call / spin observation (factual feedback only;
+                #      LLM decides whether to pivot, change args, or finish).
+                repeat_notes: list[str] = []
+                for tc, res in zip(facts.tool_calls, results, strict=False):
+                    if tc.name == ASK_USER_TOOL_NAME and not self._has_input_handler:
+                        ask_user_no_handler_count += 1
+                        if ask_user_no_handler_count >= 2:
+                            repeat_notes.append(
+                                f"`{ASK_USER_TOOL_NAME}` has now been called "
+                                f"{ask_user_no_handler_count} times, but no interactive user "
+                                "handler is configured for this run. Further `ask_user` calls "
+                                "will continue returning the same fallback notice — proceed "
+                                "using the information already available."
+                            )
+                        continue
+
+                    try:
+                        canon_args = json.dumps(
+                            json.loads(tc.arguments) if tc.arguments else {},
+                            sort_keys=True,
+                            ensure_ascii=False,
+                        )
+                    except (ValueError, TypeError):
+                        canon_args = tc.arguments or ""
+
+                    key = (tc.name, canon_args)
+                    if key in seen_tool_calls:
+                        entry = seen_tool_calls[key]
+                        entry["count"] += 1
+                        args_preview = (
+                            canon_args[:100] + "..." if len(canon_args) > 100 else canon_args
+                        )
+                        res_text = res.output_str or ""
+                        res_preview = (
+                            res_text[:160] + "..." if len(res_text) > 160 else res_text
+                        )
+                        repeat_notes.append(
+                            f"Identical tool call `{tc.name}({args_preview})` was already "
+                            f"executed on turn {entry['first_turn']} (called {entry['count']} "
+                            f"times with the same arguments) and returned: {res_preview!r}. "
+                            "Calling it again with identical arguments is unlikely to yield "
+                            "new information — consider proceeding with the result you have, "
+                            "trying different arguments, or answering directly."
+                        )
+                    else:
+                        seen_tool_calls[key] = {
+                            "first_turn": self._current_turn,
+                            "count": 1,
+                        }
+
+                if repeat_notes:
+                    messages.append(
+                        Message(
+                            role=MessageRole.USER,
+                            content="[Runtime observation] " + " ".join(repeat_notes),
+                        )
+                    )
+
             # 7b-9b. Completed
             elif assessment.completed:
                 answer = (assessment.answer or facts.assistant_text or "").strip()
+                # Structured-output + tools final formatting turn: because tool
+                # turns run without response_format across all providers (so
+                # tools never loop/stall), format the verified answer into the
+                # target JSON schema on a dedicated tools=None turn unless the
+                # answer is already a valid JSON object with all required keys.
+                if self._response_format_schema is not None and turn_has_user_tools:
+                    import json as _json
+
+                    from arcana.runtime_core import strip_code_fences
+
+                    required_keys = set(self._response_format_schema.get("required") or [])
+                    is_valid_json = False
+                    if answer:
+                        try:
+                            parsed_candidate = _json.loads(strip_code_fences(answer))
+                            is_valid_json = isinstance(
+                                parsed_candidate, dict
+                            ) and required_keys.issubset(parsed_candidate.keys())
+                        except (ValueError, TypeError):
+                            is_valid_json = False
+                    if not is_valid_json:
+                        fmt_messages = [
+                            *curated,
+                            Message(role=MessageRole.ASSISTANT, content=answer),
+                            Message(
+                                role=MessageRole.USER,
+                                content=(
+                                    "Format your verified answer above strictly as a single valid "
+                                    "JSON object matching the required schema. Populate every field "
+                                    "only from observed tool results and facts above; never invent "
+                                    "placeholder values."
+                                ),
+                            ),
+                        ]
+                        fmt_request = LLMRequest(
+                            messages=fmt_messages,
+                            tools=None,
+                            response_format=self._response_format_schema,
+                        )
+                        fmt_response = await self.gateway.generate(
+                            request=fmt_request,
+                            config=config,
+                            trace_ctx=trace_ctx,
+                        )
+                        if fmt_response.usage:
+                            state = state.model_copy(
+                                update={
+                                    "tokens_used": state.tokens_used + fmt_response.usage.total_tokens,
+                                    "cost_usd": state.cost_usd + fmt_response.usage.cost_estimate,
+                                }
+                            )
+                            if self.budget_tracker:
+                                self.budget_tracker.add_usage(fmt_response.usage)
+                        if fmt_response.content:
+                            answer = fmt_response.content.strip()
                 state = state.model_copy(
                     update={
                         "status": ExecutionStatus.COMPLETED,
@@ -801,6 +983,7 @@ class ConversationAgent:
             state = state.increment_step()
 
             # 12. Track tokens
+            cost_overshoot_exc: BudgetExceededError | None = None
             if facts.usage:
                 state = state.model_copy(
                     update={
@@ -810,6 +993,21 @@ class ConversationAgent:
                 )
                 if self.budget_tracker:
                     self.budget_tracker.add_usage(facts.usage)
+                    # Enforce max_cost_usd immediately when a single call overshoots
+                    # the cost cap so a run cannot silently return "completed" after
+                    # spending multiples of max_cost_usd. Defer raise until after
+                    # self._state and TURN_END are synchronized so Runtime totals
+                    # and observer hooks still record the actual spent usage.
+                    if (
+                        self._on_budget_exceeded == "raise"
+                        and self.budget_tracker.max_cost_usd is not None
+                        and self.budget_tracker.cost_usd > self.budget_tracker.max_cost_usd
+                    ):
+                        cost_overshoot_exc = BudgetExceededError(
+                            f"Cost budget exceeded: spent ${self.budget_tracker.cost_usd:.5f} "
+                            f"/ limit ${self.budget_tracker.max_cost_usd:.5f}.",
+                            budget_type="cost",
+                        )
 
             # Yield TURN_END event
             yield StreamEvent(
@@ -850,22 +1048,23 @@ class ConversationAgent:
                 self._current_turn, turn_messages,
             )
 
-            # Keep _state in sync so cancellation preserves budget data
+            # Keep _state in sync so cancellation / budget errors preserve budget data
             self._state = state
+
+            if cost_overshoot_exc is not None:
+                raise cost_overshoot_exc
 
             # 13. Checkpoint — persist state for resume on crash/restart
             if self._state_manager:
                 reason = self._should_checkpoint(state, assessment)
                 if reason:
                     from arcana.contracts.trace import TraceContext as _TC
+                    from arcana.runtime._conversation_checkpoint import serialize_messages
 
-                    # Sync conversation messages into state for persistence
+                    # Sync full conversation messages (including tool_calls /
+                    # tool_call_id / multimodal blocks) for lossless resume.
                     state = state.model_copy(
-                        update={"messages": [
-                            {"role": m.role.value if hasattr(m.role, "value") else m.role,
-                             "content": m.content}
-                            for m in messages
-                        ]}
+                        update={"messages": serialize_messages(messages)}
                     )
                     await self._state_manager.checkpoint(
                         state, _TC(run_id=state.run_id), reason=reason
@@ -909,119 +1108,22 @@ class ConversationAgent:
         return self._final_messages if hasattr(self, "_final_messages") else []
 
     # ------------------------------------------------------------------
-    # Core two-step: parse + assess
+    # Core two-step: parse + assess (delegated to _turn_assessment.py)
     # ------------------------------------------------------------------
 
     @staticmethod
     def _parse_turn(response: object) -> TurnFacts:
-        """Parse provider response into raw facts. ONLY facts, NO interpretation.
+        """Parse provider response into raw facts. ONLY facts, NO interpretation."""
+        from arcana.runtime._turn_assessment import parse_turn
 
-        This function MUST NOT set completed/failed/answer.
-        Pure, deterministic, provider-to-framework mapping.
-        """
-        from arcana.contracts.llm import LLMResponse
-
-        if not isinstance(response, LLMResponse):  # pragma: no cover
-            raise TypeError(f"Expected LLMResponse, got {type(response).__name__}")
-
-        # Extract thinking content from provider extensions
-        thinking: str | None = None
-        provider_metadata: dict[str, object] = {}
-
-        if response.anthropic:
-            if response.anthropic.thinking_blocks:
-                thinking = "\n".join(
-                    tb.thinking for tb in response.anthropic.thinking_blocks
-                )
-            provider_metadata["anthropic"] = response.anthropic.model_dump()
-
-        if response.gemini:
-            if response.gemini.thinking_text:
-                thinking = thinking or response.gemini.thinking_text
-            provider_metadata["gemini"] = response.gemini.model_dump()
-
-        return TurnFacts(
-            assistant_text=response.content,
-            tool_calls=response.tool_calls or [],
-            usage=response.usage,
-            finish_reason=response.finish_reason,
-            thinking=thinking,
-            provider_metadata=provider_metadata,
-        )
+        return parse_turn(response)
 
     @staticmethod
     def _assess_turn(facts: TurnFacts, state: AgentState) -> TurnAssessment:
-        """Runtime interprets the facts. Separate step, separate function.
+        """Runtime interprets the facts. Separate step, separate function."""
+        from arcana.runtime._turn_assessment import assess_turn
 
-        Trust the LLM's natural signals — no artificial markers needed.
-
-        Rules, priority ordered:
-        1. Tool calls present → not done (LLM wants to act)
-        2. No text and no tools → failed
-        3. finish_reason=stop + text → completed (LLM chose to stop)
-        4. finish_reason=length → not done (LLM was cut off)
-        """
-        assessment = TurnAssessment()
-
-        # Rule 1: tool calls present → LLM wants to use tools, not done
-        if facts.tool_calls:
-            return assessment
-
-        # Rule 2: no output at all → something went wrong
-        if not facts.assistant_text:
-            assessment.failed = True
-            assessment.completion_reason = "empty_response"
-            return assessment
-
-        text = facts.assistant_text.strip()
-
-        # Rule 3: LLM stopped naturally with a response → completed.
-        # The LLM chose to stop generating. It didn't request tools.
-        # Trust its judgment — it said what it wanted to say.
-        if facts.finish_reason == "stop" and text:
-            assessment.completed = True
-            assessment.answer = text
-            assessment.completion_reason = "natural_stop"
-            assessment.confidence = 0.85
-
-            # Thinking-informed confidence adjustment
-            if facts.thinking:
-                thinking_lower = facts.thinking.lower()
-
-                # Uncertainty signals → lower confidence
-                uncertainty_patterns = [
-                    "not sure", "uncertain", "might be wrong", "i'm guessing",
-                    "hard to say", "unclear", "don't know", "not confident",
-                    "不确定", "可能不对", "不太确定",
-                ]
-                if any(p in thinking_lower for p in uncertainty_patterns):
-                    assessment.confidence *= 0.6
-
-                # Verification intent → should NOT mark as complete yet
-                verify_patterns = [
-                    "need to verify", "should check", "let me confirm",
-                    "i should validate", "need to double-check",
-                    "需要验证", "应该确认",
-                ]
-                if any(p in thinking_lower for p in verify_patterns):
-                    assessment.completed = False
-                    assessment.completion_reason = "thinking_wants_verification"
-                    return assessment
-
-                # Incomplete information signals
-                incomplete_patterns = [
-                    "need more information", "missing data", "not enough context",
-                    "i don't have", "would need to know",
-                    "信息不足", "需要更多",
-                ]
-                if any(p in thinking_lower for p in incomplete_patterns):
-                    assessment.confidence *= 0.5
-
-            return assessment
-
-        # Rule 4: finish_reason=length → LLM was cut off, not done
-        # (Default: not done)
-        return assessment
+        return assess_turn(facts, state)
 
     # ------------------------------------------------------------------
     # Tool execution helpers
@@ -1313,8 +1415,16 @@ class ConversationAgent:
         from arcana.contracts.llm import ToolCallRequest
 
         # Build assistant message with tool_calls
+        # Preserve provider-specific tool-call metadata (e.g. Gemini 3
+        # ``extra_content.google.thought_signature``): providers reject the
+        # next turn with HTTP 400 when it is not echoed back verbatim.
         tool_call_requests = [
-            ToolCallRequest(id=tc.id, name=tc.name, arguments=tc.arguments)
+            ToolCallRequest(
+                id=tc.id,
+                name=tc.name,
+                arguments=tc.arguments,
+                extra_content=tc.extra_content,
+            )
             for tc in facts.tool_calls
         ]
         messages.append(
@@ -1568,34 +1678,14 @@ class ConversationAgent:
         return self.tool_gateway.registry.list_tools()
 
     # ------------------------------------------------------------------
-    # Checkpoint / Resume
+    # Checkpoint / Resume (delegated to _conversation_checkpoint.py)
     # ------------------------------------------------------------------
 
     def _should_checkpoint(self, state: AgentState, assessment: TurnAssessment) -> str | None:
         """Decide whether to checkpoint. Returns reason string or None."""
-        # On error
-        if self._checkpoint_on_error and assessment.failed:
-            return "error"
+        from arcana.runtime._conversation_checkpoint import should_checkpoint
 
-        # Interval — every N turns
-        if (
-            self._checkpoint_interval > 0
-            and state.current_step > 0
-            and state.current_step % self._checkpoint_interval == 0
-        ):
-            return "interval"
-
-        # Budget threshold crossing
-        if self.budget_tracker:
-            total = self.budget_tracker.max_cost_usd or 0
-            if total > 0:
-                ratio = self.budget_tracker.cost_usd / total
-                for threshold in self._checkpoint_budget_thresholds:
-                    if self._last_checkpoint_budget_ratio < threshold <= ratio:
-                        self._last_checkpoint_budget_ratio = ratio
-                        return "budget"
-
-        return None
+        return should_checkpoint(self, state, assessment)
 
     async def _pause_for_budget(
         self,
@@ -1603,55 +1693,10 @@ class ConversationAgent:
         messages: list[Message],
         exc: BudgetExceededError,
     ) -> AgentState:
-        """Gracefully pause a run stopped by the budget at a turn boundary.
+        """Gracefully pause a run stopped by the budget at a turn boundary."""
+        from arcana.runtime._conversation_checkpoint import pause_for_budget
 
-        Follows the max_turns exhaustion template: the best partial answer
-        is kept, state is marked PAUSED (resumable) instead of FAILED, the
-        conversation messages are synced into state, and a checkpoint is
-        forced with reason ``"budget_paused"`` so ``Runtime.resume`` can
-        continue the same run later.
-        """
-        # Best partial answer: the last assistant text, unless a completed
-        # answer already exists in working memory.
-        if "answer" not in state.working_memory:
-            for m in reversed(messages):
-                if m.role == MessageRole.ASSISTANT and isinstance(m.content, str) and m.content:
-                    state = state.model_copy(
-                        update={
-                            "working_memory": {
-                                **state.working_memory,
-                                "answer": m.content,
-                            }
-                        }
-                    )
-                    break
-
-        state = state.model_copy(
-            update={
-                "status": ExecutionStatus.PAUSED,
-                "last_error": str(exc),
-                "messages": [
-                    {
-                        "role": m.role.value if hasattr(m.role, "value") else m.role,
-                        "content": m.content,
-                    }
-                    for m in messages
-                ],
-            }
-        )
-        if self._state_manager:
-            from arcana.contracts.trace import TraceContext as _TC
-
-            await self._state_manager.checkpoint(
-                state, _TC(run_id=state.run_id), reason="budget_paused"
-            )
-        else:  # pragma: no cover - Session wires a manager when pause is on
-            logger.warning(
-                "Budget pause requested without a state_manager; "
-                "run %s cannot be resumed.",
-                state.run_id,
-            )
-        return state
+        return await pause_for_budget(self, state, messages, exc)
 
     async def resume(
         self,
@@ -1659,214 +1704,13 @@ class ConversationAgent:
         *,
         max_turns: int | None = None,
     ) -> AgentState:
-        """Resume execution from the latest checkpoint for a run.
+        """Resume execution from the latest checkpoint for a run."""
+        from arcana.runtime._conversation_checkpoint import resume_conversation
 
-        Loads the most recent StateSnapshot, restores conversation messages,
-        and continues the conversation loop from where it left off.
-
-        Args:
-            run_id: Run ID to resume.
-            max_turns: Override max turns (defaults to self.max_turns).
-
-        Returns:
-            Final AgentState after resumed execution.
-        """
-        if not self._state_manager:
-            raise RuntimeError("Cannot resume without a state_manager.")
-
-        snapshot = await self._state_manager.load_snapshot(run_id)
-        if snapshot is None:
-            raise ValueError(f"No checkpoint found for run '{run_id}'.")
-
-        self._state_manager.verify_snapshot(snapshot)
-
-        saved_state = snapshot.state
-        goal = saved_state.goal or ""
-
-        logger.info(
-            "Resuming run '%s' from step %d (reason: %s)",
-            run_id, saved_state.current_step, snapshot.checkpoint_reason,
-        )
-
-        # Restore messages from saved state
-        messages: list[Message] = []
-        for m in saved_state.messages:
-            role_str = m.get("role", "user") if isinstance(m, dict) else "user"
-            content = m.get("content", "") if isinstance(m, dict) else str(m)
-            role = MessageRole(role_str) if role_str in MessageRole.__members__.values() else MessageRole.USER
-            messages.append(Message(role=role, content=content))
-
-        if not messages:
-            messages = self._build_initial_messages(goal)
-
-        self._context_builder.set_goal(goal)
-        self._last_checkpoint_budget_ratio = 0.0
-
-        # Continue the conversation loop with remaining turns
-        remaining = (max_turns or self.max_turns) - saved_state.current_step
-        if remaining <= 0:
-            return saved_state
-
-        state = saved_state.model_copy(update={"status": ExecutionStatus.RUNNING})
-
-        # Re-setup tools
-        active_tools: list[dict[str, Any]] | None
-        if self._lazy_registry:
-            self._lazy_registry.reset()
-            self._lazy_registry.select_initial_tools(goal)
-            active_tools = self._lazy_registry.to_openai_tools() or []
-            active_tools.append(self._ask_user_tool_schema())
-            active_tools.extend(self._cognitive_tool_schemas())
-        else:
-            active_tools = self._get_current_tools()
-
-        # Simplified resume loop — reuse the core turn logic
-        for _turn in range(remaining):
-            if self.budget_tracker:
-                try:
-                    self.budget_tracker.check_budget()
-                except BudgetExceededError as exc:
-                    if self._on_budget_exceeded != "pause":
-                        raise
-                    # Same graceful budget pause as the main loop — the run
-                    # can be resumed again with more budget.
-                    state = await self._pause_for_budget(state, messages, exc)
-                    break
-                self.budget_tracker.consume_iteration()
-
-            if self._lazy_registry:
-                tool_token_cost = (
-                    self._lazy_registry.tool_token_estimate
-                    + self._ask_user_token_cost
-                    + self._cognitive_token_cost
-                )
-            else:
-                tool_token_cost = self._estimate_tool_tokens(active_tools)
-            curated = self._context_builder.build_conversation_context(
-                messages,
-                tool_token_estimate=tool_token_cost,
-                turn=saved_state.current_step + _turn,
-            )
-
-            config = self._resolve_model_config()
-            curated = self._maybe_inject_tool_calling_hint(
-                curated, active_tools, config,
-            )
-            request = LLMRequest(
-                messages=curated,
-                tools=active_tools,
-                response_format=self._response_format_schema,
-            )
-
-            # Resume loop: emit prompt snapshot (context decision already traced
-            # by the main loop prior to suspension, if applicable)
-            self._emit_prompt_snapshot_event(state, request, config)
-
-            import time as _time
-
-            from arcana.contracts.lifecycle import LLMRequestEvent, LLMResponseEvent
-            from arcana.contracts.trace import TraceContext
-
-            resume_trace_ctx = TraceContext(run_id=state.run_id)
-
-            # Observer lifecycle hooks around the provider call, same shape
-            # as the main loop (fail-open, non-blocking).
-            await self._emit_lifecycle(
-                "llm_request",
-                LLMRequestEvent(
-                    run_id=state.run_id,
-                    turn=saved_state.current_step + _turn + 1,
-                    provider=config.provider,
-                    model=config.model_id,
-                    request_digest=canonical_hash(request),
-                ),
-            )
-            _llm_start = _time.monotonic()
-            try:
-                response = await self.gateway.generate(
-                    request, config, trace_ctx=resume_trace_ctx
-                )
-            except Exception as exc:
-                await self._emit_lifecycle(
-                    "llm_response",
-                    LLMResponseEvent(
-                        run_id=state.run_id,
-                        turn=saved_state.current_step + _turn + 1,
-                        provider=config.provider,
-                        model=config.model_id,
-                        latency_ms=int((_time.monotonic() - _llm_start) * 1000),
-                        success=False,
-                        error=str(exc),
-                    ),
-                )
-                raise
-            await self._emit_lifecycle(
-                "llm_response",
-                LLMResponseEvent(
-                    run_id=state.run_id,
-                    turn=saved_state.current_step + _turn + 1,
-                    provider=config.provider,
-                    model=response.model or config.model_id,
-                    total_tokens=response.usage.total_tokens if response.usage else 0,
-                    cached_tokens=response.usage.cached_tokens if response.usage else None,
-                    latency_ms=int((_time.monotonic() - _llm_start) * 1000),
-                    finish_reason=response.finish_reason or "",
-                    success=True,
-                ),
-            )
-            facts = self._parse_turn(response)
-            assessment = self._assess_turn(facts, state)
-
-            # Append assistant message
-            messages.append(Message(role=MessageRole.ASSISTANT, content=facts.assistant_text or ""))
-
-            # Handle tool calls
-            if facts.tool_calls:
-                results, _resume_events = await self._execute_tools(
-                    facts.tool_calls, run_id=state.run_id,
-                    trace_ctx=resume_trace_ctx,
-                )
-                for tc_req in facts.tool_calls:
-                    messages.append(Message(
-                        role=MessageRole.ASSISTANT,
-                        content=f"[tool_call: {tc_req.name}]",
-                    ))
-                for result in results:
-                    messages.append(Message(
-                        role=MessageRole.TOOL,
-                        content=result.output_str if hasattr(result, "output_str") else str(result.output),
-                        tool_call_id=result.tool_call_id,
-                    ))
-
-            # Update state
-            state = state.increment_step()
-            if facts.usage:
-                state = state.model_copy(update={
-                    "tokens_used": state.tokens_used + facts.usage.total_tokens,
-                    "cost_usd": state.cost_usd + facts.usage.cost_estimate,
-                })
-                # Keep the tracker in sync (same as the main loop) — a
-                # seeded resume tracker must see new usage or its limits
-                # never trip.
-                if self.budget_tracker:
-                    self.budget_tracker.add_usage(facts.usage)
-
-            if assessment.completed:
-                answer = (assessment.answer or facts.assistant_text or "").strip()
-                state = state.model_copy(update={
-                    "status": ExecutionStatus.COMPLETED,
-                    "working_memory": {**state.working_memory, "answer": answer},
-                })
-                break
-            elif assessment.failed:
-                state = state.model_copy(update={"status": ExecutionStatus.FAILED})
-                break
-
-        self._state = state
-        return state
+        return await resume_conversation(self, run_id, max_turns=max_turns)
 
     # ------------------------------------------------------------------
-    # Trace recording
+    # Trace recording (delegated to _conversation_trace.py)
     # ------------------------------------------------------------------
 
     def _trace_turn(
@@ -1876,21 +1720,9 @@ class ConversationAgent:
         state: AgentState,
     ) -> None:
         """Record turn facts and assessment to the trace writer."""
-        if not self.trace_writer:
-            return
+        from arcana.runtime._conversation_trace import trace_turn
 
-        from arcana.contracts.trace import EventType, TraceEvent
-
-        turn_step_id = getattr(self, "_current_turn_step_id", None)
-        prev_turn_step_id = getattr(self, "_prev_turn_step_id", None)
-        metadata = self._turn_trace_metadata(facts, assessment, state)
-        self.trace_writer.write(TraceEvent(
-            run_id=state.run_id,
-            step_id=turn_step_id or str(uuid4()),
-            parent_step_id=prev_turn_step_id,
-            event_type=EventType.TURN,
-            metadata=metadata,
-        ))
+        trace_turn(self, facts, assessment, state)
 
     def _turn_trace_metadata(
         self,
@@ -1898,79 +1730,28 @@ class ConversationAgent:
         assessment: TurnAssessment,
         state: AgentState,
     ) -> dict[str, Any]:
-        """Build privacy-aware TURN metadata.
+        """Build privacy-aware TURN metadata."""
+        from arcana.runtime._conversation_trace import turn_trace_metadata
 
-        TURN events are audit evidence and may be retained or disclosed outside
-        the original debugging context. Default traces therefore keep structure,
-        digests, lengths, and runtime verdicts while omitting raw prose and
-        tool arguments. Raw content is available only through the explicit
-        ``RuntimeConfig.trace_include_turn_content`` / ``dev_mode`` opt-in.
-        """
-        if self._trace_include_turn_content:
-            return {
-                "step": state.current_step,
-                "facts": facts.model_dump(),
-                "assessment": assessment.model_dump(),
-                "trace_privacy": {
-                    "turn_content": "raw",
-                    "contains_raw_content": True,
-                    "reason": "trace_include_turn_content_enabled",
-                },
-            }
-
-        return {
-            "step": state.current_step,
-            "facts": self._minimized_turn_facts(facts),
-            "assessment": self._minimized_turn_assessment(assessment),
-            "trace_privacy": {
-                "turn_content": "minimized",
-                "contains_raw_content": False,
-                "omitted_fields": [
-                    "facts.assistant_text",
-                    "facts.thinking",
-                    "facts.tool_calls.arguments",
-                    "facts.provider_metadata",
-                    "assessment.answer",
-                ],
-            },
-        }
+        return turn_trace_metadata(
+            facts,
+            assessment,
+            state,
+            include_turn_content=self._trace_include_turn_content,
+        )
 
     @staticmethod
     def _digest_text(value: str | None) -> str | None:
-        return canonical_hash(value) if value else None
+        from arcana.runtime._conversation_trace import digest_text
+
+        return digest_text(value)
 
     @classmethod
     def _minimized_turn_facts(cls, facts: TurnFacts) -> dict[str, Any]:
         """Return TurnFacts with raw text/arguments replaced by evidence digests."""
-        assistant_text = facts.assistant_text or ""
-        thinking = facts.thinking or ""
-        return {
-            "assistant_text": None,
-            "assistant_text_digest": cls._digest_text(assistant_text),
-            "assistant_text_chars": len(assistant_text),
-            "tool_calls": [
-                {
-                    "id": tc.id,
-                    "name": tc.name,
-                    "arguments": None,
-                    "arguments_digest": cls._digest_text(tc.arguments),
-                    "arguments_chars": len(tc.arguments or ""),
-                }
-                for tc in facts.tool_calls
-            ],
-            "usage": facts.usage.model_dump() if facts.usage else None,
-            "finish_reason": facts.finish_reason,
-            "thinking": None,
-            "thinking_digest": cls._digest_text(thinking),
-            "thinking_chars": len(thinking),
-            "provider_metadata": None,
-            "provider_metadata_keys": sorted(facts.provider_metadata.keys()),
-            "provider_metadata_digest": (
-                canonical_hash(facts.provider_metadata)
-                if facts.provider_metadata
-                else None
-            ),
-        }
+        from arcana.runtime._conversation_trace import minimized_turn_facts
+
+        return minimized_turn_facts(facts)
 
     @classmethod
     def _minimized_turn_assessment(
@@ -1978,55 +1759,15 @@ class ConversationAgent:
         assessment: TurnAssessment,
     ) -> dict[str, Any]:
         """Return TurnAssessment without the raw final answer."""
-        answer = assessment.answer or ""
-        return {
-            "completed": assessment.completed,
-            "failed": assessment.failed,
-            "needs_clarification": assessment.needs_clarification,
-            "answer": None,
-            "answer_digest": cls._digest_text(answer),
-            "answer_chars": len(answer),
-            "completion_reason": assessment.completion_reason,
-            "confidence": assessment.confidence,
-        }
+        from arcana.runtime._conversation_trace import minimized_turn_assessment
+
+        return minimized_turn_assessment(assessment)
 
     def _emit_context_decision_event(self, state: AgentState) -> None:
-        """Emit the CONTEXT_DECISION trace event with full structured evidence.
+        """Emit the CONTEXT_DECISION trace event with full structured evidence."""
+        from arcana.runtime._conversation_trace import emit_context_decision_event
 
-        Carries both the ContextDecision (per-message decisions + strategy)
-        and the ContextReport (token accounting). This is what powers
-        offline replay / explainability.
-        """
-        if not self.trace_writer:
-            return
-        decision = self._context_builder.last_decision
-        if decision is None:
-            return
-
-        from arcana.contracts.trace import EventType, TraceEvent
-
-        report = self._context_builder.last_report
-        metadata: dict[str, Any] = {
-            "turn": decision.turn,
-            # New structure (v0.6.0)
-            "context_decision": decision.model_dump(),
-            # Old fields (backward compat for trace show --context). These
-            # scalars live on ContextDecision, not ContextReport -- read them
-            # from the authoritative decision.
-            "explanation": decision.explanation,
-            "compressed_count": decision.compressed_count,
-            "messages_in": decision.messages_in,
-            "messages_out": decision.messages_out,
-        }
-        if report is not None:
-            metadata["context_report"] = report.model_dump()
-
-        self.trace_writer.write(TraceEvent(
-            run_id=state.run_id,
-            parent_step_id=getattr(self, "_current_turn_step_id", None),
-            event_type=EventType.CONTEXT_DECISION,
-            metadata=metadata,
-        ))
+        emit_context_decision_event(self, state)
 
     def _emit_prompt_snapshot_event(
         self,
@@ -2034,62 +1775,48 @@ class ConversationAgent:
         request: LLMRequest,
         config: ModelConfig,
     ) -> None:
-        """Emit the PROMPT_SNAPSHOT trace event when opted in.
+        """Emit the PROMPT_SNAPSHOT trace event when opted in."""
+        from arcana.runtime._conversation_trace import emit_prompt_snapshot_event
 
-        Captures the exact messages/tools/model sent to the provider so
-        a run can be offline-replayed via ``TraceReader.replay_prompt``.
-        Gated by ``RuntimeConfig.trace_include_prompt_snapshots`` because
-        prompt content may include PII / secrets and inflates trace size.
-        """
-        if not self._trace_include_prompt_snapshots:
-            return
-        if not self.trace_writer:
-            return
-
-        from arcana.contracts.trace import (
-            BudgetSnapshot,
-            EventType,
-            PromptSnapshot,
-            TraceEvent,
-        )
-
-        budget_snapshot: BudgetSnapshot | None = None
-        if self.budget_tracker is not None:
-            bt = self.budget_tracker
-            budget_snapshot = BudgetSnapshot(
-                max_tokens=bt.max_tokens,
-                max_cost_usd=bt.max_cost_usd,
-                max_time_ms=bt.max_time_ms,
-                max_iterations=bt.max_iterations,
-                tokens_used=bt.tokens_used,
-                cost_usd=bt.cost_usd,
-                time_ms=bt.elapsed_ms,
-                iterations_used=bt.iterations_used,
-            )
-
-        snapshot = PromptSnapshot(
-            turn=state.current_step,
-            model=config.model_id,
-            messages=[m.model_dump() for m in request.messages],
-            tools=list(request.tools or []),
-            response_format=request.response_format,
-            budget_snapshot=budget_snapshot,
-        )
-
-        self.trace_writer.write(TraceEvent(
-            run_id=state.run_id,
-            parent_step_id=getattr(self, "_current_turn_step_id", None),
-            event_type=EventType.PROMPT_SNAPSHOT,
-            model=config.model_id,
-            metadata={
-                "turn": state.current_step,
-                "prompt_snapshot": snapshot.model_dump(),
-            },
-        ))
+        emit_prompt_snapshot_event(self, state, request, config)
 
     # ------------------------------------------------------------------
     # Intent routing fast path
     # ------------------------------------------------------------------
+
+    def _can_use_direct_answer(self, available_tools: list[str] | None) -> bool:
+        """Return True ONLY when the call is positively verified to be plain text
+        with zero extra context, modalities, capabilities, or persistence hooks.
+
+        Constitution Principle 6 Corollary (No Silent Semantic Downgrade):
+        ``_direct_answer(goal)`` sends only the plain ``goal`` string. Rather
+        than maintaining a fragile deny-list, this predicate requires every
+        optional context/capability slot to be confirmed empty before allowing
+        the fast path.
+        """
+        skill_registry = getattr(self._context_builder, "_skill_registry", None)
+        explicit_skills = getattr(self._context_builder, "_explicit_skills", None)
+        has_skills = bool(
+            (skill_registry is not None and skill_registry.total_count > 0)
+            or explicit_skills
+        )
+
+        return (
+            self._auto_route
+            and self.intent_classifier is not None
+            and self._response_format_schema is None
+            and self._initial_user_content is None
+            and self._initial_messages is None
+            and not self._memory_context
+            and not self._has_input_handler
+            and not self._cognitive_handler.enabled
+            and not available_tools
+            and not has_skills
+            and self._on_budget_exceeded == "raise"
+            and self._state_manager is None
+            and not self._tool_calling_hint
+            and not self._tool_calling_hints
+        )
 
     async def _direct_answer(self, goal: str) -> AsyncGenerator[StreamEvent, None]:
         """Fast path: single LLM call, no tools, no loop."""
@@ -2110,6 +1837,29 @@ class ConversationAgent:
             "turn_start", TurnStartEvent(run_id=run_id, turn=1)
         )
         config = self._resolve_model_config()
+        if self.budget_tracker:
+            from arcana.context.builder import estimate_tokens
+
+            self.budget_tracker.check_budget()
+            sys_text = self.system_prompt or "You are a helpful assistant."
+            est_input_tokens = estimate_tokens(sys_text) + estimate_tokens(goal)
+            est_input_cost = TokenUsage(
+                prompt_tokens=est_input_tokens,
+                completion_tokens=0,
+                total_tokens=est_input_tokens,
+            ).cost_estimate
+            if not self.budget_tracker.can_afford(
+                estimated_tokens=0,
+                estimated_cost=est_input_cost,
+            ):
+                raise BudgetExceededError(
+                    f"Estimated direct-answer input cost (${est_input_cost:.5f}) would exceed "
+                    f"cost budget (spent so far: ${self.budget_tracker.cost_usd:.5f} / "
+                    f"limit: ${self.budget_tracker.max_cost_usd:.5f}).",
+                    budget_type="cost",
+                )
+            self.budget_tracker.consume_iteration()
+
         executor = DirectExecutor()
         from arcana.contracts.trace import TraceContext
 
@@ -2233,6 +1983,17 @@ class ConversationAgent:
                 failed=False,
             ),
         )
+
+        if (
+            self.budget_tracker
+            and self.budget_tracker.max_cost_usd is not None
+            and self.budget_tracker.cost_usd > self.budget_tracker.max_cost_usd
+        ):
+            raise BudgetExceededError(
+                f"Cost budget exceeded: spent ${self.budget_tracker.cost_usd:.5f} "
+                f"/ limit ${self.budget_tracker.max_cost_usd:.5f}.",
+                budget_type="cost",
+            )
 
         yield StreamEvent(
             event_type=StreamEventType.STEP_COMPLETE,

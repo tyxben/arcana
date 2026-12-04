@@ -18,6 +18,7 @@ class StreamAccumulator:
     thinking_parts: list[str] = field(default_factory=list)
     _tool_names: dict[str, str] = field(default_factory=dict)
     _tool_args: dict[str, list[str]] = field(default_factory=dict)
+    _tool_extra_content: dict[str, dict[str, object]] = field(default_factory=dict)
     usage: TokenUsage | None = None
     finish_reason: str = "stop"
     model: str = ""
@@ -34,6 +35,8 @@ class StreamAccumulator:
                 self._tool_names[tc_id] = chunk.tool_name
             if chunk.arguments_delta:
                 self._tool_args.setdefault(tc_id, []).append(chunk.arguments_delta)
+            if chunk.extra_content:
+                self._tool_extra_content[tc_id] = dict(chunk.extra_content)
         elif chunk.type == "thinking_delta" and chunk.thinking:
             self.thinking_parts.append(chunk.thinking)
         elif chunk.type == "usage" and chunk.usage:
@@ -65,6 +68,7 @@ class StreamAccumulator:
                 id=tc_id,
                 name=self._tool_names.get(tc_id, ""),
                 arguments="".join(self._tool_args.get(tc_id, [])),
+                extra_content=self._tool_extra_content.get(tc_id),
             )
             for tc_id in self._tool_names
         ]
