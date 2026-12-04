@@ -1235,3 +1235,283 @@ class TestEvolutionContractsNotInRuntime:
             f"self-evolution contract referenced inside runtime/: {offenders} "
             f"— a running agent must never mutate itself (Amendment 6 §1)."
         )
+
+
+# ---------------------------------------------------------------------------
+# Principle 4 Corollary & Chapter IV — thinking never overrides completion
+# ---------------------------------------------------------------------------
+
+
+class TestThinkingNeverOverridesCompletion:
+    """Thinking is a confidence signal, never a completion veto.
+
+    Constitution Chapter IV assigns completion judgment to the LLM; Principle 4
+    Corollary (Thinking as Signal, Not Contract) forbids using extended thinking
+    to constrain strategy. A reasoning model whose thinking says "I should check..."
+    and then stops naturally with an answer MUST complete in one turn instead of
+    being forced into a loop with no new input.
+    """
+
+    @pytest.mark.asyncio
+    async def test_verification_phrase_in_thinking_completes_in_one_turn(self) -> None:
+        from arcana.contracts.llm import LLMRequest, LLMResponse, ModelConfig, TokenUsage
+        from arcana.contracts.state import ExecutionStatus
+        from arcana.runtime.conversation import ConversationAgent
+
+        calls = 0
+
+        class _ThinkingGateway:
+            default_provider = "mock"
+
+            def get(self, name: str) -> object | None:
+                return None
+
+            async def generate(
+                self,
+                request: LLMRequest,
+                config: ModelConfig,
+                trace_ctx: object | None = None,
+            ) -> LLMResponse:
+                nonlocal calls
+                calls += 1
+                return LLMResponse(
+                    content="The answer is 42.",
+                    thinking="I should check whether 6 * 7 is 42. Yes, let me confirm: 42.",
+                    finish_reason="stop",
+                    usage=TokenUsage(prompt_tokens=10, completion_tokens=10, total_tokens=20),
+                    model="mock-reasoner",
+                )
+
+        agent = ConversationAgent(
+            gateway=_ThinkingGateway(),  # type: ignore[arg-type]
+            model_config=ModelConfig(provider="mock", model_id="mock-reasoner"),
+            max_turns=5,
+            auto_route=False,
+        )
+        state = await agent.run("What is 6 * 7?")
+        assert state.status == ExecutionStatus.COMPLETED
+        assert calls == 1
+        assert state.working_memory.get("answer") == "The answer is 42."
+
+
+# ---------------------------------------------------------------------------
+# Principle 6 Corollary — intent routing never silently downgrades semantics
+# ---------------------------------------------------------------------------
+
+
+class TestRoutingNeverSilentlyDowngrades:
+    """Direct-answer shortcut must never silently strip images, ask_user, or primitives."""
+
+    @pytest.mark.asyncio
+    async def test_multimodal_images_not_dropped_by_direct_answer_route(self) -> None:
+        from arcana.contracts.llm import (
+            ContentBlock,
+            ImageSource,
+            LLMRequest,
+            LLMResponse,
+            ModelConfig,
+            TokenUsage,
+        )
+        from arcana.routing.classifier import RuleBasedClassifier
+        from arcana.runtime.conversation import ConversationAgent
+
+        captured_requests: list[LLMRequest] = []
+
+        class _CapturingGateway:
+            default_provider = "mock"
+
+            def get(self, name: str) -> object | None:
+                return None
+
+            async def generate(
+                self,
+                request: LLMRequest,
+                config: ModelConfig,
+                trace_ctx: object | None = None,
+            ) -> LLMResponse:
+                captured_requests.append(request)
+                return LLMResponse(
+                    content="A cat on a mat.",
+                    finish_reason="stop",
+                    usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                    model="mock-vision",
+                )
+
+        image_blocks = [
+            ContentBlock(type="text", text="Describe this image"),
+            ContentBlock(
+                type="image",
+                image=ImageSource(type="url", url="https://example.com/cat.png"),
+            ),
+        ]
+        agent = ConversationAgent(
+            gateway=_CapturingGateway(),  # type: ignore[arg-type]
+            model_config=ModelConfig(provider="mock", model_id="mock-vision"),
+            intent_classifier=RuleBasedClassifier(),
+            auto_route=True,
+            initial_user_content=image_blocks,
+        )
+        await agent.run("Describe this image")
+
+        assert len(captured_requests) == 1
+        user_msgs = [m for m in captured_requests[0].messages if m.role.value == "user"]
+        assert user_msgs, "expected a user message"
+        assert isinstance(user_msgs[0].content, list), (
+            "direct-answer route silently stripped multimodal ContentBlocks!"
+        )
+        assert any(b.type == "image" for b in user_msgs[0].content)
+
+    @pytest.mark.asyncio
+    async def test_cognitive_primitives_and_input_handler_not_bypassed(self) -> None:
+        from arcana.contracts.llm import LLMRequest, LLMResponse, ModelConfig, TokenUsage
+        from arcana.routing.classifier import RuleBasedClassifier
+        from arcana.runtime.conversation import ConversationAgent
+
+        captured_requests: list[LLMRequest] = []
+
+        class _CapturingGateway:
+            default_provider = "mock"
+
+            def get(self, name: str) -> object | None:
+                return None
+
+            async def generate(
+                self,
+                request: LLMRequest,
+                config: ModelConfig,
+                trace_ctx: object | None = None,
+            ) -> LLMResponse:
+                captured_requests.append(request)
+                return LLMResponse(
+                    content="Done.",
+                    finish_reason="stop",
+                    usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                    model="mock",
+                )
+
+        agent = ConversationAgent(
+            gateway=_CapturingGateway(),  # type: ignore[arg-type]
+            model_config=ModelConfig(provider="mock", model_id="mock"),
+            intent_classifier=RuleBasedClassifier(),
+            auto_route=True,
+            cognitive_primitives=["pin"],
+            input_handler=lambda q: "yes",
+        )
+        # "What is Python?" matches RuleBasedClassifier's DIRECT_ANSWER regex
+        # with confidence 0.7 >= 0.6 — must still stay in loop so tools survive.
+        await agent.run("What is Python?")
+
+        assert len(captured_requests) == 1
+        tool_names = {
+            t["function"]["name"] for t in (captured_requests[0].tools or [])
+        }
+        assert ASK_USER_TOOL_NAME in tool_names
+        assert PIN_TOOL_NAME in tool_names
+
+    @pytest.mark.asyncio
+    async def test_memory_context_not_dropped_by_direct_answer_route(self) -> None:
+        from arcana.contracts.llm import LLMRequest, LLMResponse, ModelConfig, TokenUsage
+        from arcana.routing.classifier import RuleBasedClassifier
+        from arcana.runtime.conversation import ConversationAgent
+
+        captured_requests: list[LLMRequest] = []
+
+        class _CapturingGateway:
+            default_provider = "mock"
+
+            def get(self, name: str) -> object | None:
+                return None
+
+            async def generate(
+                self,
+                request: LLMRequest,
+                config: ModelConfig,
+                trace_ctx: object | None = None,
+            ) -> LLMResponse:
+                captured_requests.append(request)
+                return LLMResponse(
+                    content="Your name is Alice.",
+                    finish_reason="stop",
+                    usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                    model="mock",
+                )
+
+        agent = ConversationAgent(
+            gateway=_CapturingGateway(),  # type: ignore[arg-type]
+            model_config=ModelConfig(provider="mock", model_id="mock"),
+            intent_classifier=RuleBasedClassifier(),
+            auto_route=True,
+            memory_context="Remembered fact: the user's name is Alice.",
+        )
+        # "What is my name?" matches direct-answer regex with no tools;
+        # memory_context MUST still reach the LLM request.
+        await agent.run("What is my name?")
+
+        assert len(captured_requests) == 1
+        all_text = "\n".join(
+            m.content if isinstance(m.content, str) else str(m.content)
+            for m in captured_requests[0].messages
+        )
+        assert "Alice" in all_text, (
+            "direct-answer route silently dropped memory_context!"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Prohibition 4 — non-idempotent WRITE tools never auto-retry
+# ---------------------------------------------------------------------------
+
+
+class TestWriteToolsNeverAutoRetryWithoutIdempotency:
+    """Timeout or transport error on a non-idempotent WRITE tool must NOT retry."""
+
+    @pytest.mark.asyncio
+    async def test_write_tool_timeout_does_not_retry_without_idempotency_key(self) -> None:
+        attempts = 0
+
+        class _SlowWriteTool(ToolProvider):
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(
+                    name="charge_card",
+                    description="Charge customer card",
+                    input_schema={"type": "object", "properties": {}},
+                    side_effect=SideEffect.WRITE,
+                    max_retries=3,
+                    retry_delay_ms=1,
+                    timeout_ms=30,
+                )
+
+            async def execute(self, call: ToolCall) -> ToolResult:
+                nonlocal attempts
+                attempts += 1
+                await asyncio.sleep(0.5)
+                return ToolResult(
+                    tool_call_id=call.id, name=call.name, success=True, output="charged"
+                )
+
+        async def _approve(_call: ToolCall, _spec: ToolSpec) -> bool:
+            return True
+
+        reg = ToolRegistry()
+        reg.register(_SlowWriteTool())
+        gw = ToolGateway(registry=reg, confirmation_callback=_approve)
+
+        res = await gw.call(ToolCall(id="w1", name="charge_card", arguments={}))
+        assert res.success is False
+        assert res.error is not None
+        assert res.error.category == ToolErrorCategory.TIMEOUT
+        assert attempts == 1, f"Non-idempotent WRITE tool retried! attempts={attempts}"
+
+        # With an explicit idempotency_key, transient retry is permitted.
+        attempts = 0
+        res_idem = await gw.call(
+            ToolCall(
+                id="w2",
+                name="charge_card",
+                arguments={},
+                idempotency_key="idem-key-123",
+            )
+        )
+        assert res_idem.success is False
+        assert attempts == 4  # 1 initial + 3 retries

@@ -8,8 +8,23 @@ from arcana.contracts.eval import (
     OutcomeCriterion,
     RegressionResult,
 )
+from arcana.eval.evolution import (
+    DEFAULT_EVOLUTION_GATE_CONFIG,
+    EvolutionReview,
+    build_evidence_bundle_from_traces,
+    create_proposal,
+    evaluate_proposal,
+    render_review_markdown,
+    write_proposal_artifact,
+)
 from arcana.eval.gate import RegressionGate
 from arcana.eval.llm_judge import CriterionScore, JudgeResult, LLMJudge
+from arcana.eval.proposer import (
+    OfflineSkillProposer,
+    ProposalGenerationResult,
+    SkillImprovementDraft,
+    extract_failure_digest,
+)
 from arcana.eval.runner import EvalRunner
 
 __all__ = [
@@ -23,6 +38,18 @@ __all__ = [
     # Core
     "EvalRunner",
     "RegressionGate",
+    # Offline Evolution Pipeline (Constitution v3.7)
+    "DEFAULT_EVOLUTION_GATE_CONFIG",
+    "EvolutionReview",
+    "OfflineSkillProposer",
+    "ProposalGenerationResult",
+    "SkillImprovementDraft",
+    "build_evidence_bundle_from_traces",
+    "create_proposal",
+    "evaluate_proposal",
+    "extract_failure_digest",
+    "render_review_markdown",
+    "write_proposal_artifact",
     # LLM Judge
     "CriterionScore",
     "JudgeResult",

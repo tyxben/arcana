@@ -61,6 +61,10 @@ Tick what applies and explain anything you're unsure about — it's fine to say
   monitoring for a cognitive primitive, it only fires after the primitive was
   enabled and the LLM explicitly armed it; the surfaced content is evidence,
   not a directive or verdict.
+- [ ] **Self-evolution stays offline and authority-bounded.** Any skill, eval,
+  or automated improvement loop produces proposals backed by cited evidence,
+  sandbox verification, and rollback pointers; it never mutates running state
+  and never auto-applies changes touching authority surfaces.
 
 ## Test Plan
 

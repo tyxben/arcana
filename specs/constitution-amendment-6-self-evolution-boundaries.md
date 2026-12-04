@@ -1,13 +1,15 @@
-# Constitution Amendment 6 (CANDIDATE): Self-Evolution and Runtime Mutation Boundaries
+# Constitution Amendment 6 (RATIFIED): Self-Evolution and Runtime Mutation Boundaries
 
-**Status**: CANDIDATE — **not** accepted into the Constitution. This file records
-boundary intent only and changes nothing in `CONSTITUTION.md` until ratified.
-See "Ratification Condition".
+**Status**: RATIFIED — accepted into `CONSTITUTION.md` as **v3.7** (2026-12-02).
+All three ratification prerequisites (`contracts/evolution.py`, `SkillLifecycleState`
+integrity checks in `contracts/skill.py`, and `tests/eval/test_self_evolution_safety.py`)
+landed and passed review, alongside the structural invariant
+`TestEvolutionContractsNotInRuntime`.
 
-**Date**: 2026-06-13
+**Date**: 2026-06-13 (ratified 2026-12-02)
 
-**Would amend (on ratification)**: Principle 7, Chapter IV (Inviolable Rules),
-Chapter VI. Until ratified, the current Constitution (v3.6) stands unchanged.
+**Amended**: Principle 7, Chapter IV (Inviolable Rules), Chapter V (Contributor Compact),
+Chapter VI (Stability Commitments).
 
 ## Trigger
 
