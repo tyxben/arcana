@@ -104,6 +104,14 @@ def redact_secrets(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _is_module_installed(module: str) -> bool:
+    """Return True if ``module`` (including dotted submodules) is importable."""
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
 def collect_doctor_report(
     *,
     trace_dir: str = "./traces",
@@ -116,7 +124,7 @@ def collect_doctor_report(
         for name, env_var in _PROVIDER_ENV_VARS
     }
     extras = {
-        label: importlib.util.find_spec(module) is not None
+        label: _is_module_installed(module)
         for label, module in _OPTIONAL_EXTRAS
     }
 
