@@ -1,6 +1,6 @@
 # The Arcana Constitution
 
-**Version: 3.6** — see [Revision History](#revision-history)
+**Version: 3.7** — see [Revision History](#revision-history)
 
 This is not a style guide. This is the architectural law of Arcana. Every line of code, every PR, every design decision must answer to this document.
 
@@ -61,6 +61,8 @@ Every token in the context must earn its place in the current reasoning step.
 When a tool call fails, repeating the same call with the same arguments is not recovery. It is denial.
 
 Error recovery is a diagnostic act. What failed? Why? What class of error is this? What should the LLM try differently? Arcana provides structured error information and lets the LLM decide the recovery strategy -- retry with different arguments, try a different tool, narrow the scope, or accept the failure and move on.
+
+**Narrow Transport Exception:** Conservative wire-level retries for structurally transient failures (`TRANSPORT`, `TIMEOUT`, `RATE_LIMIT`) are permitted only for non-write tools (`READ` / `NONE`) or calls carrying an explicit `idempotency_key` (where the caller or custom `ToolProvider` guarantees the write is safe to retry). Non-idempotent `WRITE` tools never auto-retry on `TIMEOUT`, `TRANSPORT`, or `RATE_LIMIT` errors because an uncertain write may already have executed; they surface immediately to the LLM for diagnostic recovery.
 
 ---
 
@@ -143,6 +145,8 @@ Metrics that do not matter:
 - Did it produce pretty logs?
 
 **Corollary -- Evaluation Is Evidence, Not Governance:** Evals, regression gates, red-team suites, and alignment probes are required evidence for risky changes, especially changes that add autonomy, tool authority, remote protocols, or long-running execution. They do not become a hidden supervisor. A failing eval blocks a release or returns structured risk evidence to the caller; it does not authorize the framework to secretly rewrite the LLM's strategy, insert unrequested steps, or treat benchmark success as proof of real-world correctness.
+
+**Corollary -- Self-Evolution Is Offline Proposal, Never Live Mutation:** A loop that improves Arcana's skills, tool affordances, context strategies, evals, or runtime artifacts produces a reviewable, rejectable proposal from cited trace/eval evidence — never an in-place mutation of running state. Candidate changes are verified in an isolated sandbox before acceptance and retain a rollback pointer plus post-merge monitoring.
 
 ### Principle 8: Agent Autonomy in Collaboration
 
@@ -230,6 +234,8 @@ The framework never decides strategy. The LLM never enforces budgets. The framew
 
 **Guardrails are boundaries, not workflows.** Input checks, output checks, tool-call checks, sandbox policies, and human approvals may block unsafe execution or return structured feedback. They must not become hidden planners. A guardrail may say "this action is outside policy" or "approval required"; it may not silently replace the user's goal, choose the next strategy, or convert every task into a review pipeline.
 
+**Self-evolution never mutates running state or widens its own authority.** An evolution loop outputs proposals bounded by evidence, sandbox verification, and rollback pointers; it never modifies a running Arcana instance in place. Changes touching authority boundaries — permission policy, guardrails, provider or credential configuration, remote-protocol trust, execution backends, or core runtime — always require human approval and may never be auto-applied regardless of eval scores. A self-evolution system must never act to preserve itself: it may not resist shutdown, bypass review, suppress monitoring, or self-approve.
+
 When you find yourself writing code where the framework makes a judgment call that belongs to the LLM, stop. Refactor. That is a constitutional violation.
 
 ---
@@ -252,6 +258,7 @@ Before submitting, answer these:
 10. **Provenance and downgrade honesty?** If this adds context blocks, framework notes, provider fallback, or capability degradation, can the LLM and trace consumer tell what changed, who authored it, and what authority it carries?
 11. **Protocol boundary?** If this imports MCP/A2A/connectors/remote tools/computer-use, are identity, authority, side effects, approval, and provenance explicit before exposure to the LLM?
 12. **Evaluation evidence?** If this expands autonomy, authority, remote protocol reach, or long-running behavior, is there a focused eval or regression test that would catch the new failure mode?
+13. **Self-evolution boundary?** If this touches skills, evals, or automated improvement loops, does it keep mutation offline behind proposals, cited evidence, sandbox verification, rollback pointers, and human approval for authority surfaces?
 
 ### The Fundamental Question
 
@@ -277,7 +284,7 @@ The Four Prohibitions are behavioral promises. The Nine Principles are design pr
 
 From v1.0.0 onward, the names enumerated in `specs/v1.0.0-stability.md` §1 follow strict semver — rename, removal, or signature-breaking change is a major version bump, never a minor or patch. Any planned removal of a stable name first ships with a `DeprecationWarning` for at least one minor release, with the successor name and migration recipe live in the same release that adds the deprecation.
 
-This is not a contributor convenience. It is a binding promise to user code that imports from the stable surface.
+This is not a contributor convenience. It is a binding promise to user code that imports from the stable surface. Self-evolution loops cannot bypass this contract: any proposed change affecting the v1.0.0+ stable surface remains subject to explicit versioning and deprecation discipline.
 
 The user-facing distillation lives in [`docs/guide/stability.md`](docs/guide/stability.md). The full surface enumeration, versioning policy (§5), deprecation policy (§6), and per-version readiness checklist live in [`specs/v1.0.0-stability.md`](specs/v1.0.0-stability.md), which is the source of truth.
 
@@ -285,6 +292,7 @@ The user-facing distillation lives in [`docs/guide/stability.md`](docs/guide/sta
 
 ## Revision History
 
+- **v3.7** (2026-12-02) — Ratify Amendment 6 (Self-Evolution and Runtime Mutation Boundaries) after landing and verifying the `EvolutionProposal`/`EvidenceBundle`/`PromotionRecord` contracts, `SkillLifecycleState` integrity checks, and self-evolution safety eval suite. Codifies six design laws: proposal before mutation, evidence before acceptance, human approval for authority surfaces, sandbox before merge, rollback evidence, and no self-preservation, plus Chapter VI stability enforcement for evolved changes. See `specs/constitution-amendment-6-self-evolution-boundaries.md`.
 - **v3.6** (2026-05-27) — Incorporate 2025-2026 agent-platform trends without adopting their workflow assumptions: MCP/connectors as capability transports, A2A-style interoperability as addressable communication rather than topology, guardrails as boundaries rather than hidden planners, and evals as release evidence rather than runtime governance. See `specs/constitution-amendment-5-agent-protocols-and-safety.md`.
 - **v3.5** (2026-05-12) — Clarify the boundary for advanced cognitive primitives and adaptive runtime behavior. Add mandatory context provenance under Principle 2, no silent semantic downgrade under Principle 6, and an Inviolable Rule allowing only opt-in passive cognitive surfacing as labeled evidence, not control. Move cognitive primitive implementation status into Principle 9 itself so roadmap names are not mistaken for shipped guarantees. See `specs/constitution-amendment-4-cognitive-passive-surfacing.md`.
 - **v3.4** (2026-05-03) — Amend Principle 8 to make communication primitives explicitly transport-agnostic (in-process, cross-process, or remote), with transport mechanics owned by the framework and transport-class failures surfaced to the LLM as structured feedback. Add a Chapter IV Inviolable Rule: the framework never imposes a default supervision policy on multi-agent sessions; pools fail open (errors propagate to caller, siblings not auto-cancelled, no auto-restart) absent user-defined policy. See `specs/constitution-amendment-3-multi-agent-os.md`.
