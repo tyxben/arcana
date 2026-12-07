@@ -160,7 +160,9 @@ class TestErrorToolResultsNeverPruned:
             msgs.append(Message(role=MessageRole.USER, content=f"User {i}"))
             msgs.append(Message(role=MessageRole.ASSISTANT, content=f"Asst {i}"))
             error_content = f"Error: something went wrong in operation {i}. " + "z" * 500
-            msgs.append(_make_tool_message(error_content, tool_call_id=f"err_tc_{i}"))
+            err_msg = _make_tool_message(error_content, tool_call_id=f"err_tc_{i}")
+            err_msg._tool_success = False
+            msgs.append(err_msg)
         # Recent turns
         for i in range(2):
             msgs.append(Message(role=MessageRole.USER, content=f"Recent {i}"))
@@ -193,7 +195,9 @@ class TestErrorToolResultsNeverPruned:
             msgs.append(Message(role=MessageRole.USER, content=f"User {i}"))
             msgs.append(Message(role=MessageRole.ASSISTANT, content=f"Asst {i}"))
             failed_content = f"Operation failed: could not complete step {i}. " + "w" * 500
-            msgs.append(_make_tool_message(failed_content, tool_call_id=f"fail_tc_{i}"))
+            fail_msg = _make_tool_message(failed_content, tool_call_id=f"fail_tc_{i}")
+            fail_msg._tool_success = False
+            msgs.append(fail_msg)
         for i in range(2):
             msgs.append(Message(role=MessageRole.USER, content=f"Recent {i}"))
             msgs.append(Message(role=MessageRole.ASSISTANT, content=f"Recent asst {i}"))

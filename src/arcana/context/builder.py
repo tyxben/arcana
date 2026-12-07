@@ -411,10 +411,10 @@ class WorkingSetBuilder:
                 continue
 
             content = _content_text(msg.content)
-            content_lower = content.lower()
 
-            # Never prune error/failure results
-            if "error" in content_lower or "failed" in content_lower:
+            # Never prune failed tool results (structured signal from
+            # ToolResult.success, G3 — replaces brittle substring matching).
+            if msg._tool_success is False:
                 result.append(msg)
                 continue
 
@@ -430,6 +430,7 @@ class WorkingSetBuilder:
                 name=msg.name,
                 tool_call_id=msg.tool_call_id,
             )
+            pruned_msg._tool_success = msg._tool_success
             pruned_tokens = pruned_msg.token_count
             saved = max(0, original_tokens - pruned_tokens)
 

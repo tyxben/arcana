@@ -1127,8 +1127,16 @@ class ConversationAgent:
                     from arcana.contracts.trace import TraceContext as _TC
                     from arcana.runtime._conversation_checkpoint import serialize_messages
 
+                    ckpt_wm = dict(state.working_memory)
+                    if self._cognitive_handler.pin_state.entries:
+                        ckpt_wm["_arcana_pins"] = (
+                            self._cognitive_handler.pin_state.model_dump(mode="json")
+                        )
                     state = state.model_copy(
-                        update={"messages": serialize_messages(messages)}
+                        update={
+                            "messages": serialize_messages(messages),
+                            "working_memory": ckpt_wm,
+                        }
                     )
                     await self._state_manager.checkpoint(
                         state, _TC(run_id=state.run_id), reason=reason
@@ -1504,13 +1512,13 @@ class ConversationAgent:
                     content[:max_chars]
                     + f"\n[truncated: {len(result.output_str)} chars total]"
                 )
-            messages.append(
-                Message(
-                    role=MessageRole.TOOL,
-                    content=content,
-                    tool_call_id=result.tool_call_id,
-                )
+            tool_msg = Message(
+                role=MessageRole.TOOL,
+                content=content,
+                tool_call_id=result.tool_call_id,
             )
+            tool_msg._tool_success = result.success
+            messages.append(tool_msg)
 
         return messages
 

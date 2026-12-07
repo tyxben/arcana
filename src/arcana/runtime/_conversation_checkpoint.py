@@ -21,10 +21,17 @@ def serialize_messages(messages: list[Message]) -> list[dict[str, Any]]:
     """Serialize conversation messages losslessly for checkpoint persistence.
 
     Preserves ``tool_calls``, ``tool_call_id``, ``name``, ``cache_control``,
-    and multimodal ``ContentBlock`` lists so resumed runs remain valid under
-    strict OpenAI / DeepSeek / Anthropic message-ordering rules.
+    multimodal ``ContentBlock`` lists, and private metadata (``_tool_success``)
+    so resumed runs remain valid under strict provider message-ordering rules
+    and retain structured pruning signals.
     """
-    return [m.model_dump(mode="json", exclude_none=True) for m in messages]
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        d = m.model_dump(mode="json", exclude_none=True)
+        if m._tool_success is not None:
+            d["_tool_success"] = m._tool_success
+        out.append(d)
+    return out
 
 
 def restore_messages(raw_messages: list[dict[str, Any]]) -> list[Message]:
@@ -35,18 +42,22 @@ def restore_messages(raw_messages: list[dict[str, Any]]) -> list[Message]:
             restored.append(m)
             continue
         if isinstance(m, dict):
+            tool_success = m.get("_tool_success")
+            payload = {k: v for k, v in m.items() if k != "_tool_success"}
             try:
-                restored.append(Message.model_validate(m))
-                continue
+                msg = Message.model_validate(payload)
             except ValueError:
-                role_str = str(m.get("role", "user"))
-                content = m.get("content", "")
+                role_str = str(payload.get("role", "user"))
+                content = payload.get("content", "")
                 role = (
                     MessageRole(role_str)
                     if role_str in MessageRole.__members__.values()
                     else MessageRole.USER
                 )
-                restored.append(Message(role=role, content=content))
+                msg = Message(role=role, content=content)
+            if isinstance(tool_success, bool):
+                msg._tool_success = tool_success
+            restored.append(msg)
         else:
             restored.append(Message(role=MessageRole.USER, content=str(m)))
     return restored
@@ -129,15 +140,21 @@ async def pause_for_budget(
             agent, "_max_context_tokens_override", None
         )
 
+    updated_wm: dict[str, Any] = {
+        **state.working_memory,
+        "_arcana_run_config": run_config_snapshot,
+    }
+    if agent._cognitive_handler.pin_state.entries:
+        updated_wm["_arcana_pins"] = agent._cognitive_handler.pin_state.model_dump(
+            mode="json"
+        )
+
     state = state.model_copy(
         update={
             "status": ExecutionStatus.PAUSED,
             "last_error": str(exc),
             "messages": serialize_messages(messages),
-            "working_memory": {
-                **state.working_memory,
-                "_arcana_run_config": run_config_snapshot,
-            },
+            "working_memory": updated_wm,
         }
     )
     if agent._state_manager:
@@ -191,6 +208,17 @@ async def resume_conversation(
 
     agent._context_builder.set_goal(goal)
     agent._last_checkpoint_budget_ratio = 0.0
+
+    # Restore persisted PinState (G5) so content the model pinned before pause
+    # stays protected after resume rather than silently disappearing.
+    saved_pins = saved_state.working_memory.get("_arcana_pins")
+    if isinstance(saved_pins, dict):
+        from arcana.contracts.cognitive import PinState
+
+        restored_pins = PinState.model_validate(saved_pins)
+        agent._cognitive_handler.pin_state = restored_pins
+        if hasattr(agent._context_builder, "set_pin_state"):
+            agent._context_builder.set_pin_state(restored_pins)
 
     effective_max_turns = max_turns or agent.max_turns
     remaining = effective_max_turns - saved_state.current_step
