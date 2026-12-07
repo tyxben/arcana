@@ -4,6 +4,194 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+### Behavior Changes
+
+> **Important**: `v1.4.0` lands several deliberate runtime behavior improvements
+> and fixes that may visibly change token usage, resume semantics, or context
+> markers. Review each item below before upgrading.
+
+- **Model-aware `context_window` resolution with `max_context_tokens=200_000`
+  default guardrail** (`arcana._agent_factory`, `arcana.RuntimeConfig`):
+  replaced 5 hardcoded `128_000`-token window fallbacks with
+  `resolve_context_window()`: explicit override →
+  `get_model_capabilities(model_id).context_window` → `128_000` fallback,
+  capped by `RuntimeConfig.max_context_tokens` (default **`200_000`**; can be
+  overridden per run via `Runtime.run(..., max_context_tokens=...)`).
+  - *Cost impact*: Claude / o-series models now use their full 200k window
+    (compression starts around ~100k tokens instead of ~64k); DeepSeek 128k
+    models are unchanged; Gemini / GPT-4.1 / GPT-5 / Kimi models cap at 200k
+    by default to avoid surprise long-context tier billing.
+  - Set `max_context_tokens=None` to explicitly opt into the full model window
+    (emits a one-time `UserWarning` if `Budget.max_tokens` is smaller than the
+    uncapped window).
+- **`Runtime.resume()` restored 6 missing turn-loop behaviors**
+  (`arcana.runtime.conversation`, `arcana.runtime._conversation_checkpoint`):
+  `resume_conversation()` now executes through the unified `_run_turn_loop()`
+  shared with `astream()`, restoring:
+  1. Periodic, error, and budget-threshold checkpointing during resumed runs;
+  2. `turn_start` / `turn_end` lifecycle hook emission;
+  3. `TURN`-level trace persistence;
+  4. Cross-pause repeat tool-call (spin-loop) detection and `[Runtime observation]`
+     injection;
+  5. Tool failure diagnostics (`_diagnose_tool_failure` → `ErrorDiagnosis`);
+  6. `state.last_error` population when `assessment.failed` is set.
+- **`Runtime.stream()` aligned with `Runtime.run()`**
+  (`arcana.runtime_core`, `arcana.contracts.streaming`):
+  - `StreamEvent.status` is now populated on `RUN_COMPLETE` with
+    `"completed"`, `"failed"`, or `"paused"` (and `error` on failure), fixing
+    ambiguous empty `RUN_COMPLETE` events when `max_turns` is exhausted.
+  - `Runtime.stream()` now honors `on_budget_exceeded="pause"` (persisting a
+    resumable checkpoint and terminating with `RUN_COMPLETE(status="paused")`)
+    and final-answer `response_format` (populating `RUN_COMPLETE.content` with
+    validated JSON and `metadata["structured_output"]` with the validated dict).
+  - `Runtime.chat()` / `create_chat_session()` now emits a one-time
+    `UserWarning` when the parent `Runtime` is configured with
+    `on_budget_exceeded="pause"` instead of silently ignoring it.
+- **Cross-run memory (`RunMemoryStore`) stops storing `answer[:300]` as facts
+  and narrows heuristic extraction** (Memory M0, `arcana.memory.run_memory`):
+  `extract_from_run()` no longer saves raw model answers under `Result:` (which
+  previously turned hallucinations into high-priority facts), scans ONLY the
+  user `goal` with narrow name/preference triggers bounded at punctuation,
+  lowers auto-extracted importance from `0.7` to `0.5`, and stamps
+  `metadata["source"] = "user_stated"`.
+- **Tool-result pruning now uses structured `ToolResult.success`** (Memory M0,
+  `arcana.context.builder`): Phase 0 pruning checks private
+  `Message._tool_success is False` rather than scanning output text for the
+  substrings `"error"` / `"failed"`. Successful tool outputs mentioning the
+  word `"error"` are now pruned normally, while failed tool results without
+  those keywords are protected.
+- **Unified `arcana:` addressable compression markers** (Memory M1,
+  `arcana.context.builder`): compressed, tool-pruned, and LLM-summarized
+  messages now use `[arcana:compressed ...]`, `[arcana:tool-pruned ...]`, and
+  `[arcana:summary ...]` headers with turn pointers (`ref=tN`). `recall(...)`
+  hints are emitted **only** when `recall` is enabled in
+  `cognitive_primitives`.
+
+### Added
+
+- **Unified `ConversationAgent` factory & extended checkpoint snapshots**
+  (`arcana._agent_factory`): single production instantiation point for all
+  `ConversationAgent` paths (`_session.py`, `_chat_session.py`,
+  `Runtime.resume`, `Runtime.stream`), locked by AST boundary tests in
+  `tests/test_architecture_boundaries.py`. Checkpoints now persist `max_turns`,
+  `auto_route`, `skills`, `tools` (warning on resume if a previously bound
+  tool is missing), and per-run `max_context_tokens`.
+- **Architecture boundary AST guards** (`tests/test_architecture_boundaries.py`):
+  enforces zero reverse imports across `contracts/`, `runtime/`, `context/`,
+  `tool_gateway/`, `sdk.py`, and `runtime_core.py`, and guarantees single-factory
+  `ConversationAgent` construction.
+- **Addressable compression & recall references (Memory M1)**:
+  - `RecallRequest.ref` (`arcana.contracts.cognitive`): additive optional field
+    accepting `"t<N>"` and sub-turn `"t<N>#c<M>"` references with cross-field
+    validation against `turn`; `RecallResult.turn` remains `int`.
+  - `MessageDecision.ref` (`arcana.contracts.context`): additive optional field
+    aligning `CONTEXT_DECISION` trace records with `arcana:` compression markers.
+  - `Message._turn` / `_origin_index` persisted across checkpoints and used by
+    `resume_conversation()` to rebuild `CognitiveHandler._turn_log`, enabling
+    post-resume `recall` of pre-pause turns even when
+    `trace_include_prompt_snapshots=False`.
+  - LLM summary source-turn citation validation strips hallucinated `(tN)`
+    references and records stripped refs in `ContextDecision.explanation`.
+- **`AgentPool` multi-agent mechanism sink** (`arcana.multi_agent.agent_pool`,
+  `arcana.runtime_core`): added optional `permission_policy`,
+  `approval_handler`, and `bundle_id` on `AgentPool` / `Runtime.collaborate()`,
+  plus per-agent `permission_policy` and `budget` on `AgentPool.add()`.
+  `SubagentService` now delegates session & budget plumbing to `AgentPool`.
+- **`TraceEvent.agent_name: str | None`** (`arcana.contracts.trace`): additive
+  free-form agent attribution field replacing deprecated `TraceEvent.role`.
+- **`StreamEvent.status: str | None`** (`arcana.contracts.streaming`): additive
+  terminal status field for `RUN_COMPLETE`.
+- **Live 5-provider smoke test matrix** (`tests/live/test_provider_matrix.py`):
+  9-scenario release-gate suite across OpenAI, DeepSeek, Anthropic, Gemini 3,
+  and Kimi, registered under the `live` pytest marker (`pytest -m live`).
+- **Stability docs & Constitution Amendment 7 draft**:
+  synced `specs/v1.0.0-stability.md`, `specs/v2.0.0-stability.md`, and
+  `docs/guide/stability.md` to the four-tier model, and drafted
+  `specs/constitution-amendment-7-stability-tiers-and-ledger.md`.
+
+### Changed
+
+- **Broke all 6 reverse layer dependencies (PR 1.1)**: extracted
+  `estimate_tokens`/`_content_text` (`arcana.utils.tokens`),
+  `strip_code_fences` (`arcana.utils.text`), `build_content_blocks`
+  (`arcana._content`), shared config/result models (`arcana._config`), and
+  `_FunctionToolProvider` (`arcana.tool_gateway.function_tool`), keeping full
+  re-export compatibility, and removed the empty `arcana.streaming/` shell.
+- **Memory M0 CJK tokenization & pin checkpointing**:
+  - `RunMemoryStore._tokenize()` now combines Latin tokens and CJK character
+    bigrams so Chinese cross-run memory retrieval scores accurately instead of
+    always returning `0.0`.
+  - `PinState` is persisted in `working_memory["_arcana_pins"]` on checkpoints
+    and restored on `Runtime.resume()`.
+
+### Fixed
+
+- **`Runtime.resume()` dropped runtime configuration**: resumed runs now
+  restore `ContextStrategy`, `skill_registry`, `max_skills`,
+  `cognitive_primitives`, `pin_budget_fraction`, `trace_include_*`, and
+  `tool_calling_hint(s)`.
+- **`ChatSession` tool-call trace tagging inside `AgentPool`**:
+  `_resolve_tool_gateway()` now receives the pool-tagged trace writer so
+  per-session `TOOL_CALL` and permission events inherit `source_agent` and
+  `bundle_id`.
+- **`graph/LLMNode` budget & trace bypass**: `LLMNode` and
+  `Runtime.make_llm_node(budget=...)` now enforce `BudgetTracker` and forward
+  `TraceContext` to the gateway.
+- **`WorkingSetBuilder._msg_role()` on Python 3.11+ `str, Enum`**: fixed role
+  string formatting returning `"MessageRole.USER"` instead of `"user"` in L3
+  compression markers and summarizer transcripts.
+
+### Deprecated
+
+All deprecations below emit `DeprecationWarning` starting in `v1.4.0` (bare
+`import arcana` remains warning-free):
+
+- **`TraceEvent.role` / `AgentRole`** (non-`SYSTEM` values) — scheduled for
+  removal in `v2.0.0`. Use `TraceEvent.agent_name`.
+- **`arcana.graph` (`arcana.StateGraph`, `START`, `END`, `append_reducer`,
+  `GraphCheckpointer`, `Runtime.graph()`, `make_llm_node()`,
+  `make_tool_node()`)** — frozen for new features in `v1.4.0`; extracting to
+  standalone `arcana-graph` package in `v2.0.0`.
+- **`arcana.contracts.runtime.RuntimeConfig`** (legacy V1 config contract) —
+  scheduled for removal in `v2.0.0`. Use top-level `arcana.RuntimeConfig`.
+- **`MetricsHook` & `BudgetWarningHook`** (`arcana.observability.hooks`) —
+  V1-only hooks scheduled for removal in `v2.0.0`.
+- **Experimental / un-wired legacy modules** (scheduled to move out of core
+  earliest `v1.5.0` pending Amendment 7 ratification): `arcana.rag.*`,
+  `arcana.experimental.subagents.SubagentService` (graduating to
+  `AgentPool.delegate()` / `AgentPool.as_tool()` in `v1.5.0`), and legacy
+  `arcana.memory.{episodic,long_term,working,manager}` (use
+  `Runtime(memory=True)` / `RunMemoryStore`).
+
+### Migration
+
+- **`TraceEvent.role` → `TraceEvent.agent_name`**:
+  ```python
+  # Before
+  TraceEvent(run_id=run_id, event_type=EventType.LLM_CALL, role=AgentRole.PLANNER)
+  # After
+  TraceEvent(run_id=run_id, event_type=EventType.LLM_CALL, agent_name="planner")
+  ```
+- **`arcana.contracts.runtime.RuntimeConfig` → `arcana.RuntimeConfig`**:
+  ```python
+  # Before (V1 policy/reducer config)
+  from arcana.contracts.runtime import RuntimeConfig
+  # After (V2 conversation Runtime config)
+  from arcana import RuntimeConfig
+  ```
+- **`MetricsHook` → `Runtime.on(...)`**:
+  ```python
+  # Before (V1 hook)
+  hook = MetricsHook()
+  # After (V2 lifecycle observer)
+  runtime.on("llm_response", lambda ev: record_tokens(ev.get("tokens", 0)))
+  runtime.on("turn_end", lambda ev: record_turn(ev))
+  ```
+- **`arcana.StateGraph` / `Runtime.graph()`**:
+  Migrate linear pipelines to `Runtime.chain([ChainStep(...), ...])` or plain
+  Python async control flow, or adopt the standalone `arcana-graph` package
+  when released for `v2.0.0`.
+
 ## [1.3.1] - 2026-12-04
 
 ### Fixed

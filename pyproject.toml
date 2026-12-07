@@ -93,4 +93,7 @@ warn_unused_ignores = true
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
-addopts = "--ignore=tests/integration"
+addopts = "--ignore=tests/integration -m 'not live'"
+markers = [
+    "live: live provider smoke tests hitting real APIs (run with `pytest -m live`)",
+]
