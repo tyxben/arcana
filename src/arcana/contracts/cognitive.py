@@ -21,9 +21,12 @@ Contracts in this module:
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+_RECALL_REF_RE = re.compile(r"^t(\d+)(?:#c(\d+))?$")
 
 # ---------------------------------------------------------------------------
 # Recall
@@ -31,13 +34,63 @@ from pydantic import BaseModel, Field
 
 
 class RecallRequest(BaseModel):
-    """Request to recall an earlier turn.
+    """Request to recall an earlier turn (by 1-indexed ``turn`` or ``ref``).
 
     ``turn`` is 1-indexed — the first user-visible turn is ``1``.
+    ``ref`` accepts ``"t<N>"`` (turn-level) or ``"t<N>#c<M>"`` (sub-turn
+    tool-call granularity, 1-indexed). At least one of ``turn`` or ``ref``
+    must be provided; if both are given they must agree on the turn number.
     """
 
-    turn: int
+    turn: int | None = None
+    ref: str | None = None
     include: Literal["all", "assistant_only", "tool_calls"] = "all"
+
+    @model_validator(mode="after")
+    def _validate_turn_and_ref(self) -> RecallRequest:
+        if self.turn is None and self.ref is None:
+            raise ValueError("Either 'turn' or 'ref' must be provided.")
+        if self.ref is not None:
+            m = _RECALL_REF_RE.match(self.ref.strip())
+            if not m:
+                raise ValueError(
+                    f"Invalid recall ref {self.ref!r}: expected 't<N>' or 't<N>#c<M>'."
+                )
+            ref_turn = int(m.group(1))
+            if ref_turn <= 0:
+                raise ValueError(
+                    f"Invalid recall ref {self.ref!r}: turn number must be >= 1."
+                )
+            if m.group(2) is not None and int(m.group(2)) <= 0:
+                raise ValueError(
+                    f"Invalid recall ref {self.ref!r}: tool call index must be >= 1."
+                )
+            if self.turn is not None and self.turn != ref_turn:
+                raise ValueError(
+                    f"Conflicting turn={self.turn} and ref={self.ref!r} "
+                    f"(ref resolves to turn {ref_turn})."
+                )
+        return self
+
+    @property
+    def resolved_turn(self) -> int:
+        """Canonical integer turn resolved from ``turn`` or ``ref``."""
+        if self.turn is not None:
+            return self.turn
+        assert self.ref is not None
+        m = _RECALL_REF_RE.match(self.ref.strip())
+        assert m is not None
+        return int(m.group(1))
+
+    @property
+    def resolved_call_index(self) -> int | None:
+        """Optional 1-indexed sub-turn tool-call index from ``t<N>#c<M>``."""
+        if self.ref is None:
+            return None
+        m = _RECALL_REF_RE.match(self.ref.strip())
+        if m is not None and m.group(2) is not None:
+            return int(m.group(2))
+        return None
 
 
 class RecallResult(BaseModel):

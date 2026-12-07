@@ -33,6 +33,45 @@ logger = logging.getLogger(__name__)
 _LLM_COMPRESSION_THRESHOLD = 2000
 
 
+_TURN_CITE_GROUP_RE = re.compile(
+    r"([\(（])(\s*t\d+(?:\s*[,，、]\s*t\d+)*\s*)([\)）])"
+)
+_TURN_CITE_SINGLE_RE = re.compile(r"t(\d+)")
+
+
+def _validate_summary_turn_refs(
+    summary: str, valid_turns: set[int]
+) -> tuple[str, list[str]]:
+    """Strip cited turn references ``(tN)`` not present in ``valid_turns``.
+
+    Returns ``(cleaned_summary, invalid_refs)``. When ``valid_turns`` is empty
+    (e.g. messages without ``_turn`` metadata), returns ``(summary, [])`` unchanged.
+    """
+    if not valid_turns:
+        return summary, []
+
+    invalid_refs: list[str] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        open_p, inner, close_p = match.group(1), match.group(2), match.group(3)
+        nums = [int(n) for n in _TURN_CITE_SINGLE_RE.findall(inner)]
+        kept = [f"t{n}" for n in nums if n in valid_turns]
+        bad = [f"t{n}" for n in nums if n not in valid_turns]
+        if not bad:
+            return match.group(0)
+        invalid_refs.extend(bad)
+        if not kept:
+            return ""
+        return f"{open_p}{', '.join(kept)}{close_p}"
+
+    cleaned = _TURN_CITE_GROUP_RE.sub(_replace, summary)
+    if invalid_refs:
+        # Collapse any double spaces left behind after stripping a parenthetical
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        cleaned = re.sub(r"[ \t]+(\n|$)", r"\1", cleaned)
+    return cleaned, invalid_refs
+
+
 def _extract_keywords(text: str) -> set[str]:
     """Extract simple keywords from text for relevance matching."""
     words = re.findall(r"[a-zA-Z_]\w{2,}", text.lower())
@@ -68,6 +107,7 @@ class WorkingSetBuilder:
         skill_registry: SkillRegistry | None = None,
         explicit_skills: list[str] | None = None,
         max_skills: int = 3,
+        recall_enabled: bool = False,
     ) -> None:
         self._identity = identity
         self._budget = token_budget or TokenBudget()
@@ -79,7 +119,9 @@ class WorkingSetBuilder:
         self._skill_registry = skill_registry
         self._explicit_skills = list(explicit_skills or [])
         self._max_skills = max(0, max_skills)
+        self._recall_enabled = recall_enabled
         self._last_skill_selections: list[SkillSelectionRecord] = []
+        self._last_invalid_summary_refs: list[str] = []
 
         # Usage from the most recent LLM compression call, pending accounting
         # by the agent (folded into reported cost + budget). None when the
@@ -399,6 +441,15 @@ class WorkingSetBuilder:
         tokens_saved = 0
         pruning_info: dict[int, int] = {}
 
+        # Map tool_call_id -> tool name from assistant messages so pruned tool
+        # headers include `tool=<name>` even when msg.name is unset.
+        tool_name_by_call_id: dict[str, str] = {}
+        for m in messages:
+            if m.tool_calls:
+                for tc in m.tool_calls:
+                    if tc.id and tc.name:
+                        tool_name_by_call_id[tc.id] = tc.name
+
         for i, msg in enumerate(messages):
             # Only prune messages in the stale region
             if i >= stale_boundary:
@@ -418,11 +469,25 @@ class WorkingSetBuilder:
                 result.append(msg)
                 continue
 
-            # Prune: replace with summary placeholder
+            # Prune: replace with unified addressable arcana: placeholder (M1).
+            # Only advertise `recall(...)` when `self._recall_enabled` is True.
             original_tokens = msg.token_count
             preview = content[:max_chars]
+            ref_part = f" ref=t{msg._turn}" if msg._turn is not None else ""
+            tool_name = msg.name or (
+                tool_name_by_call_id.get(msg.tool_call_id)
+                if msg.tool_call_id
+                else None
+            )
+            tool_part = f" tool={tool_name}" if tool_name else ""
+            recall_part = (
+                f' · recall(turn={msg._turn}, include="tool_calls")'
+                if (self._recall_enabled and msg._turn is not None)
+                else ""
+            )
             pruned_content = (
-                f"[tool result pruned, was ~{original_tokens} tokens]\n{preview}"
+                f"[arcana:tool-pruned{ref_part}{tool_part} "
+                f"was≈{original_tokens}tok{recall_part}]\n{preview}"
             )
             pruned_msg = Message(
                 role=msg.role,
@@ -431,6 +496,8 @@ class WorkingSetBuilder:
                 tool_call_id=msg.tool_call_id,
             )
             pruned_msg._tool_success = msg._tool_success
+            pruned_msg._turn = msg._turn
+            pruned_msg._origin_index = msg._origin_index
             pruned_tokens = pruned_msg.token_count
             saved = max(0, original_tokens - pruned_tokens)
 
@@ -470,6 +537,7 @@ class WorkingSetBuilder:
         out: list[MessageDecision] = []
         for i, msg in enumerate(messages):
             role = msg.role if isinstance(msg.role, str) else msg.role.value
+            msg_ref = f"t{msg._turn}" if msg._turn is not None else None
             # token_count_before: original pre-pruning value if Phase 0 pruned it
             before = phase0_info.get(i, msg.token_count)
             entry = per_index.get(i)
@@ -481,6 +549,7 @@ class WorkingSetBuilder:
                         role=role,
                         outcome="compressed",
                         reason="stale_tool_result",
+                        ref=msg_ref,
                         token_count_before=before,
                         token_count_after=msg.token_count,
                     ))
@@ -492,6 +561,7 @@ class WorkingSetBuilder:
                         role=role,
                         outcome=default_outcome,  # type: ignore[arg-type]
                         reason=default_reason,
+                        ref=msg_ref,
                         token_count_before=msg.token_count,
                         token_count_after=after,
                     ))
@@ -515,6 +585,7 @@ class WorkingSetBuilder:
                     token_count_before=before,
                     token_count_after=after_int,
                     reason=reason,
+                    ref=msg_ref,
                 ))
         return out
 
@@ -845,7 +916,7 @@ class WorkingSetBuilder:
 
     @staticmethod
     def _msg_role(msg: Message) -> str:
-        return msg.role if isinstance(msg.role, str) else msg.role.value
+        return msg.role.value if isinstance(msg.role, MessageRole) else str(msg.role)
 
     @classmethod
     def _align_tail_start(
@@ -884,21 +955,40 @@ class WorkingSetBuilder:
         return groups
 
     @classmethod
-    def _apply_fidelity(cls, msg: Message, level: int) -> Message:
+    def _apply_fidelity(
+        cls,
+        msg: Message,
+        level: int,
+        *,
+        recall_enabled: bool = False,
+    ) -> Message:
         """Build a compressed copy of ``msg`` at fidelity level L0..L3.
 
         L0/L1/L2 preserve ``role``, ``tool_calls``, ``tool_call_id``, and ``name``
         so OpenAI/DeepSeek/Anthropic wire pairing stays valid. L3 converts the
         message (always together with its entire atomic tool group) into a plain
         user summary tag without tool metadata.
+
+        All compression headers use the unified ``[arcana:compressed ...]`` format
+        (M1) and ONLY mention ``recall(...)`` when ``recall_enabled=True``.
         """
         if level == 0:
             new_msg = msg.model_copy()
             new_msg._fidelity = 0
+            new_msg._tool_success = msg._tool_success
+            new_msg._turn = msg._turn
+            new_msg._origin_index = msg._origin_index
             return new_msg
 
         content = _content_text(msg.content)
         role_str = cls._msg_role(msg)
+        was_tok = msg.token_count
+        ref_part = f" ref=t{msg._turn}" if msg._turn is not None else ""
+        recall_part = (
+            f" · recall(turn={msg._turn})"
+            if (recall_enabled and msg._turn is not None)
+            else ""
+        )
 
         if level == 1:
             if msg.content is None and msg.tool_calls:
@@ -908,6 +998,9 @@ class WorkingSetBuilder:
             new_msg = msg.model_copy(update={"content": new_content})
             new_msg._cached_tokens = None
             new_msg._fidelity = 1
+            new_msg._tool_success = msg._tool_success
+            new_msg._turn = msg._turn
+            new_msg._origin_index = msg._origin_index
             return new_msg
 
         if level == 2:
@@ -915,15 +1008,29 @@ class WorkingSetBuilder:
                 new_content = None
             else:
                 trunc = content[:80] + "..." if len(content) > 80 else content
-                new_content = f"[compressed] {trunc}"
+                new_content = (
+                    f"[arcana:compressed{ref_part} level=L2 "
+                    f"was≈{was_tok}tok{recall_part}] {trunc}"
+                )
             new_msg = msg.model_copy(update={"content": new_content})
             new_msg._cached_tokens = None
             new_msg._fidelity = 2
+            new_msg._tool_success = msg._tool_success
+            new_msg._turn = msg._turn
+            new_msg._origin_index = msg._origin_index
             return new_msg
 
         # L3: tag only (caller guarantees entire tool group moves to L3 atomically)
-        new_msg = Message(role=MessageRole.USER, content=f"[{role_str}] (earlier message)")
+        new_msg = Message(
+            role=MessageRole.USER,
+            content=(
+                f"[arcana:compressed{ref_part} level=L3 role={role_str} "
+                f"was≈{was_tok}tok{recall_part}]"
+            ),
+        )
         new_msg._fidelity = 3
+        new_msg._turn = msg._turn
+        new_msg._origin_index = msg._origin_index
         return new_msg
 
     def _compress_with_relevance(
@@ -1028,7 +1135,12 @@ class WorkingSetBuilder:
             g_orig_indices = [middle_orig_indices[idx] for idx in g_indices]
             g_orig_msgs = [middle[idx] for idx in g_indices]
             g_msg_scores = [per_msg_scores[idx] for idx in g_indices]
-            g_fidelity_msgs = [self._apply_fidelity(m, init_level) for m in g_orig_msgs]
+            g_fidelity_msgs = [
+                self._apply_fidelity(
+                    m, init_level, recall_enabled=self._recall_enabled
+                )
+                for m in g_orig_msgs
+            ]
             fidelity_counts[f"L{init_level}"] += len(g_fidelity_msgs)
             active_groups.append(
                 {
@@ -1079,7 +1191,9 @@ class WorkingSetBuilder:
                 next_level = grp["level"] + 1
                 grp["level"] = next_level
                 grp["fidelity_msgs"] = [
-                    self._apply_fidelity(orig_m, next_level)
+                    self._apply_fidelity(
+                        orig_m, next_level, recall_enabled=self._recall_enabled
+                    )
                     for orig_m in grp["orig_msgs"]
                 ]
 
@@ -1482,6 +1596,11 @@ class WorkingSetBuilder:
                 for i in range(tail_start_idx, len(messages)):
                     per_index_llm[i] = {"outcome": "kept", "reason": "tail_preserve_tail"}
 
+                invalid_note = (
+                    f"; stripped invalid turn refs: {', '.join(self._last_invalid_summary_refs)}"
+                    if self._last_invalid_summary_refs
+                    else ""
+                )
                 self.last_decision = ContextDecision(
                     turn=turn,
                     strategy="llm_summarize",
@@ -1502,9 +1621,11 @@ class WorkingSetBuilder:
                     ),
                     explanation=(
                         f"{len(middle)} messages LLM-compressed ({ratio:.1f}x), "
-                        f"budget {used_tokens}/{budget} tokens ({used_tokens * 100 // budget}% full)"
+                        f"budget {used_tokens}/{budget} tokens "
+                        f"({used_tokens * 100 // budget}% full){invalid_note}"
                         if budget > 0
-                        else f"{len(middle)} messages LLM-compressed ({ratio:.1f}x), budget exhausted"
+                        else f"{len(middle)} messages LLM-compressed ({ratio:.1f}x), "
+                        f"budget exhausted{invalid_note}"
                     ),
                 )
                 return result
@@ -1547,15 +1668,20 @@ class WorkingSetBuilder:
         """
         assert self._gateway is not None  # Caller must check
 
-        # Build conversation text for the summarizer
+        # Build conversation text for the summarizer, tagging source turns when known.
+        valid_turns: set[int] = set()
         conversation_lines: list[str] = []
         for msg in messages:
-            role = msg.role if isinstance(msg.role, str) else msg.role.value
+            role = self._msg_role(msg)
             content = _content_text(msg.content)
             # Truncate very long individual messages to avoid blowing up the summarizer input
             if len(content) > 1000:
                 content = content[:1000] + "..."
-            conversation_lines.append(f"[{role}] {content}")
+            if msg._turn is not None:
+                valid_turns.add(msg._turn)
+                conversation_lines.append(f"[t{msg._turn} {role}] {content}")
+            else:
+                conversation_lines.append(f"[{role}] {content}")
         conversation_text = "\n".join(conversation_lines)
 
         # Estimate max_tokens for the summary response (~4 chars per token)
@@ -1565,12 +1691,20 @@ class WorkingSetBuilder:
         if self._goal:
             goal_instruction = f"\nThe user's current goal is: {self._goal}\nPreserve details relevant to this goal."
 
+        cite_instruction = (
+            " Cite the source turn after each bullet in parentheses (e.g. '(t3)'), "
+            "using only turn numbers present in the excerpt."
+            if valid_turns
+            else ""
+        )
+
         from arcana.contracts.llm import LLMRequest
 
         prompt = (
             "Summarize the following conversation excerpt concisely. "
             "Keep key facts, decisions, tool results, and errors. "
-            "Drop filler and repetition. "
+            "Drop filler and repetition."
+            f"{cite_instruction} "
             f"Use at most {max_summary_tokens * 4} characters."
             f"{goal_instruction}\n\n"
             f"---\n{conversation_text}\n---"
@@ -1660,11 +1794,38 @@ class WorkingSetBuilder:
         self._last_compression_usage = response.usage
         summary = response.content or ""
 
+        # Validate cited turn numbers against actual turns present in the
+        # summarized slice; strip fabricated refs and record them for audit.
+        summary, invalid_refs = _validate_summary_turn_refs(summary, valid_turns)
+        self._last_invalid_summary_refs = invalid_refs
+        if invalid_refs:
+            logger.warning(
+                "LLM summary cited nonexistent turns %s (valid turns: %s); stripped",
+                invalid_refs,
+                sorted(valid_turns),
+            )
+
         # Truncate if it somehow exceeds budget
         while estimate_tokens(summary) > budget_tokens and len(summary) > 10:
             summary = summary[: int(len(summary) * 0.8)]
 
-        return f"[Earlier conversation — LLM summary]\n{summary}"
+        if valid_turns:
+            t_min, t_max = min(valid_turns), max(valid_turns)
+            turns_part = (
+                f" turns={t_min}-{t_max}" if t_min != t_max else f" turns={t_min}"
+            )
+        else:
+            turns_part = ""
+
+        if self._recall_enabled:
+            header = (
+                f"[arcana:summary{turns_part} · source turns cited; "
+                "recall(turn=N) retrieves verbatim]"
+            )
+        else:
+            header = f"[arcana:summary{turns_part} · source turns cited]"
+
+        return f"{header}\n{summary}"
 
     def _relevance_score(self, msg: Message) -> float:
         """Score a message's relevance to the current goal.

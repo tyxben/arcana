@@ -182,6 +182,12 @@ def build_conversation_agent(
         warned_keys=warned_window_keys,
     )
 
+    cognitive_primitives = (
+        list(run_opts.cognitive_primitives)
+        if run_opts.cognitive_primitives is not None
+        else list(runtime_config.cognitive_primitives)
+    )
+
     context_builder = WorkingSetBuilder(
         identity=resolved_system,
         token_budget=TokenBudget(total_window=context_window),
@@ -191,6 +197,7 @@ def build_conversation_agent(
         skill_registry=skill_registry,
         explicit_skills=run_opts.explicit_skills,
         max_skills=runtime_config.max_skills,
+        recall_enabled="recall" in cognitive_primitives,
     )
 
     trace_prompt_snapshots = (
@@ -202,11 +209,6 @@ def build_conversation_agent(
         trace_opts.include_turn_content
         if trace_opts.include_turn_content is not None
         else runtime_config.trace_include_turn_content
-    )
-    cognitive_primitives = (
-        list(run_opts.cognitive_primitives)
-        if run_opts.cognitive_primitives is not None
-        else list(runtime_config.cognitive_primitives)
     )
     pin_budget_fraction = (
         run_opts.pin_budget_fraction

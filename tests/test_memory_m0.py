@@ -163,9 +163,9 @@ def test_g3_pruning_uses_structured_tool_success_not_substrings() -> None:
     by_id = {m.tool_call_id: m for m in curated if m.role == MessageRole.TOOL}
 
     # Successful tool mentioning "error" MUST be pruned
-    assert "[tool result pruned" in str(by_id["ok_err_text"].content)
+    assert "[arcana:tool-pruned" in str(by_id["ok_err_text"].content)
     # Failed tool WITHOUT "error"/"failed" MUST NOT be pruned
-    assert "[tool result pruned" not in str(by_id["fail_no_word"].content)
+    assert "[arcana:tool-pruned" not in str(by_id["fail_no_word"].content)
     assert "HTTP 503 Service Unavailable" in str(by_id["fail_no_word"].content)
 
 

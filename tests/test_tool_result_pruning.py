@@ -69,7 +69,7 @@ class TestRecentToolResultsNotPruned:
         ]
         for m in recent_tools:
             content = _content_text(m.content)
-            assert "[tool result pruned" not in content
+            assert "[arcana:tool-pruned" not in content
 
     def test_all_messages_recent_no_pruning(self):
         """When all messages are within the staleness window, nothing is pruned."""
@@ -90,7 +90,7 @@ class TestRecentToolResultsNotPruned:
         assert len(result) == len(msgs)  # No messages changed count
         for m in result:
             content = _content_text(m.content)
-            assert "[tool result pruned" not in content
+            assert "[arcana:tool-pruned" not in content
 
 
 class TestOldToolResultsPruned:
@@ -117,9 +117,9 @@ class TestOldToolResultsPruned:
         assert len(old_tools) == 6
         for m in old_tools:
             content = _content_text(m.content)
-            assert "[tool result pruned" in content
+            assert "[arcana:tool-pruned" in content
             # Should contain token count info
-            assert "tokens]" in content
+            assert "tok" in content
 
     def test_pruned_message_preserves_metadata(self):
         """Pruned tool messages should preserve name and tool_call_id."""
@@ -180,7 +180,7 @@ class TestErrorToolResultsNeverPruned:
         ]
         for m in err_tools:
             content = _content_text(m.content)
-            assert "[tool result pruned" not in content
+            assert "[arcana:tool-pruned" not in content
             assert "Error:" in content
 
     def test_failed_result_not_pruned(self):
@@ -213,7 +213,7 @@ class TestErrorToolResultsNeverPruned:
         ]
         for m in fail_tools:
             content = _content_text(m.content)
-            assert "[tool result pruned" not in content
+            assert "[arcana:tool-pruned" not in content
             assert "failed" in content.lower()
 
 
@@ -404,7 +404,7 @@ class TestPhase0AsyncMethod:
         ]
         for m in old_tools:
             content = _content_text(m.content)
-            assert "[tool result pruned" in content
+            assert "[arcana:tool-pruned" in content
 
         report = builder.last_report
         assert report is not None
