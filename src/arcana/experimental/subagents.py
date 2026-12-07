@@ -169,6 +169,17 @@ class SubagentService:
                 max_time_ms=budget.max_time_ms,
                 max_iterations=budget.max_iterations,
             )
+        # Delegate shared permission/budget/trace-tagging substrate to AgentPool
+        # (v1.4 mechanism sink — prepares for v1.5 AgentPool.delegate/as_tool).
+        from arcana.multi_agent.agent_pool import AgentPool
+
+        self._pool = AgentPool(
+            runtime=runtime,
+            budget_tracker=self._service_tracker,
+            bundle_id=self._bundle_id,
+            permission_policy=permission_policy,
+            approval_handler=approval_handler,
+        )
 
     # ------------------------------------------------------------------
     # Registration
@@ -345,48 +356,26 @@ class SubagentService:
     def _build_session(
         self, cfg: _SubagentConfig, delegated_by_run_id: str | None
     ) -> ChatSession:
-        """Construct a fresh, isolated ChatSession for one ask."""
-        tracker = self._tracker_for(cfg)
-        extra_metadata: dict[str, Any] = {"bundle_id": self._bundle_id}
-        if delegated_by_run_id:
-            extra_metadata["delegated_by_run_id"] = delegated_by_run_id
-        # Per-subagent policy overrides the service-level default (narrowing);
-        # absent both, the subagent's granted tools are ungoverned.
-        policy = (
-            cfg.permission_policy
-            if cfg.permission_policy is not None
-            else self._permission_policy
+        """Construct a fresh, isolated ChatSession via AgentPool's shared substrate."""
+        extra_metadata: dict[str, Any] | None = (
+            {"delegated_by_run_id": delegated_by_run_id}
+            if delegated_by_run_id
+            else None
         )
-        return self._runtime._create_pool_session(
+        return self._pool._create_isolated_session(
             name=cfg.name,
             system=cfg.system,
             tools=cfg.tools,
             provider=cfg.provider,
             model=cfg.model,
-            budget_tracker=tracker,
+            budget=cfg.budget,
+            permission_policy=cfg.permission_policy,
             extra_trace_metadata=extra_metadata,
-            permission_policy=policy,
-            confirmation_callback=self._approval_handler,
         )
 
     def _tracker_for(self, cfg: _SubagentConfig) -> Any:
-        """Resolve the budget tracker for an ask.
-
-        A subagent with its own ``budget`` gets a *fresh* per-ask cap. Without
-        one, it accumulates against the service-level shared tracker (or, when
-        the service has no budget, ``None`` -- the session falls back to the
-        runtime's default budget policy).
-        """
-        if cfg.budget is not None:
-            from arcana.gateway.budget import BudgetTracker
-
-            return BudgetTracker(
-                max_cost_usd=cfg.budget.max_cost_usd,
-                max_tokens=cfg.budget.max_tokens,
-                max_time_ms=cfg.budget.max_time_ms,
-                max_iterations=cfg.budget.max_iterations,
-            )
-        return self._service_tracker
+        """Resolve the budget tracker for an ask (delegates to AgentPool)."""
+        return self._pool._resolve_budget_tracker(cfg.budget)
 
     @staticmethod
     def _compose_message(

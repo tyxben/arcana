@@ -1577,6 +1577,9 @@ class Runtime:
         budget: Budget | None = None,
         cognitive_primitives: list[str] | None = None,
         channel_history_limit: int | None = None,
+        bundle_id: str | None = None,
+        permission_policy: Any = None,
+        approval_handler: Any = None,
     ) -> AgentPool:
         """Create a collaboration pool for multi-agent communication.
 
@@ -1601,6 +1604,12 @@ class Runtime:
                 memory. ``0`` disables history retention. Negative values
                 raise ``ValueError``. Delivery queues are unaffected; only
                 the read-only ``channel.history`` view is bounded.
+            bundle_id: Optional trace correlation bundle id shared across all
+                pool members (auto-generated when omitted).
+            permission_policy: Optional pool-level default ``PermissionPolicy``
+                inherited (or narrowed via override) by pool agents.
+            approval_handler: Optional pool-level approval callback for ASK /
+                write tools inside pool sessions.
 
         Usage::
 
@@ -1632,6 +1641,9 @@ class Runtime:
             budget_tracker=budget_tracker,
             default_cognitive_primitives=cognitive_primitives,
             channel_history_limit=channel_history_limit,
+            bundle_id=bundle_id,
+            permission_policy=permission_policy,
+            approval_handler=approval_handler,
         )
 
     def _create_pool_session(

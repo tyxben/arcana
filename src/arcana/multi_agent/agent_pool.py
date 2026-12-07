@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 if TYPE_CHECKING:
+    from arcana._config import Budget
+    from arcana.contracts.permission import PermissionPolicy
     from arcana.gateway.budget import BudgetTracker
     from arcana.multi_agent.channel import Channel
     from arcana.multi_agent.shared_context import SharedContext
@@ -64,6 +67,9 @@ class AgentPool:
         budget_tracker: BudgetTracker | None = None,
         default_cognitive_primitives: list[str] | None = None,
         channel_history_limit: int | None = None,
+        bundle_id: str | None = None,
+        permission_policy: PermissionPolicy | None = None,
+        approval_handler: Any = None,
     ) -> None:
         from arcana.multi_agent.channel import Channel
         from arcana.multi_agent.shared_context import SharedContext
@@ -78,6 +84,81 @@ class AgentPool:
         # runtime config default" (the same behaviour as a bare
         # runtime.chat() session).
         self._default_cognitive_primitives = default_cognitive_primitives
+        # Shared correlation handle stamped onto every pool member's traces
+        # alongside ``source_agent``.
+        self._bundle_id = bundle_id or f"bundle-{uuid4().hex[:16]}"
+        # Pool-level default permission policy and approval callback; each
+        # agent may supply a narrower per-agent override.
+        self._permission_policy = permission_policy
+        self._approval_handler = approval_handler
+
+    @property
+    def bundle_id(self) -> str:
+        """Trace correlation bundle id shared across all agents in this pool."""
+        return self._bundle_id
+
+    def _resolve_budget_tracker(self, budget: Budget | None) -> Any:
+        """Return a fresh per-agent tracker when ``budget`` is set, else pool tracker."""
+        if budget is not None:
+            from arcana.gateway.budget import BudgetTracker
+
+            return BudgetTracker(
+                max_cost_usd=budget.max_cost_usd,
+                max_tokens=budget.max_tokens,
+                max_time_ms=budget.max_time_ms,
+                max_iterations=budget.max_iterations,
+            )
+        return self._budget_tracker
+
+    def _create_isolated_session(
+        self,
+        *,
+        name: str,
+        system: str,
+        tools: list[Any] | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        max_history: int | None = None,
+        budget: Budget | None = None,
+        cognitive_primitives: list[str] | None = None,
+        permission_policy: PermissionPolicy | None = None,
+        approval_handler: Any = None,
+        extra_trace_metadata: dict[str, Any] | None = None,
+    ) -> ChatSession:
+        """Create a ChatSession governed by pool/per-agent budget, policy, and trace tags.
+
+        Shared substrate used by both :meth:`add` and ``SubagentService`` so
+        authority narrowing, per-task budget caps, and ``source_agent`` /
+        ``bundle_id`` trace correlation live in one place.
+        """
+        tracker = self._resolve_budget_tracker(budget)
+        effective_policy = (
+            permission_policy
+            if permission_policy is not None
+            else self._permission_policy
+        )
+        effective_approval = (
+            approval_handler
+            if approval_handler is not None
+            else self._approval_handler
+        )
+        trace_meta: dict[str, Any] = {"bundle_id": self._bundle_id}
+        if extra_trace_metadata:
+            trace_meta.update(extra_trace_metadata)
+
+        return self._runtime._create_pool_session(
+            name=name,
+            system=system,
+            tools=tools,
+            provider=provider,
+            model=model,
+            max_history=max_history,
+            budget_tracker=tracker,
+            cognitive_primitives=cognitive_primitives,
+            extra_trace_metadata=trace_meta,
+            permission_policy=effective_policy,
+            confirmation_callback=effective_approval,
+        )
 
     def add(
         self,
@@ -89,11 +170,16 @@ class AgentPool:
         model: str | None = None,
         max_history: int | None = None,
         cognitive_primitives: list[str] | None = None,
+        budget: Budget | None = None,
+        permission_policy: PermissionPolicy | None = None,
+        approval_handler: Any = None,
+        extra_trace_metadata: dict[str, Any] | None = None,
     ) -> ChatSession:
         """Create a named agent (ChatSession) in the pool.
 
-        The agent shares the pool's budget and has access to the
-        channel and shared context through the pool.
+        The agent shares the pool's budget (unless ``budget`` gives it a
+        per-agent cap), inherits or narrows the pool's ``permission_policy``,
+        and stamps ``source_agent`` + ``bundle_id`` onto its traces.
 
         Args:
             name: Unique name within the pool. Raises ``ValueError`` if
@@ -113,6 +199,16 @@ class AgentPool:
                 opts in. Each agent gets its own ``PinState`` /
                 recall log — cognitive state is never shared across pool
                 members.
+            budget: Optional per-agent budget cap (dedicated ``BudgetTracker``).
+                When omitted, the agent shares the pool's budget tracker.
+            permission_policy: Optional per-agent permission policy override
+                (replaces — does not merge with — the pool default to allow
+                strict narrowing).
+            approval_handler: Optional per-agent approval callback for ASK /
+                write tools (overrides the pool default).
+            extra_trace_metadata: Optional extra correlation keys merged onto
+                this agent's trace metadata alongside ``source_agent`` and
+                ``bundle_id``.
         """
         if name in self._agents:
             raise ValueError(f"Agent '{name}' already exists in pool")
@@ -147,16 +243,18 @@ class AgentPool:
         # Register in channel so it can receive messages
         self._channel.register(name)
 
-        # Create ChatSession via runtime helper
-        session = self._runtime._create_pool_session(
+        session = self._create_isolated_session(
             name=name,
             system=system or "You are a helpful assistant.",
             tools=tools,
             provider=provider,
             model=model,
             max_history=max_history,
-            budget_tracker=self._budget_tracker,
+            budget=budget,
             cognitive_primitives=effective_primitives,
+            permission_policy=permission_policy,
+            approval_handler=approval_handler,
+            extra_trace_metadata=extra_trace_metadata,
         )
         self._agents[name] = session
         return session

@@ -418,7 +418,7 @@ class ChatSession:
         return assemble_agent_for_runtime(
             self._runtime,
             model_config=model_config,
-            tool_gateway=self._resolve_tool_gateway(),
+            tool_gateway=self._resolve_tool_gateway(trace_writer=trace_writer),
             budget_tracker=self._budget_tracker,
             trace_writer=trace_writer,
             run_options=RunOptions(
@@ -442,7 +442,7 @@ class ChatSession:
             return list(self._cognitive_primitives_override)
         return list(self._runtime._config.cognitive_primitives)
 
-    def _resolve_tool_gateway(self) -> Any:
+    def _resolve_tool_gateway(self, *, trace_writer: Any = None) -> Any:
         """Resolve the tool gateway for this session.
 
         Per-session tools (from pool.add) take priority; if none, falls
@@ -451,6 +451,9 @@ class ChatSession:
         they are applied to the per-session gateway so the session's tool
         calls are governed and high-authority tools gate behind approval.
         """
+        effective_tw = (
+            trace_writer if trace_writer is not None else self._runtime._trace_writer
+        )
         if self._per_session_tools is not None:
             from arcana.tool_gateway.function_tool import _FunctionToolProvider
             from arcana.tool_gateway.gateway import ToolGateway
@@ -466,7 +469,7 @@ class ChatSession:
                 registry.register(_FunctionToolProvider(spec=spec, func=func))
             return ToolGateway(
                 registry=registry,
-                trace_writer=self._runtime._trace_writer,
+                trace_writer=effective_tw,
                 guardrails=list(self._runtime._tool_guardrails),
                 permission_policy=self._permission_policy,
                 confirmation_callback=self._confirmation_callback,
