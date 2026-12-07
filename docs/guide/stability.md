@@ -8,9 +8,11 @@ The short version:
 
 | If you import from… | Then it is… |
 |---|---|
-| `arcana` (top level) | **Stable** |
-| `arcana.contracts.*` | **Stable** |
-| `arcana.runtime.*`, `arcana.gateway.*`, `arcana.tool_gateway.*`, `arcana.context.*`, `arcana.routing.*`, `arcana.eval.*`, `arcana.trace.*`, `arcana.streaming.*`, `arcana.multi_agent.*` | **Internal — no stability promise** |
+| `arcana` (top level, except deprecated graph exports) | **Stable** |
+| `arcana.contracts.*` (except deprecated V1 `contracts.runtime.RuntimeConfig` & `TraceEvent.role`) | **Stable** |
+| `arcana.StateGraph` / `START` / `END`, `arcana.graph`, `engine="adaptive"`, `arcana.contracts.runtime.RuntimeConfig`, `TraceEvent.role` / `AgentRole` | **Stable-Deprecated** (strict semver until `v2.0.0`; `DeprecationWarning` active in `v1.4.0`) |
+| `arcana.experimental.*`, `arcana.rag.*`, `Runtime(memory=...)` / `RunMemoryStore` | **Experimental** (may evolve or move out in minor releases once Amendment 7 is ratified; CHANGELOG + warning) |
+| `arcana.runtime.*`, `arcana.gateway.*`, `arcana.tool_gateway.*`, `arcana.context.*`, `arcana.routing.*`, `arcana.eval.*`, `arcana.trace.*`, `arcana.multi_agent.*`, `arcana.observability.*`, legacy `arcana.memory.{episodic,long_term,working,manager}`, `arcana.graph.*` internals | **Internal — no stability promise** |
 | Anything starting with `_` | **Internal** — period |
 
 If you are not sure, check the explicit list below or open a stability
@@ -45,9 +47,12 @@ arcana.MessageRole        # role enum (re-export)
 arcana.tool               # @arcana.tool decorator
 arcana.Tool               # tool wrapper class
 arcana.RunResult          # run() return type
-arcana.StreamEvent        # streaming event
+arcana.StreamEvent        # streaming event (includes .status in v1.4+)
 arcana.StreamEventType    # streaming event type enum
-arcana.StateGraph         # graph engine
+# Stable-Deprecated in v1.4.0 (extracting to `arcana-graph` in v2.0.0):
+arcana.StateGraph         # deprecated graph engine
+arcana.START              # deprecated graph start sentinel
+arcana.END                # deprecated graph end sentinel
 ```
 
 ### Runtime methods
@@ -97,10 +102,10 @@ bumps; new optional fields with defaults are minor bumps.
 | `arcana.contracts.turn` | `TurnFacts`, `TurnAssessment` |
 | `arcana.contracts.context` | `ContextBlock`, `ContextDecision`, `MessageDecision`, `ContextReport`, `ContextStrategy`, `ContextLayer`, `TokenBudget`, `WorkingSet`, `StepContext` |
 | `arcana.contracts.diagnosis` | `ErrorDiagnosis`, `ErrorCategory`, `ErrorLayer`, `RecoveryStrategy` |
-| `arcana.contracts.streaming` | `StreamEvent`, `StreamEventType` |
-| `arcana.contracts.runtime` | `RuntimeConfig` |
+| `arcana.contracts.streaming` | `StreamEvent` (with `.status` in v1.4+), `StreamEventType` |
+| `arcana.contracts.runtime` | `RuntimeConfig` *(Stable-Deprecated in v1.4.0 — V1 config; use top-level `arcana.RuntimeConfig`)* |
 | `arcana.contracts.cognitive` | `RecallRequest`, `RecallResult`, `PinRequest`, `PinResult`, `UnpinRequest`, `UnpinResult`, `PinEntry`, `PinState` |
-| `arcana.contracts.trace` | `TraceEvent`, `EventType`, `BudgetSnapshot`, `PromptSnapshot`, `ToolCallRecord` |
+| `arcana.contracts.trace` | `TraceEvent` (`agent_name` replaces deprecated `role` / `AgentRole`), `EventType`, `BudgetSnapshot`, `PromptSnapshot`, `ToolCallRecord` |
 
 ### Tool authoring
 
@@ -148,9 +153,38 @@ from arcana.runtime.agent import Agent                     # V1 legacy
 from arcana.gateway.openai_compat import ...               # provider plumbing
 from arcana.tool_gateway.gateway import ToolGateway        # tool plumbing
 from arcana.context.builder import WorkingSetBuilder       # context plumbing
-from arcana.streaming.accumulator import StreamAccumulator # streaming impl
-from arcana.multi_agent.channel import Channel             # collab impl
+from arcana.observability.hooks import MetricsHook           # V1 hook (deprecated in v1.4.0)
+from arcana.multi_agent.channel import Channel               # collab impl
 ```
+
+### Replacing `MetricsHook` with `Runtime.on(...)` (v1.4.0+)
+
+`MetricsHook` and `BudgetWarningHook` (`arcana.observability.hooks`) only
+implement the legacy V1 `RuntimeHook` protocol and are deprecated in `v1.4.0`
+(scheduled for removal in `v2.0.0`). On the V2 conversation runtime, attach
+lightweight event observers via `Runtime.on(...)` instead:
+
+```python
+import arcana
+
+metrics = {"turns": 0, "tokens": 0, "cost_usd": 0.0}
+
+runtime = arcana.Runtime(providers={"openai": "sk-..."})
+
+def record_llm_response(event: dict) -> None:
+    metrics["tokens"] += event.get("tokens", 0)
+    metrics["cost_usd"] += event.get("cost_usd", 0.0)
+
+def record_turn_end(event: dict) -> None:
+    metrics["turns"] += 1
+
+runtime.on("llm_response", record_llm_response)
+runtime.on("turn_end", record_turn_end)
+```
+
+For budget thresholds and automatic pausing, configure `Budget(...)` together
+with `Runtime(..., on_budget_exceeded="pause")` and checkpoint budget
+thresholds instead of `BudgetWarningHook`.
 
 If you find yourself reaching into one of these, please file an issue —
 that is a signal the public surface is missing something.

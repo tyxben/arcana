@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from arcana.contracts.trace import AgentRole, EventType, TraceEvent
+from arcana.contracts.trace import EventType, TraceEvent
 
 if TYPE_CHECKING:
     from arcana.contracts.trace import TraceContext
@@ -47,7 +47,7 @@ class NodeRunner:
                 TraceEvent(
                     run_id=run_id,
                     step_id=step_id,
-                    role=AgentRole.SYSTEM,
+                    agent_name=node_name,
                     event_type=EventType.GRAPH_NODE_START,
                     metadata={"node": node_name},
                 )
@@ -70,7 +70,7 @@ class NodeRunner:
                     TraceEvent(
                         run_id=run_id,
                         step_id=step_id,
-                        role=AgentRole.SYSTEM,
+                        agent_name=node_name,
                         event_type=EventType.ERROR,
                         metadata={"node": node_name, "phase": "execution"},
                     )
@@ -93,7 +93,7 @@ class NodeRunner:
                 TraceEvent(
                     run_id=run_id,
                     step_id=step_id,
-                    role=AgentRole.SYSTEM,
+                    agent_name=node_name,
                     event_type=EventType.GRAPH_NODE_COMPLETE,
                     metadata={
                         "node": node_name,

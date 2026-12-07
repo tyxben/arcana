@@ -1517,20 +1517,51 @@ class Runtime:
     # Graph node factories
     # ------------------------------------------------------------------
 
-    def make_llm_node(self, *, system_prompt: str | None = None) -> LLMNode:
-        """Create an LLMNode pre-wired with this Runtime's gateway and model config."""
+    def make_llm_node(
+        self,
+        *,
+        system_prompt: str | None = None,
+        budget: Budget | None = None,
+    ) -> LLMNode:
+        """Create an LLMNode pre-wired with this Runtime's gateway, budget, and trace."""
         from arcana.graph.nodes.llm_node import LLMNode
+        from arcana.utils.deprecation import emit_deprecation_warning
+
+        emit_deprecation_warning(
+            "Runtime.make_llm_node() (arcana.graph) is deprecated as of v1.4.0 "
+            "and will be split into the standalone 'arcana-graph' package in v2.0.0. "
+            "Migrate to 'arcana-graph', Runtime.chain(), or plain Python control flow."
+        )
 
         model_config = self._resolve_model_config()
+        if budget is not None:
+            from arcana.gateway.budget import BudgetTracker
+
+            tracker = BudgetTracker(
+                max_cost_usd=budget.max_cost_usd,
+                max_tokens=budget.max_tokens,
+                max_time_ms=budget.max_time_ms,
+                max_iterations=budget.max_iterations,
+            )
+        else:
+            tracker = self._create_budget_tracker()
         return LLMNode(
             self._gateway,
             model_config=model_config,
             system_prompt=system_prompt,
+            budget_tracker=tracker,
         )
 
     def make_tool_node(self) -> ToolNode:
         """Create a ToolNode pre-wired with this Runtime's tool gateway."""
         from arcana.graph.nodes.tool_node import ToolNode
+        from arcana.utils.deprecation import emit_deprecation_warning
+
+        emit_deprecation_warning(
+            "Runtime.make_tool_node() (arcana.graph) is deprecated as of v1.4.0 "
+            "and will be split into the standalone 'arcana-graph' package in v2.0.0. "
+            "Migrate to 'arcana-graph', Runtime.chain(), or plain Python control flow."
+        )
 
         if self._tool_gateway is None:
             raise ValueError(
@@ -1564,6 +1595,13 @@ class Runtime:
             result = await app.ainvoke(initial_state)
         """
         from arcana.graph.state_graph import StateGraph
+        from arcana.utils.deprecation import emit_deprecation_warning
+
+        emit_deprecation_warning(
+            "Runtime.graph() (arcana.graph / StateGraph) is deprecated as of v1.4.0 "
+            "and will be split into the standalone 'arcana-graph' package in v2.0.0. "
+            "Migrate to 'arcana-graph', Runtime.chain(), or plain Python control flow."
+        )
 
         return StateGraph(state_schema=state_schema)
 

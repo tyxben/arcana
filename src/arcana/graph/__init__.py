@@ -16,6 +16,8 @@ For most tasks, ``runtime.run(goal)`` is the right entry point.
 See ``examples/12_graph_orchestration.py`` for Graph usage.
 """
 
+import warnings
+
 # ── User-facing API ─────────────────────────────────────────────
 from arcana.graph.checkpointer import GraphCheckpointer
 from arcana.graph.compiled_graph import CompiledGraph
@@ -37,6 +39,15 @@ from arcana.graph.reducers import (
     replace_reducer,
 )
 from arcana.graph.state_graph import GraphValidationError, StateGraph
+
+warnings.warn(
+    "arcana.graph is deprecated as of v1.4.0 (frozen for new features) and will be "
+    "extracted to the standalone 'arcana-graph' package in v2.0.0. "
+    "Migrate to 'arcana-graph', Runtime.chain(), or plain Python control flow. "
+    "See CHANGELOG.md for migration recipes.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 __all__ = [
     # Builder

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,13 @@ class WorkingMemoryStore:
     """
 
     def __init__(self, backend: StorageBackend, config: MemoryConfig) -> None:
+        warnings.warn(
+            "WorkingMemoryStore (arcana.memory.working) is internal/deprecated as of "
+            "v1.4.0 and scheduled for removal (earliest v1.5.0 following Amendment 7). "
+            "Use Runtime(memory=True) / RunMemoryStore for cross-run memory.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.backend = backend
         self.config = config
 

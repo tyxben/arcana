@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import typing
+import warnings
 from collections.abc import Callable
 from typing import Any, get_args, get_origin, get_type_hints
 
@@ -16,6 +17,12 @@ def replace_reducer(old: Any, new: Any) -> Any:
 
 def append_reducer(old: Any, new: Any) -> Any:
     """Append new value(s) to a list."""
+    warnings.warn(
+        "arcana.graph.append_reducer is deprecated as of v1.4.0 and will be "
+        "extracted to 'arcana-graph' in v2.0.0.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     old_list = old if isinstance(old, list) else ([] if old is None else [old])
     if isinstance(new, list):
         return old_list + new

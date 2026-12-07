@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class StopReason(str, Enum):
@@ -243,6 +243,9 @@ class TraceEvent(BaseModel):
 
     # Classification
     role: AgentRole = AgentRole.SYSTEM
+    # Free-form agent attribution (v1.4.0 additive replacement for AgentRole,
+    # which is scheduled for removal in v2.0.0; see specs/v2.0.0-stability.md §3.1).
+    agent_name: str | None = None
     event_type: EventType
 
     # State digests (Canonical JSON SHA-256 truncated to 16 chars)
@@ -271,3 +274,20 @@ class TraceEvent(BaseModel):
     model_config = ConfigDict(
         json_encoders={datetime: lambda v: v.isoformat()}
     )
+
+    @model_validator(mode="after")
+    def _warn_deprecated_non_system_role(self) -> TraceEvent:
+        """Emit DeprecationWarning when a non-SYSTEM AgentRole is explicitly used.
+
+        Internal framework code uses the default ``AgentRole.SYSTEM`` (or
+        ``agent_name``) so users never see warnings triggered by Arcana itself.
+        """
+        if self.role != AgentRole.SYSTEM:
+            from arcana.utils.deprecation import emit_deprecation_warning
+
+            emit_deprecation_warning(
+                f"TraceEvent.role={self.role.value!r} (AgentRole) is deprecated as of "
+                "v1.4.0 and scheduled for removal in v2.0.0. Use TraceEvent.agent_name "
+                "for free-form agent attribution instead."
+            )
+        return self

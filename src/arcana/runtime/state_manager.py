@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from arcana.contracts.state import AgentState, ExecutionStatus, StateSnapshot
-from arcana.contracts.trace import AgentRole, EventType, TraceEvent
+from arcana.contracts.trace import EventType, TraceEvent
 from arcana.runtime.exceptions import HashVerificationError, StateTransitionError
 from arcana.utils.hashing import canonical_hash, verify_hash
 
@@ -144,7 +144,7 @@ class StateManager:
                 run_id=state.run_id,
                 task_id=state.task_id,
                 step_id=snapshot.step_id,
-                role=AgentRole.SYSTEM,
+                agent_name="state_manager",
                 event_type=EventType.CHECKPOINT,
                 state_after_hash=state_hash,
                 metadata={"checkpoint_reason": reason},

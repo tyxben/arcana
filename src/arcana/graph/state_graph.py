@@ -41,6 +41,13 @@ class StateGraph:
     """
 
     def __init__(self, state_schema: type[BaseModel] | None = None) -> None:
+        from arcana.utils.deprecation import emit_deprecation_warning
+
+        emit_deprecation_warning(
+            "StateGraph (arcana.graph) is deprecated as of v1.4.0 and will be "
+            "split into the standalone 'arcana-graph' package in v2.0.0. "
+            "Migrate to 'arcana-graph', Runtime.chain(), or plain Python control flow."
+        )
         self._state_schema = state_schema
         self._nodes: dict[str, GraphNodeSpec] = {}
         self._node_fns: dict[str, Callable[..., Any]] = {}
