@@ -100,6 +100,8 @@ class Message(BaseModel):
     _cached_tokens: int | None = PrivateAttr(default=None)
     # Fidelity level tracking for compression (private, not serialized)
     _fidelity: int | None = PrivateAttr(default=None)
+    # Structured tool-execution success signal from ToolResult.success (G3, private)
+    _tool_success: bool | None = PrivateAttr(default=None)
 
     @property
     def token_count(self) -> int:

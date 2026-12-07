@@ -123,29 +123,30 @@ class RunMemoryStore:
         answer: str,
         run_id: str = "",
     ) -> None:
-        """Extract and store facts from a completed run."""
+        """Extract and store user-stated facts from a completed run.
+
+        Never stores raw model answers as facts (G8): unverified assistant
+        output must not be recycled as ground truth in future runs.
+        """
+        _ = answer  # Explicitly ignored: only user-authored goal is mined.
         if goal:
             self.store(
                 f"User asked: {goal}",
                 run_id=run_id,
                 importance=0.4,
                 tags=["goal"],
+                source="user_stated",
             )
-        if answer:
-            summary = answer[:300] if len(answer) > 300 else answer
-            # Strip [DONE] markers
-            summary = summary.replace("[DONE]", "").replace("[done]", "").strip()
-            if summary:
-                self.store(
-                    f"Result: {summary}",
-                    run_id=run_id,
-                    importance=0.5,
-                    tags=["answer"],
-                )
 
-        # Try to extract key facts (simple heuristic)
-        for fact in self._extract_key_facts(goal, answer):
-            self.store(fact, run_id=run_id, importance=0.7, tags=["extracted"])
+        # Narrow heuristic extraction from user goal only (M0).
+        for fact in self._extract_key_facts(goal):
+            self.store(
+                fact,
+                run_id=run_id,
+                importance=0.5,
+                tags=["extracted"],
+                source="user_stated",
+            )
 
     # ------------------------------------------------------------------
     # Retrieve
@@ -301,28 +302,74 @@ class RunMemoryStore:
 
     @staticmethod
     def _tokenize(text: str) -> list[str]:
-        """Simple word tokenization, lowercase, skip short words."""
-        words = re.findall(r"\w+", text.lower())
-        return [w for w in words if len(w) > 2]
+        """Tokenize mixed Latin/alphanumeric and CJK text (G7).
+
+        - Latin/alphanumeric words are lowercased and filtered to len > 2.
+        - Contiguous CJK runs are split into character bigrams (or kept as a
+          single character when length is 1) so Chinese queries match without
+          requiring spaces or third-party segmenters.
+        """
+        tokens: list[str] = []
+        lowered = text.lower()
+        for word in re.findall(r"[a-z0-9_]+", lowered):
+            if len(word) > 2:
+                tokens.append(word)
+        for run in re.findall(r"[\u4e00-\u9fff]+", lowered):
+            if len(run) == 1:
+                tokens.append(run)
+            else:
+                for i in range(len(run) - 1):
+                    tokens.append(run[i : i + 2])
+        return tokens
 
     @staticmethod
-    def _extract_key_facts(goal: str, answer: str) -> list[str]:
-        """Extract key facts from goal + answer. Simple heuristic."""
-        facts = []
-        combined = f"{goal} {answer}".lower()
+    def _extract_key_facts(goal: str, answer: str = "") -> list[str]:
+        """Extract narrow, high-precision user-stated facts from ``goal`` only (G8).
 
-        # Pattern: "my name is X"
-        name_match = re.search(r"(?:my name is|i am|i'm|我叫|我是)\s+(\S+)", combined)
-        if name_match:
-            facts.append(f"User's name: {name_match.group(1)}")
+        Never scans ``answer`` (assistant output must not be promoted to facts),
+        drops overly broad triggers (``我是``, ``i am``, ``i'm``, ``我用``,
+        ``i use``, ``i like``, ``i work with``), stops at punctuation, and caps
+        captured length to avoid swallowing entire sentences.
+        """
+        _ = answer
+        if not goal:
+            return []
 
-        # Pattern: "I prefer/use/like X"
-        pref_match = re.search(
-            r"(?:i prefer|i use|i like|i work with|我喜欢|我用)\s+(\S+(?:\s+\S+)?)",
-            combined,
+        facts: list[str] = []
+
+        # Narrow name patterns (1-12 chars, stop at punctuation/whitespace).
+        zh_name = re.search(
+            r"(?:我叫|我的名字是)\s*([\u4e00-\u9fffa-zA-Z0-9_-]{1,12})",
+            goal,
         )
-        if pref_match:
-            facts.append(f"User preference: {pref_match.group(1)}")
+        en_name = re.search(
+            r"\bmy name is\s+([a-zA-Z][a-zA-Z0-9_-]{0,11})(?=[\s,.;:!?\n]|$)",
+            goal,
+            re.IGNORECASE,
+        )
+        if zh_name:
+            facts.append(f"User's name: {zh_name.group(1)}")
+        elif en_name:
+            facts.append(f"User's name: {en_name.group(1)}")
+
+        # Narrow preference patterns (stop at punctuation, bounded length).
+        zh_pref = re.search(
+            r"(?:我喜欢用|我习惯用|我偏好)\s*([^，。！？、；：,.;:!?\n]{1,24})",
+            goal,
+        )
+        en_pref = re.search(
+            r"\bi prefer\s+([^,.;:!?\n]{1,30})",
+            goal,
+            re.IGNORECASE,
+        )
+        if zh_pref:
+            pref_val = zh_pref.group(1).strip()
+            if pref_val:
+                facts.append(f"User preference: {pref_val}")
+        elif en_pref:
+            pref_val = en_pref.group(1).strip()
+            if pref_val:
+                facts.append(f"User preference: {pref_val}")
 
         return facts
 
