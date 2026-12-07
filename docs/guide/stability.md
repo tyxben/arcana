@@ -166,17 +166,19 @@ lightweight event observers via `Runtime.on(...)` instead:
 
 ```python
 import arcana
+from arcana.contracts.lifecycle import LLMResponseEvent, TurnEndEvent
 
-metrics = {"turns": 0, "tokens": 0, "cost_usd": 0.0}
+metrics = {"turns": 0, "llm_calls": 0, "tokens": 0, "cost_usd": 0.0}
 
 runtime = arcana.Runtime(providers={"openai": "sk-..."})
 
-def record_llm_response(event: dict) -> None:
-    metrics["tokens"] += event.get("tokens", 0)
-    metrics["cost_usd"] += event.get("cost_usd", 0.0)
+def record_llm_response(*, event: LLMResponseEvent) -> None:
+    metrics["llm_calls"] += 1
 
-def record_turn_end(event: dict) -> None:
+def record_turn_end(*, event: TurnEndEvent) -> None:
     metrics["turns"] += 1
+    metrics["tokens"] += event.turn_tokens
+    metrics["cost_usd"] += event.turn_cost_usd
 
 runtime.on("llm_response", record_llm_response)
 runtime.on("turn_end", record_turn_end)

@@ -4,6 +4,8 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-07
+
 ### Behavior Changes
 
 > **Important**: `v1.4.0` lands several deliberate runtime behavior improvements
@@ -93,10 +95,15 @@ All notable changes to Arcana will be documented in this file.
   - LLM summary source-turn citation validation strips hallucinated `(tN)`
     references and records stripped refs in `ContextDecision.explanation`.
 - **`AgentPool` multi-agent mechanism sink** (`arcana.multi_agent.agent_pool`,
-  `arcana.runtime_core`): added optional `permission_policy`,
-  `approval_handler`, and `bundle_id` on `AgentPool` / `Runtime.collaborate()`,
-  plus per-agent `permission_policy` and `budget` on `AgentPool.add()`.
-  `SubagentService` now delegates session & budget plumbing to `AgentPool`.
+  `arcana.contracts.permission`, `arcana.gateway.budget`, `arcana.runtime_core`):
+  added optional `permission_policy`, `approval_handler`, and `bundle_id` on
+  `AgentPool` / `Runtime.collaborate()`, plus per-agent `permission_policy` and
+  `budget` on `AgentPool.add()`. Per-agent policies monotonically narrow the
+  pool policy (`DENY > ASK > ALLOW`, via `CompositePermissionPolicy` /
+  `narrow_permission_policy`) and per-agent `BudgetTracker`s link to the pool
+  tracker via `parent=` so an agent can never widen pool permissions or escape
+  pool budget caps. `SubagentService` delegates session & budget plumbing to
+  `AgentPool`.
 - **`TraceEvent.agent_name: str | None`** (`arcana.contracts.trace`): additive
   free-form agent attribution field replacing deprecated `TraceEvent.role`.
 - **`StreamEvent.status: str | None`** (`arcana.contracts.streaming`): additive
@@ -117,15 +124,27 @@ All notable changes to Arcana will be documented in this file.
   (`arcana._content`), shared config/result models (`arcana._config`), and
   `_FunctionToolProvider` (`arcana.tool_gateway.function_tool`), keeping full
   re-export compatibility, and removed the empty `arcana.streaming/` shell.
-- **Memory M0 CJK tokenization & pin checkpointing**:
-  - `RunMemoryStore._tokenize()` now combines Latin tokens and CJK character
-    bigrams so Chinese cross-run memory retrieval scores accurately instead of
-    always returning `0.0`.
-  - `PinState` is persisted in `working_memory["_arcana_pins"]` on checkpoints
-    and restored on `Runtime.resume()`.
+- **Memory M0 multilingual tokenization & pin checkpointing**:
+  - `RunMemoryStore._tokenize()` now handles Latin/accented words, Cyrillic
+    (Russian), Korean Hangul (words + character bigrams for particles), Chinese
+    Hanzi, and Japanese Kanji/Hiragana/Katakana bigrams with zero third-party
+    dependencies so non-English cross-run memory retrieval scores accurately.
+  - `PinState` is persisted in `working_memory["_arcana_pins"]` on checkpoints,
+    explicitly cleared when all pins are removed (preventing unpinned items
+    from resurrecting after resume), and restored on `Runtime.resume()`.
 
 ### Fixed
 
+- **`Runtime.resume()` crash recovery & MCP auto-connect**:
+  `Runtime.resume()` now auto-connects configured MCP servers before checking
+  bound tools and accepts interrupted `RUNNING` checkpoints (e.g. periodic
+  checkpoints after a process crash) in addition to `PAUSED` checkpoints, while
+  still rejecting terminal (`COMPLETED` / `FAILED` / `CANCELLED`) states.
+- **`ChatSession` / `AgentPool` monotonic turn numbering & cross-`send()`
+  `recall`/`pin`**: turn numbering now continues monotonically across
+  `ChatSession.send()` / `stream()` calls and preserves each session's recall
+  turn log and `PinState`, preventing `recall(turn=1)` in a later `send()` from
+  returning the wrong turn's messages.
 - **`Runtime.resume()` dropped runtime configuration**: resumed runs now
   restore `ContextStrategy`, `skill_registry`, `max_skills`,
   `cognitive_primitives`, `pin_budget_fraction`, `trace_include_*`, and
@@ -183,9 +202,21 @@ All deprecations below emit `DeprecationWarning` starting in `v1.4.0` (bare
   ```python
   # Before (V1 hook)
   hook = MetricsHook()
-  # After (V2 lifecycle observer)
-  runtime.on("llm_response", lambda ev: record_tokens(ev.get("tokens", 0)))
-  runtime.on("turn_end", lambda ev: record_turn(ev))
+  # After (V2 lifecycle observer — callbacks receive typed Pydantic events via `event=`)
+  from arcana.contracts.lifecycle import LLMResponseEvent, TurnEndEvent
+
+  metrics = {"turns": 0, "llm_calls": 0, "tokens": 0, "cost_usd": 0.0}
+
+  def on_llm_response(*, event: LLMResponseEvent) -> None:
+      metrics["llm_calls"] += 1
+
+  def on_turn_end(*, event: TurnEndEvent) -> None:
+      metrics["turns"] += 1
+      metrics["tokens"] += event.turn_tokens
+      metrics["cost_usd"] += event.turn_cost_usd
+
+  runtime.on("llm_response", on_llm_response)
+  runtime.on("turn_end", on_turn_end)
   ```
 - **`arcana.StateGraph` / `Runtime.graph()`**:
   Migrate linear pipelines to `Runtime.chain([ChainStep(...), ...])` or plain

@@ -302,24 +302,48 @@ class RunMemoryStore:
 
     @staticmethod
     def _tokenize(text: str) -> list[str]:
-        """Tokenize mixed Latin/alphanumeric and CJK text (G7).
+        """Tokenize multilingual text across spaced and unspaced scripts (G7).
 
-        - Latin/alphanumeric words are lowercased and filtered to len > 2.
-        - Contiguous CJK runs are split into character bigrams (or kept as a
-          single character when length is 1) so Chinese queries match without
-          requiring spaces or third-party segmenters.
+        - Unspaced CJK / Japanese scripts (Han, Hiragana, Katakana) are split
+          into character bigrams (or kept as a single char when length is 1).
+        - Other Unicode scripts (Latin/accented, Cyrillic/Russian, Korean
+          Hangul, Greek, Arabic, digits) are split into Unicode word tokens
+          (ASCII filtered to ``len > 2``; non-ASCII kept at ``len >= 2``).
+        - Korean Hangul runs additionally emit character bigrams so
+          agglutinative particle suffixes (e.g. ``파이썬을`` vs ``파이썬``)
+          still match reliably.
         """
         tokens: list[str] = []
         lowered = text.lower()
-        for word in re.findall(r"[a-z0-9_]+", lowered):
-            if len(word) > 2:
-                tokens.append(word)
-        for run in re.findall(r"[\u4e00-\u9fff]+", lowered):
+
+        # 1. Unspaced CJK + Japanese Kana (Han, Extension A, Hiragana, Katakana)
+        for run in re.findall(
+            r"[\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+",
+            lowered,
+        ):
             if len(run) == 1:
                 tokens.append(run)
             else:
                 for i in range(len(run) - 1):
                     tokens.append(run[i : i + 2])
+
+        # 2. All other Unicode word tokens (Latin, Cyrillic, Hangul, Greek, ...)
+        for word in re.findall(
+            r"[^\W\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff]+",
+            lowered,
+        ):
+            if word.isascii():
+                if len(word) > 2:
+                    tokens.append(word)
+            elif len(word) >= 2:
+                tokens.append(word)
+
+        # 3. Korean Hangul bigrams (handles attached grammatical particles)
+        for run in re.findall(r"[\uac00-\ud7af]+", lowered):
+            if len(run) >= 2:
+                for i in range(len(run) - 1):
+                    tokens.append(run[i : i + 2])
+
         return tokens
 
     @staticmethod
