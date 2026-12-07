@@ -789,11 +789,19 @@ class Runtime:
         *,
         engine: str = "conversation",
         max_turns: int | None = None,
+        budget: Budget | None = None,
+        tools: list[Callable] | None = None,  # type: ignore[type-arg]
+        skills: list[str] | None = None,
         input_handler: Callable | None = None,  # type: ignore[type-arg]
+        confirmation_handler: Callable[..., Any] | None = None,
         system: str | None = None,
         provider: str | None = None,
         model: str | None = None,
+        temperature: float | None = None,
         auto_route: bool = True,
+        response_format: type[BaseModel] | None = None,
+        on_parse_error: Callable | None = None,  # type: ignore[type-arg]
+        on_budget_exceeded: Literal["raise", "pause"] | None = None,
         max_context_tokens: Any = _UNSET,
     ) -> AsyncGenerator[StreamEvent, None]:
         """Stream agent execution events.
@@ -803,10 +811,20 @@ class Runtime:
             async for event in runtime.stream("Analyze this"):
                 print(event.event_type, event.content)
 
-        Only the ``conversation`` engine supports streaming.
+        Only the ``conversation`` engine supports streaming. Mirrors ``run()``
+        semantics for ``on_budget_exceeded="pause"`` (emits ``RUN_COMPLETE``
+        with ``status="paused"`` and a resumable ``run_id``) and final-answer
+        ``response_format`` validation (``RUN_COMPLETE.content`` is validated
+        JSON and ``metadata["structured_output"]`` holds the parsed dict).
         """
         if engine != "conversation":
             raise ValueError("Streaming only supported with engine='conversation'")
+
+        if on_budget_exceeded is not None and on_budget_exceeded not in ("raise", "pause"):
+            raise ValueError(
+                f"on_budget_exceeded must be 'raise' or 'pause', got {on_budget_exceeded!r}"
+            )
+        effective_on_budget = on_budget_exceeded or self._on_budget_exceeded
 
         # Auto-connect MCP on first stream
         if self._mcp_configs and not self._mcp_client:
@@ -817,10 +835,15 @@ class Runtime:
         if self._memory_store and self._memory_store.fact_count > 0:
             memory_context = self._memory_store.retrieve(goal)
 
-        from arcana._agent_factory import RunOptions, assemble_agent_for_runtime
+        from arcana._agent_factory import (
+            CheckpointOptions,
+            RunOptions,
+            assemble_agent_for_runtime,
+        )
+        from arcana.contracts.streaming import StreamEventType
         from arcana.routing.classifier import RuleBasedClassifier
 
-        if provider or model:
+        if provider or model or temperature is not None:
             resolved_provider = provider or self._config.default_provider
             resolved_model = model or self._config.default_model
             if not resolved_model:
@@ -829,29 +852,74 @@ class Runtime:
                     resolved_model = p.default_model
                 else:
                     raise ValueError(f"No default model for provider '{resolved_provider}'")
-            model_config = self._build_model_config(resolved_provider, resolved_model)
+            model_config = self._build_model_config(
+                resolved_provider, resolved_model, temperature=temperature
+            )
         else:
             model_config = self._resolve_model_config()
         classifier = RuleBasedClassifier() if auto_route else None
 
+        if budget is not None:
+            from arcana.gateway.budget import BudgetTracker
+
+            budget_tracker = BudgetTracker(
+                max_cost_usd=budget.max_cost_usd,
+                max_tokens=budget.max_tokens,
+                max_time_ms=budget.max_time_ms,
+                max_iterations=budget.max_iterations,
+            )
+        else:
+            budget_tracker = self._create_budget_tracker()
+
+        state_manager: Any = None
+        if effective_on_budget == "pause":
+            from arcana.runtime.state_manager import StateManager
+
+            state_manager = StateManager(
+                trace_writer=self._trace_writer,
+                checkpoint_dir=self._config.checkpoint_dir,
+                storage=getattr(self, "_storage", None),
+            )
+
+        response_format_schema: dict[str, Any] | None = (
+            response_format.model_json_schema() if response_format is not None else None
+        )
+        tool_gateway = self._tool_gateway_for_run(
+            tools, confirmation_handler=confirmation_handler
+        )
+
         agent = assemble_agent_for_runtime(
             self,
             model_config=model_config,
-            tool_gateway=self._tool_gateway,
-            budget_tracker=self._create_budget_tracker(),
+            tool_gateway=tool_gateway,
+            budget_tracker=budget_tracker,
+            checkpoint_options=CheckpointOptions(state_manager=state_manager),
             run_options=RunOptions(
                 max_turns=max_turns or self._config.max_turns,
                 system_prompt=system,
                 auto_route=auto_route,
                 intent_classifier=classifier,
+                response_format_schema=response_format_schema,
+                on_budget_exceeded=effective_on_budget,
                 memory_context=memory_context or None,
                 input_handler=input_handler,
+                explicit_skills=skills,
                 max_context_tokens=max_context_tokens,
             ),
         )
 
         try:
             async for event in agent.astream(goal):
+                if (
+                    event.event_type == StreamEventType.RUN_COMPLETE
+                    and response_format is not None
+                    and event.status == "completed"
+                ):
+                    event = await self._validate_stream_structured_output(
+                        event,
+                        response_format=response_format,
+                        on_parse_error=on_parse_error,
+                    )
                 yield event
         finally:
             state = getattr(agent, "_state", None)
@@ -859,6 +927,59 @@ class Runtime:
                 async with self._totals_lock:
                     self._total_tokens_used += state.tokens_used
                     self._total_cost_usd += state.cost_usd
+
+    @staticmethod
+    async def _validate_stream_structured_output(
+        event: StreamEvent,
+        *,
+        response_format: type[BaseModel],
+        on_parse_error: Callable | None = None,  # type: ignore[type-arg]
+    ) -> StreamEvent:
+        """Validate ``RUN_COMPLETE.content`` against ``response_format`` (mirrors Session.run)."""
+        import json as _json
+
+        from pydantic import ValidationError as _ValidationError
+
+        raw = event.content or ""
+        clean = raw.replace("[DONE]", "").replace("[done]", "").strip()
+        parsed_model: BaseModel | None = None
+        parse_err: Exception | None = None
+
+        try:
+            parsed_json = _json.loads(strip_code_fences(clean))
+            parsed_model = response_format.model_validate(parsed_json)
+        except (_json.JSONDecodeError, _ValidationError, TypeError) as exc:
+            parse_err = exc
+
+        if parsed_model is None and on_parse_error is not None and parse_err is not None:
+            try:
+                recovered = on_parse_error(clean, parse_err)
+                if asyncio.iscoroutine(recovered):
+                    recovered = await recovered
+                if isinstance(recovered, response_format):
+                    parsed_model = recovered
+                elif isinstance(recovered, dict):
+                    parsed_model = response_format.model_validate(recovered)
+            except Exception as cb_exc:
+                parse_err = cb_exc
+
+        if parsed_model is not None:
+            return event.model_copy(
+                update={
+                    "content": parsed_model.model_dump_json(),
+                    "metadata": {
+                        **event.metadata,
+                        "structured_output": parsed_model.model_dump(mode="json"),
+                    },
+                }
+            )
+
+        return event.model_copy(
+            update={
+                "status": "failed",
+                "error": str(parse_err) if parse_err is not None else "Structured output validation failed",
+            }
+        )
 
     async def connect_mcp(self) -> list[str]:
         """Connect to configured MCP servers and register tools.
@@ -948,6 +1069,23 @@ class Runtime:
         finally:
             pass  # Session cleanup if needed
 
+    def _warn_if_chat_pause_unsupported(self) -> None:
+        """Warn once when chat() is opened on a Runtime configured with pause mode."""
+        if self._on_budget_exceeded == "pause" and not getattr(
+            self, "_warned_chat_pause", False
+        ):
+            import warnings as _warnings
+
+            self._warned_chat_pause = True
+            _warnings.warn(
+                "Runtime(on_budget_exceeded='pause') is not yet supported by "
+                "ChatSession; budget exhaustion in chat() will raise "
+                "BudgetExceededError. Use Runtime.run() or Runtime.stream() "
+                "for pause/resume.",
+                UserWarning,
+                stacklevel=3,
+            )
+
     @asynccontextmanager
     async def chat(
         self,
@@ -966,6 +1104,11 @@ class Runtime:
         is one conversation turn where the agent may use tools before
         responding.
 
+        Note:
+            ``on_budget_exceeded="pause"`` is not yet supported on ``ChatSession``;
+            opening a chat on a pause-configured Runtime emits a one-time warning
+            and raises ``BudgetExceededError`` on budget exhaustion.
+
         Args:
             confirmation_handler: Optional sync or async ``(tool_call, spec) -> bool``
                 callback approving ``side_effect="write"`` or ``ASK`` tools.
@@ -982,6 +1125,7 @@ class Runtime:
                 r = await c.send("Tell me more about X")
                 print(c.total_cost_usd)
         """
+        self._warn_if_chat_pause_unsupported()
         effective_confirm = (
             confirmation_handler
             if confirmation_handler is not None
@@ -1025,6 +1169,7 @@ class Runtime:
 
         The session has the same API as one from ``runtime.chat()``.
         """
+        self._warn_if_chat_pause_unsupported()
         effective_confirm = (
             confirmation_handler
             if confirmation_handler is not None

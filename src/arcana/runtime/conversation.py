@@ -400,9 +400,15 @@ class ConversationAgent:
         yield StreamEvent(
             event_type=StreamEventType.RUN_COMPLETE,
             run_id=run_id,
+            status=state.status.value,
             content=state.working_memory.get("answer", ""),
             tokens_used=state.tokens_used,
             cost_usd=state.cost_usd,
+            error=(
+                state.last_error
+                if state.status == ExecutionStatus.FAILED
+                else None
+            ),
         )
 
     @staticmethod
@@ -2065,5 +2071,8 @@ class ConversationAgent:
         yield StreamEvent(
             event_type=StreamEventType.RUN_COMPLETE,
             run_id=run_id,
+            status=ExecutionStatus.COMPLETED.value,
             content=answer,
+            tokens_used=tokens_used,
+            cost_usd=cost_usd,
         )

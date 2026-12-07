@@ -77,6 +77,9 @@ class StreamEvent(BaseModel):
     cost_usd: float | None = None
     budget_remaining_pct: float | None = None
 
+    # Terminal run status (RUN_COMPLETE: "completed" | "failed" | "paused")
+    status: str | None = None
+
     # Error
     error: str | None = None
     error_type: str | None = None
