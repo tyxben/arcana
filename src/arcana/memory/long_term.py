@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from datetime import UTC, datetime
 from typing import Any
 
@@ -27,6 +28,13 @@ class LongTermMemoryStore:
         embedder: Embedder,
         backend: StorageBackend,
     ) -> None:
+        warnings.warn(
+            "LongTermMemoryStore (arcana.memory.long_term) is internal/deprecated as of "
+            "v1.4.0 and scheduled for removal (earliest v1.5.0 following Amendment 7). "
+            "Use Runtime(memory=True) / RunMemoryStore for cross-run memory.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.vector_store = vector_store
         self.embedder = embedder
         self.backend = backend

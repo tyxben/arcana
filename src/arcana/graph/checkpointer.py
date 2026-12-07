@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import warnings
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -19,6 +20,12 @@ class GraphCheckpointer:
     """
 
     def __init__(self, checkpoint_dir: str | Path = "./checkpoints/graph") -> None:
+        warnings.warn(
+            "GraphCheckpointer (arcana.graph) is deprecated as of v1.4.0 and will be "
+            "extracted to 'arcana-graph' in v2.0.0.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._checkpoint_dir = Path(checkpoint_dir)
         self._checkpoint_dir.mkdir(parents=True, exist_ok=True)
 

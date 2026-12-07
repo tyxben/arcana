@@ -48,6 +48,13 @@ class MetricsHook:
     """
 
     def __init__(self) -> None:
+        from arcana.utils.deprecation import emit_deprecation_warning
+
+        emit_deprecation_warning(
+            "MetricsHook (V1 RuntimeHook protocol) is deprecated as of v1.4.0 "
+            "and scheduled for removal in v2.0.0. Migrate to V2 observer hooks "
+            "via Runtime.on('llm_response' / 'turn_end')."
+        )
         self.step_metrics: list[StepMetric] = []
         self.run_start_time: float | None = None
         self.run_end_time: float | None = None
@@ -164,6 +171,13 @@ class BudgetWarningHook:
         max_tokens: int | None = None,
         max_cost_usd: float | None = None,
     ) -> None:
+        from arcana.utils.deprecation import emit_deprecation_warning
+
+        emit_deprecation_warning(
+            "BudgetWarningHook (V1 RuntimeHook protocol) is deprecated as of "
+            "v1.4.0 and scheduled for removal in v2.0.0. Migrate to checkpoint "
+            "budget thresholds or Runtime(on_budget_exceeded='pause')."
+        )
         self._warn_at = warn_at_pct
         self._critical_at = critical_at_pct
         self._max_tokens = max_tokens

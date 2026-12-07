@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from abc import ABC, abstractmethod
 from collections import Counter
 
@@ -49,6 +50,12 @@ class BM25Reranker(Reranker):
     def __init__(
         self, k1: float = 1.5, b: float = 0.75, alpha: float = 0.7
     ) -> None:
+        warnings.warn(
+            "BM25Reranker (arcana.rag) is classified as Experimental in v1.4.0 and "
+            "scheduled to move out of core (earliest v1.5.0 following Amendment 7).",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.k1 = k1
         self.b = b
         self.alpha = alpha

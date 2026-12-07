@@ -16,7 +16,7 @@ from arcana.contracts.graph import (
     GraphExecutionState,
     GraphNodeSpec,
 )
-from arcana.contracts.trace import AgentRole, EventType, TraceContext, TraceEvent
+from arcana.contracts.trace import EventType, TraceContext, TraceEvent
 from arcana.graph.constants import END
 from arcana.graph.interrupt import Command, GraphInterrupt
 from arcana.graph.node_runner import NodeRunner
@@ -124,7 +124,7 @@ class GraphExecutor:
                     TraceEvent(
                         run_id=trace_ctx.run_id,
                         step_id=trace_ctx.new_step_id(),
-                        role=AgentRole.SYSTEM,
+                        agent_name=current,
                         event_type=EventType.GRAPH_TRANSITION,
                         metadata={"from": current, "to": next_node},
                     )
@@ -276,7 +276,7 @@ class GraphExecutor:
                 TraceEvent(
                     run_id=trace_ctx.run_id,
                     step_id=trace_ctx.new_step_id(),
-                    role=AgentRole.SYSTEM,
+                    agent_name=node_id,
                     event_type=EventType.GRAPH_INTERRUPT,
                     metadata={"node": node_id, "phase": phase},
                 )

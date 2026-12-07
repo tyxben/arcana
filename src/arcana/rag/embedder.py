@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import warnings
 from abc import ABC, abstractmethod
 
 import httpx
@@ -39,6 +40,12 @@ class OpenAIEmbedder(Embedder):
         base_url: str = "https://api.openai.com",
         model_name: str = "text-embedding-ada-002",
     ) -> None:
+        warnings.warn(
+            "OpenAIEmbedder (arcana.rag) is classified as Experimental in v1.4.0 and "
+            "scheduled to move out of core (earliest v1.5.0 following Amendment 7).",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model_name = model_name
@@ -77,6 +84,12 @@ class MockEmbedder(Embedder):
     """
 
     def __init__(self, dimensions: int = 128) -> None:
+        warnings.warn(
+            "MockEmbedder (arcana.rag) is classified as Experimental in v1.4.0 and "
+            "scheduled to move out of core (earliest v1.5.0 following Amendment 7).",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.dimensions = dimensions
 
     async def embed(self, texts: list[str]) -> list[list[float]]:

@@ -92,3 +92,13 @@ class RuntimeConfig(BaseModel):
     # Progress detection
     progress_window_size: int = 5
     similarity_threshold: float = 0.95
+
+    def model_post_init(self, __context: Any) -> None:  # noqa: ARG002
+        from arcana.utils.deprecation import emit_deprecation_warning
+
+        emit_deprecation_warning(
+            "arcana.contracts.runtime.RuntimeConfig (legacy V1 policy/reducer "
+            "config) is deprecated as of v1.4.0 and scheduled for removal in v2.0.0. "
+            "For V2 Runtime configuration, use top-level arcana.RuntimeConfig "
+            "(arcana.runtime_core.RuntimeConfig) instead."
+        )

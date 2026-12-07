@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 from arcana.contracts.rag import (
     Chunk,
     Citation,
@@ -34,6 +36,12 @@ class Retriever:
         trace_writer: TraceWriter | None = None,
         run_id: str = "rag",
     ) -> None:
+        warnings.warn(
+            "Retriever (arcana.rag) is classified as Experimental in v1.4.0 and "
+            "scheduled to move out of core (earliest v1.5.0 following Amendment 7).",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.vector_store = vector_store
         self.embedder = embedder
         self.trace_writer = trace_writer

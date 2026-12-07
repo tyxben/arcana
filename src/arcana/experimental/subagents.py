@@ -39,6 +39,7 @@ from ``arcana.experimental`` to the stable ``Runtime`` API.
 from __future__ import annotations
 
 import contextvars
+import warnings
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -148,6 +149,13 @@ class SubagentService:
         # Stable correlation id shared by every ask routed through this
         # service, stamped into trace metadata as ``bundle_id``.
         self._bundle_id = bundle_id or f"bundle-{uuid4().hex[:16]}"
+        warnings.warn(
+            "SubagentService (arcana.experimental.subagents) is Experimental as of "
+            "v1.4.0 and will graduate to AgentPool.delegate() / AgentPool.as_tool() "
+            "in v1.5.0 before removal.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         # Service-level default permission policy inherited by every subagent
         # that does not supply its own (override, not merge). Governs each
         # subagent's granted tools at its session gateway.
