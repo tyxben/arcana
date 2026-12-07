@@ -18,8 +18,9 @@ from arcana.contracts.lifecycle import RunEndStats
 from arcana.contracts.streaming import StreamEvent
 
 if TYPE_CHECKING:
+    from arcana._config import Budget
     from arcana.contracts.llm import Message
-    from arcana.runtime_core import Budget, Runtime
+    from arcana.runtime_core import Runtime
 
 
 class ChatResponse(BaseModel):
@@ -207,7 +208,7 @@ class ChatSession:
 
         # 1. Append user message to persistent history
         if images:
-            from arcana.sdk import build_content_blocks
+            from arcana._content import build_content_blocks
 
             content_blocks = build_content_blocks(message, images)
             user_message = Message(role=MessageRole.USER, content=content_blocks)
@@ -484,7 +485,7 @@ class ChatSession:
         calls are governed and high-authority tools gate behind approval.
         """
         if self._per_session_tools is not None:
-            from arcana.sdk import _FunctionToolProvider
+            from arcana.tool_gateway.function_tool import _FunctionToolProvider
             from arcana.tool_gateway.gateway import ToolGateway
             from arcana.tool_gateway.registry import ToolRegistry
 

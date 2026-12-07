@@ -20,6 +20,8 @@ from arcana.contracts.context import (
 from arcana.contracts.llm import Message, MessageRole, ModelConfig
 from arcana.contracts.skill import SkillRegistry, SkillSelectionRecord
 from arcana.contracts.state import AgentState
+from arcana.utils.tokens import _content_text as _content_text
+from arcana.utils.tokens import estimate_tokens as estimate_tokens
 
 if TYPE_CHECKING:
     from arcana.gateway.registry import ModelGatewayRegistry
@@ -29,25 +31,6 @@ logger = logging.getLogger(__name__)
 # Minimum token count in the middle section to justify an LLM compression call.
 # Below this threshold, keyword-based compression is sufficient.
 _LLM_COMPRESSION_THRESHOLD = 2000
-
-
-def _content_text(content: str | list[Any] | None) -> str:
-    """Extract plain text from Message.content (handles str, list[ContentBlock], None)."""
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    # list[ContentBlock] — join text blocks
-    return " ".join(
-        block.text for block in content if hasattr(block, "text") and block.text
-    )
-
-
-def estimate_tokens(text: str) -> int:
-    """Rough token estimation. ~4 chars per token for English, ~2 for CJK."""
-    cjk_count = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
-    other_count = len(text) - cjk_count
-    return (cjk_count // 2) + (other_count // 4) + 1
 
 
 def _extract_keywords(text: str) -> set[str]:

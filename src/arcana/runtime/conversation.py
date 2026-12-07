@@ -905,7 +905,7 @@ class ConversationAgent:
                 if self._response_format_schema is not None and turn_has_user_tools:
                     import json as _json
 
-                    from arcana.runtime_core import strip_code_fences
+                    from arcana.utils.text import strip_code_fences
 
                     required_keys = set(self._response_format_schema.get("required") or [])
                     is_valid_json = False

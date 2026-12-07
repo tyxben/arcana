@@ -105,7 +105,7 @@ class Message(BaseModel):
     def token_count(self) -> int:
         """Lazily compute and cache the token estimate for this message."""
         if self._cached_tokens is None:
-            from arcana.context.builder import _content_text, estimate_tokens
+            from arcana.utils.tokens import _content_text, estimate_tokens
 
             self._cached_tokens = estimate_tokens(_content_text(self.content))
         return self._cached_tokens
