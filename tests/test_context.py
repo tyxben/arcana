@@ -195,7 +195,7 @@ class TestConversationContext:
         assert len(result) <= len(msgs)
         # Should contain fidelity markers (compressed or tag-only messages)
         has_fidelity_marker = any(
-            "[compressed]" in (m.content or "") or "(earlier message)" in (m.content or "")
+            "[arcana:compressed" in (m.content or "")
             for m in result
         )
         assert has_fidelity_marker

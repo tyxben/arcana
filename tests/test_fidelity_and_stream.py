@@ -106,12 +106,10 @@ class TestFidelityLevelAssignment:
         msgs = self._force_compression(builder, msg_count=20, msg_length=20)
         result = builder.build_conversation_context(msgs, turn=5)
 
-        # Look for [compressed] marker in any message
-        has_compressed = any("[compressed" in (m.content or "") for m in result)
-        # With enough messages in a tight window, we should see L2 or L3
-        has_earlier = any("(earlier message)" in (m.content or "") for m in result)
-        assert has_compressed or has_earlier, (
-            "Expected L2 or L3 markers in compressed output"
+        # Look for unified [arcana:compressed marker in any message
+        has_compressed = any("[arcana:compressed" in (m.content or "") for m in result)
+        assert has_compressed, (
+            "Expected L2 or L3 [arcana:compressed markers in compressed output"
         )
 
 

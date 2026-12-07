@@ -209,6 +209,7 @@ class ConversationAgent:
                 token_budget=TokenBudget(total_window=resolved_window),
                 goal=None,  # Set when run starts
                 gateway=gateway,  # Pass gateway for LLM-based context compression
+                recall_enabled="recall" in set(cognitive_primitives or ()),
             )
         self._memory_context = memory_context
         # Optional marker set by _agent_factory when caller explicitly passed
@@ -1106,7 +1107,14 @@ class ConversationAgent:
                 ),
             )
 
-            # Record messages added this turn so `recall` can serve them.
+            # Stamp _turn and _origin_index on every message added during this turn (M1),
+            # then record into CognitiveHandler._turn_log so `recall` can retrieve them.
+            for msg_idx in range(_turn_start_idx, len(messages)):
+                if messages[msg_idx]._turn is None:
+                    messages[msg_idx]._turn = self._current_turn
+                if messages[msg_idx]._origin_index is None:
+                    messages[msg_idx]._origin_index = msg_idx
+
             turn_messages = [
                 m.model_dump() for m in messages[_turn_start_idx:]
             ]

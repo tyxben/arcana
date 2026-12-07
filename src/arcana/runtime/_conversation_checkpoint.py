@@ -30,8 +30,15 @@ def serialize_messages(messages: list[Message]) -> list[dict[str, Any]]:
         d = m.model_dump(mode="json", exclude_none=True)
         if m._tool_success is not None:
             d["_tool_success"] = m._tool_success
+        if m._turn is not None:
+            d["_turn"] = m._turn
+        if m._origin_index is not None:
+            d["_origin_index"] = m._origin_index
         out.append(d)
     return out
+
+
+_PRIVATE_MESSAGE_KEYS = frozenset({"_tool_success", "_turn", "_origin_index"})
 
 
 def restore_messages(raw_messages: list[dict[str, Any]]) -> list[Message]:
@@ -43,7 +50,9 @@ def restore_messages(raw_messages: list[dict[str, Any]]) -> list[Message]:
             continue
         if isinstance(m, dict):
             tool_success = m.get("_tool_success")
-            payload = {k: v for k, v in m.items() if k != "_tool_success"}
+            turn_num = m.get("_turn")
+            origin_idx = m.get("_origin_index")
+            payload = {k: v for k, v in m.items() if k not in _PRIVATE_MESSAGE_KEYS}
             try:
                 msg = Message.model_validate(payload)
             except ValueError:
@@ -57,6 +66,10 @@ def restore_messages(raw_messages: list[dict[str, Any]]) -> list[Message]:
                 msg = Message(role=role, content=content)
             if isinstance(tool_success, bool):
                 msg._tool_success = tool_success
+            if isinstance(turn_num, int) and not isinstance(turn_num, bool):
+                msg._turn = turn_num
+            if isinstance(origin_idx, int) and not isinstance(origin_idx, bool):
+                msg._origin_index = origin_idx
             restored.append(msg)
         else:
             restored.append(Message(role=MessageRole.USER, content=str(m)))
@@ -205,6 +218,16 @@ async def resume_conversation(
     messages = restore_messages(saved_state.messages)
     if not messages:
         messages = agent._build_initial_messages(goal)
+
+    # Rebuild CognitiveHandler._turn_log grouped by _turn (M1) so `recall`
+    # continues working for pre-pause turns after resume even when
+    # `trace_include_prompt_snapshots=False` (the default).
+    turns_grouped: dict[int, list[dict[str, Any]]] = {}
+    for m in messages:
+        if m._turn is not None and m._turn >= 1:
+            turns_grouped.setdefault(m._turn, []).append(m.model_dump())
+    for t_num in sorted(turns_grouped):
+        agent._cognitive_handler.record_turn(t_num, turns_grouped[t_num])
 
     agent._context_builder.set_goal(goal)
     agent._last_checkpoint_budget_ratio = 0.0

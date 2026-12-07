@@ -93,7 +93,7 @@ class TestSyncCompressionBackwardCompat:
         assert len(result) <= len(msgs)
         # Fidelity spectrum produces multiple messages with markers like [compressed]
         has_fidelity_marker = any(
-            "[compressed]" in (m.content or "") or "(earlier message)" in (m.content or "")
+            "[arcana:compressed" in (m.content or "")
             for m in result
         )
         assert has_fidelity_marker
@@ -127,8 +127,8 @@ class TestAsyncLLMCompression:
 
         # Should have compressed
         assert len(result) < len(msgs)
-        # Should contain LLM summary
-        has_llm_summary = any("LLM summary" in (m.content or "") for m in result)
+        # Should contain unified arcana:summary header
+        has_llm_summary = any("[arcana:summary" in (m.content or "") for m in result)
         assert has_llm_summary
         # Decision should note LLM compression
         assert builder.last_decision is not None
@@ -217,7 +217,7 @@ class TestLLMSummaryBudget:
         result = await builder.abuild_conversation_context(msgs, turn=5)
 
         # The summary message should exist
-        summary_msgs = [m for m in result if "LLM summary" in (m.content or "")]
+        summary_msgs = [m for m in result if "[arcana:summary" in (m.content or "")]
         assert len(summary_msgs) == 1
         summary_tokens = estimate_tokens(summary_msgs[0].content or "")
         # It should be drastically shorter than the raw long_summary
@@ -245,7 +245,7 @@ class TestGatewayFailureFallback:
         # Should still produce a compressed result using fidelity fallback
         assert len(result) <= len(msgs)
         has_fidelity_marker = any(
-            "[compressed]" in (m.content or "") or "(earlier message)" in (m.content or "")
+            "[arcana:compressed" in (m.content or "")
             for m in result
         )
         assert has_fidelity_marker
@@ -397,7 +397,7 @@ class TestAsyncWithoutGateway:
 
         assert len(result) <= len(msgs)
         has_fidelity_marker = any(
-            "[compressed]" in (m.content or "") or "(earlier message)" in (m.content or "")
+            "[arcana:compressed" in (m.content or "")
             for m in result
         )
         assert has_fidelity_marker
@@ -512,4 +512,4 @@ class TestCompressionLifecycleEvents:
         msgs = _make_large_messages()
         result = await builder.abuild_conversation_context(msgs, turn=5)
         gateway.generate.assert_called_once()
-        assert any("LLM summary" in (m.content or "") for m in result)
+        assert any("[arcana:summary" in (m.content or "") for m in result)

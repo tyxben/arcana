@@ -102,6 +102,10 @@ class Message(BaseModel):
     _fidelity: int | None = PrivateAttr(default=None)
     # Structured tool-execution success signal from ToolResult.success (G3, private)
     _tool_success: bool | None = PrivateAttr(default=None)
+    # 1-indexed turn number that produced this message (M1, private)
+    _turn: int | None = PrivateAttr(default=None)
+    # Original index in the conversation message list (M1, private)
+    _origin_index: int | None = PrivateAttr(default=None)
 
     @property
     def token_count(self) -> int:

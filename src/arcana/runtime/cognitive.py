@@ -63,7 +63,14 @@ RECALL_SPEC = ToolSpec(
         "properties": {
             "turn": {
                 "type": "integer",
-                "description": "Turn number (1-indexed) to recall.",
+                "description": "Turn number (1-indexed) to recall. Optional if 'ref' is provided.",
+            },
+            "ref": {
+                "type": "string",
+                "description": (
+                    "Addressable reference from a compression marker, e.g. 't7' "
+                    "or sub-turn 't7#c2'. Optional if 'turn' is provided."
+                ),
             },
             "include": {
                 "type": "string",
@@ -74,7 +81,7 @@ RECALL_SPEC = ToolSpec(
                 ),
             },
         },
-        "required": ["turn"],
+        "required": [],
     },
     when_to_use=(
         "When you need the exact wording of an earlier message that may "
@@ -289,34 +296,37 @@ class CognitiveHandler:
 
         All failure modes return structured results, never raise.
         """
-        if req.turn <= 0:
+        target_turn = req.resolved_turn
+        call_index = req.resolved_call_index
+
+        if target_turn <= 0:
             return RecallResult(
-                turn=req.turn,
+                turn=target_turn,
                 found=False,
                 note=(
                     "turn must be 1 or greater (turns are 1-indexed). "
-                    f"received: {req.turn}"
+                    f"received: {target_turn}"
                 ),
             )
 
         max_turn = self.max_turn()
         # Prefer in-memory turn log for mid-session calls.
-        if max_turn > 0 and req.turn > max_turn:
+        if max_turn > 0 and target_turn > max_turn:
             return RecallResult(
-                turn=req.turn,
+                turn=target_turn,
                 found=False,
-                note=f"turn out of range: {req.turn}, max={max_turn}",
+                note=f"turn out of range: {target_turn}, max={max_turn}",
             )
 
         messages: list[dict[str, Any]] = []
         if max_turn > 0:
-            messages = list(self._turn_log[req.turn - 1])
+            messages = list(self._turn_log[target_turn - 1])
         elif self._trace_reader is not None and self._run_id is not None:
             # Fallback: try to pull from a completed trace on disk.
-            messages = self._recall_from_trace(req.turn)
+            messages = self._recall_from_trace(target_turn)
         else:
             return RecallResult(
-                turn=req.turn,
+                turn=target_turn,
                 found=False,
                 note=(
                     "trace not available for this run; no in-memory "
@@ -326,13 +336,43 @@ class CognitiveHandler:
 
         if not messages:
             return RecallResult(
-                turn=req.turn,
+                turn=target_turn,
                 found=False,
-                note=f"no messages recorded for turn {req.turn}",
+                note=f"no messages recorded for turn {target_turn}",
             )
 
+        if call_index is not None:
+            # Sub-turn ref t<N>#c<M>: extract the M-th (1-indexed) tool result
+            # (and its matching tool_call metadata if present).
+            tool_msgs = [m for m in messages if m.get("role") == "tool"]
+            if call_index > len(tool_msgs):
+                return RecallResult(
+                    turn=target_turn,
+                    found=False,
+                    note=(
+                        f"tool call index #c{call_index} out of range for turn "
+                        f"{target_turn} (recorded tool results: {len(tool_msgs)})"
+                    ),
+                )
+            selected_tool_msg = tool_msgs[call_index - 1]
+            selected_id = selected_tool_msg.get("tool_call_id")
+            sub_out: list[dict[str, Any]] = []
+            if selected_id is not None:
+                for m in messages:
+                    if m.get("role") == "assistant" and m.get("tool_calls"):
+                        matching = [
+                            tc
+                            for tc in m["tool_calls"]
+                            if isinstance(tc, dict) and tc.get("id") == selected_id
+                        ]
+                        if matching:
+                            sub_out.append({**m, "tool_calls": matching})
+                            break
+            sub_out.append(selected_tool_msg)
+            return RecallResult(turn=target_turn, found=True, messages=sub_out)
+
         filtered = self._filter_messages(messages, req.include)
-        return RecallResult(turn=req.turn, found=True, messages=filtered)
+        return RecallResult(turn=target_turn, found=True, messages=filtered)
 
     def _recall_from_trace(self, turn: int) -> list[dict[str, Any]]:
         """Pull messages for ``turn`` from the prompt-snapshot trace event.

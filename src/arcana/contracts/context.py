@@ -107,6 +107,8 @@ class MessageDecision(BaseModel):
     #   "aggressive_truncate_kept", "aggressive_truncate_drop",
     #   "llm_summarized_into_single", "relevance_compression"
     reason: str = ""
+    # Addressable turn reference (e.g. "t7"), matching arcana: compression markers (M1)
+    ref: str | None = None
 
 
 class ContextDecision(BaseModel):
