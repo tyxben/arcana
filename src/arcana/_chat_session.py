@@ -372,9 +372,7 @@ class ChatSession:
 
     def _build_agent(self, goal: str) -> Any:
         """Build a ConversationAgent for a single send/stream call."""
-        from arcana.context.builder import WorkingSetBuilder
-        from arcana.contracts.context import ContextStrategy, TokenBudget
-        from arcana.runtime.conversation import ConversationAgent
+        from arcana._agent_factory import RunOptions, assemble_agent_for_runtime
 
         # Resolve model config: per-session override > runtime default
         if self._provider_override or self._model_override:
@@ -401,27 +399,6 @@ class ChatSession:
         else:
             model_config = self._runtime._resolve_model_config()
 
-        # Resolve context window from provider
-        context_window = 128_000
-        provider = self._runtime._gateway.get(model_config.provider)
-        if provider and hasattr(provider, "profile") and provider.profile:
-            context_window = getattr(
-                provider.profile, "context_window", context_window,
-            )
-
-        context_builder = WorkingSetBuilder(
-            identity=self._system_prompt,
-            token_budget=TokenBudget(total_window=context_window),
-            goal=goal,
-            gateway=self._runtime._gateway,
-            strategy=(
-                getattr(self._runtime, "_context_strategy", None)
-                or ContextStrategy()
-            ),
-            skill_registry=getattr(self._runtime, "_skill_registry", None),
-            max_skills=self._runtime._config.max_skills,
-        )
-
         # For pool / subagent sessions, wrap the shared TraceWriter so every
         # emitted event gets stamped with metadata["source_agent"] =
         # <pool_name> plus any extra correlation keys (bundle_id /
@@ -438,31 +415,21 @@ class ChatSession:
                 extra_metadata=self._extra_trace_metadata,
             )
 
-        agent_kwargs: dict[str, Any] = {
-            "gateway": self._runtime._gateway,
-            "model_config": model_config,
-            "budget_tracker": self._budget_tracker,
-            "trace_writer": trace_writer,
-            "max_turns": self._max_turns,
-            "system_prompt": self._system_prompt,
-            "context_builder": context_builder,
-            "initial_messages": list(self._messages),  # Copy
-            "input_handler": self._input_handler,
-            "trace_include_prompt_snapshots": self._runtime._config.trace_include_prompt_snapshots,
-            "trace_include_turn_content": self._runtime._config.trace_include_turn_content,
-            "cognitive_primitives": list(self._resolve_cognitive_primitives()),
-            "pin_budget_fraction": self._runtime._config.pin_budget_fraction,
-            "tool_calling_hint": self._runtime._config.tool_calling_hint,
-            "tool_calling_hints": dict(self._runtime._config.tool_calling_hints),
-            "event_emitter": self._runtime._events,
-        }
-
-        # Tool gateway: per-session tools override > runtime tools
-        tool_gw = self._resolve_tool_gateway()
-        if tool_gw:
-            agent_kwargs["tool_gateway"] = tool_gw
-
-        return ConversationAgent(**agent_kwargs)
+        return assemble_agent_for_runtime(
+            self._runtime,
+            model_config=model_config,
+            tool_gateway=self._resolve_tool_gateway(),
+            budget_tracker=self._budget_tracker,
+            trace_writer=trace_writer,
+            run_options=RunOptions(
+                max_turns=self._max_turns,
+                system_prompt=self._system_prompt,
+                initial_messages=list(self._messages),  # Copy
+                input_handler=self._input_handler,
+                cognitive_primitives=list(self._resolve_cognitive_primitives()),
+                goal_for_context=goal,
+            ),
+        )
 
     def _resolve_cognitive_primitives(self) -> list[str]:
         """Resolve the effective cognitive_primitives list for this session.

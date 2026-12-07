@@ -207,7 +207,7 @@ def get_model_capabilities(model_id: str) -> ModelCapabilities:
     Strips provider namespace prefixes (e.g. ``openai/gpt-5`` -> ``gpt-5``)
     and matches the longest prefix entry in :data:`MODEL_CAPABILITIES`.
     """
-    if not model_id:
+    if not isinstance(model_id, str) or not model_id:
         return _DEFAULT_CAPABILITIES
 
     base = model_id.strip().lower().rsplit("/", 1)[-1]

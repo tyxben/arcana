@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
-from arcana._config import Budget
+from arcana._config import _UNSET, Budget
 from arcana.contracts.state import AgentState
 
 if TYPE_CHECKING:
@@ -55,6 +55,7 @@ class Session:
         temperature: float | None = None,
         on_parse_error: Callable | None = None,  # type: ignore[type-arg]
         on_budget_exceeded: str | None = None,
+        max_context_tokens: Any = _UNSET,
     ) -> None:
         self._runtime = runtime
         self._engine = engine
@@ -83,6 +84,7 @@ class Session:
         self._temperature = temperature
         self._on_parse_error = on_parse_error
         self._on_budget_exceeded = on_budget_exceeded
+        self._max_context_tokens = max_context_tokens
 
         # Per-run resources
         self.run_id = str(uuid4())
@@ -131,83 +133,66 @@ class Session:
             response_format_schema = self._response_format.model_json_schema()
 
         if self._engine == "conversation":
+            from arcana._agent_factory import (
+                CheckpointOptions,
+                RunOptions,
+                assemble_agent_for_runtime,
+            )
             from arcana._content import build_content_blocks
             from arcana.routing.classifier import RuleBasedClassifier
-            from arcana.runtime.conversation import ConversationAgent
 
             classifier = RuleBasedClassifier() if self._auto_route else None
 
-            # Build kwargs; pass memory_context through to WorkingSetBuilder
-            agent_kwargs: dict[str, Any] = {
-                "gateway": self._runtime._gateway,
-                "model_config": model_config,
-                "tool_gateway": tool_gateway,
-                "budget_tracker": self.budget,
-                "trace_writer": self._runtime._trace_writer,
-                "intent_classifier": classifier,
-                "auto_route": self._auto_route,
-                "max_turns": self._max_turns,
-                "trace_include_prompt_snapshots": self._runtime._config.trace_include_prompt_snapshots,
-                "trace_include_turn_content": self._runtime._config.trace_include_turn_content,
-                "cognitive_primitives": list(self._runtime._config.cognitive_primitives),
-                "pin_budget_fraction": self._runtime._config.pin_budget_fraction,
-                "tool_calling_hint": self._runtime._config.tool_calling_hint,
-                "tool_calling_hints": dict(self._runtime._config.tool_calling_hints),
-                "event_emitter": self._runtime._events,
-            }
             # Budget pause/resume: only when pause is enabled does the run
             # get a StateManager (checkpoint persistence) and the agent's
             # graceful-pause behavior. The default "raise" path wires
             # nothing new and creates no checkpoint files.
-            on_budget_exceeded = getattr(self, "_on_budget_exceeded", None) or getattr(
-                # getattr: tests construct Runtime/Session via __new__ with
-                # hand-set attributes; default is the historical "raise".
-                self._runtime, "_on_budget_exceeded", "raise"
+            on_budget_exceeded = str(
+                getattr(self, "_on_budget_exceeded", None)
+                or getattr(
+                    # getattr: tests construct Runtime/Session via __new__ with
+                    # hand-set attributes; default is the historical "raise".
+                    self._runtime,
+                    "_on_budget_exceeded",
+                    "raise",
+                )
             )
-            agent_kwargs["on_budget_exceeded"] = on_budget_exceeded
+            state_manager: Any = None
             if on_budget_exceeded == "pause":
                 from arcana.runtime.state_manager import StateManager
 
-                agent_kwargs["state_manager"] = StateManager(
+                state_manager = StateManager(
                     trace_writer=self._runtime._trace_writer,
                     checkpoint_dir=self._runtime._config.checkpoint_dir,
                     storage=getattr(self._runtime, "_storage", None),
                 )
-            # Resolve system prompt: run(system=) > RuntimeConfig > default
-            resolved_system = self._system or self._runtime._config.system_prompt
-            if resolved_system:
-                agent_kwargs["system_prompt"] = resolved_system
-            if self._memory_context:
-                agent_kwargs["memory_context"] = self._memory_context
-            if response_format_schema is not None:
-                agent_kwargs["response_format_schema"] = response_format_schema
-            if self._input_handler is not None:
-                agent_kwargs["input_handler"] = self._input_handler
 
             # Build multimodal content blocks when images are provided
             user_content = build_content_blocks(goal, self._images)
-            if isinstance(user_content, list):
-                agent_kwargs["initial_user_content"] = user_content
-
-            # Create WorkingSetBuilder with strategy from Runtime
-            from arcana.context.builder import WorkingSetBuilder
-            from arcana.contracts.context import ContextStrategy, TokenBudget
-
-            ctx_system = resolved_system or "You are a helpful assistant. Answer the user's request directly and completely."
-            ctx_strategy = getattr(self._runtime, "_context_strategy", None) or ContextStrategy()
-            ctx_builder = WorkingSetBuilder(
-                identity=ctx_system,
-                token_budget=TokenBudget(total_window=128_000),
-                goal=None,
-                gateway=self._runtime._gateway,
-                strategy=ctx_strategy,
-                skill_registry=getattr(self._runtime, "_skill_registry", None),
-                explicit_skills=self._skill_names,
-                max_skills=self._runtime._config.max_skills,
+            initial_user_content = (
+                user_content if isinstance(user_content, list) else None
             )
-            agent_kwargs["context_builder"] = ctx_builder
 
-            agent = ConversationAgent(**agent_kwargs)
+            agent = assemble_agent_for_runtime(
+                self._runtime,
+                model_config=model_config,
+                tool_gateway=tool_gateway,
+                budget_tracker=self.budget,
+                checkpoint_options=CheckpointOptions(state_manager=state_manager),
+                run_options=RunOptions(
+                    max_turns=self._max_turns,
+                    system_prompt=self._system,
+                    auto_route=self._auto_route,
+                    intent_classifier=classifier,
+                    response_format_schema=response_format_schema,
+                    on_budget_exceeded=on_budget_exceeded,
+                    memory_context=self._memory_context or None,
+                    initial_user_content=initial_user_content,
+                    input_handler=self._input_handler,
+                    explicit_skills=self._skill_names,
+                    max_context_tokens=getattr(self, "_max_context_tokens", _UNSET),
+                ),
+            )
             try:
                 self.state = await agent.run(goal)
             finally:
