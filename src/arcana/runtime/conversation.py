@@ -348,8 +348,16 @@ class ConversationAgent:
             goal=goal,
             max_steps=self.max_turns,
         )
+        turn_offset = 0
         if self._initial_messages is not None:
             messages = list(self._initial_messages)  # Copy to avoid mutating caller's list
+            # Preserve monotonic turn numbering & recall log across multi-send
+            # ChatSession / AgentPool histories so new turns never collide with
+            # earlier turns' _turn markers or overwrite turn 1 in _turn_log.
+            prior_from_msgs = self._cognitive_handler.rebuild_turn_log_from_messages(
+                messages
+            )
+            turn_offset = max(prior_from_msgs, self._cognitive_handler.max_turn())
         else:
             messages = self._build_initial_messages(goal)
         self._context_builder.set_goal(goal)
@@ -389,7 +397,7 @@ class ConversationAgent:
             goal=goal,
             active_tools=active_tools,
             tool_token_cost=tool_token_cost,
-            turn_offset=0,
+            turn_offset=turn_offset,
             max_iterations=self.max_turns,
             is_resume=False,
             use_streaming=True,
@@ -1076,16 +1084,22 @@ class ConversationAgent:
                 )
                 if self.budget_tracker:
                     self.budget_tracker.add_usage(facts.usage)
-                    if (
-                        self._on_budget_exceeded == "raise"
-                        and self.budget_tracker.max_cost_usd is not None
-                        and self.budget_tracker.cost_usd > self.budget_tracker.max_cost_usd
-                    ):
-                        cost_overshoot_exc = BudgetExceededError(
-                            f"Cost budget exceeded: spent ${self.budget_tracker.cost_usd:.5f} "
-                            f"/ limit ${self.budget_tracker.max_cost_usd:.5f}.",
-                            budget_type="cost",
-                        )
+                    if self._on_budget_exceeded == "raise":
+                        if hasattr(self.budget_tracker, "check_cost_budget"):
+                            try:
+                                self.budget_tracker.check_cost_budget()
+                            except BudgetExceededError as exc:
+                                cost_overshoot_exc = exc
+                        elif (
+                            self.budget_tracker.max_cost_usd is not None
+                            and self.budget_tracker.cost_usd
+                            > self.budget_tracker.max_cost_usd
+                        ):
+                            cost_overshoot_exc = BudgetExceededError(
+                                f"Cost budget exceeded: spent ${self.budget_tracker.cost_usd:.5f} "
+                                f"/ limit ${self.budget_tracker.max_cost_usd:.5f}.",
+                                budget_type="cost",
+                            )
 
             yield StreamEvent(
                 event_type=StreamEventType.TURN_END,
@@ -1139,13 +1153,21 @@ class ConversationAgent:
                 reason = self._should_checkpoint(state, assessment)
                 if reason:
                     from arcana.contracts.trace import TraceContext as _TC
-                    from arcana.runtime._conversation_checkpoint import serialize_messages
+                    from arcana.runtime._conversation_checkpoint import (
+                        build_run_config_snapshot,
+                        serialize_messages,
+                    )
 
                     ckpt_wm = dict(state.working_memory)
+                    ckpt_wm["_arcana_run_config"] = build_run_config_snapshot(self)
                     if self._cognitive_handler.pin_state.entries:
                         ckpt_wm["_arcana_pins"] = (
                             self._cognitive_handler.pin_state.model_dump(mode="json")
                         )
+                    else:
+                        # Clear any stale pins from earlier checkpoints so
+                        # unpinned entries cannot resurrect on resume.
+                        ckpt_wm.pop("_arcana_pins", None)
                     state = state.model_copy(
                         update={
                             "messages": serialize_messages(messages),

@@ -379,6 +379,7 @@ class SubagentService:
             budget=cfg.budget,
             permission_policy=cfg.permission_policy,
             extra_trace_metadata=extra_metadata,
+            _allow_policy_override=True,
         )
 
     def _tracker_for(self, cfg: _SubagentConfig) -> Any:

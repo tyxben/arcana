@@ -98,7 +98,12 @@ class AgentPool:
         return self._bundle_id
 
     def _resolve_budget_tracker(self, budget: Budget | None) -> Any:
-        """Return a fresh per-agent tracker when ``budget`` is set, else pool tracker."""
+        """Return a per-agent tracker linked to the pool tracker when ``budget`` is set.
+
+        Linking ``parent=self._budget_tracker`` guarantees monotonic budget
+        enforcement: a per-agent cap may further restrict spending, while
+        usage always rolls up into and remains bounded by the pool cap.
+        """
         if budget is not None:
             from arcana.gateway.budget import BudgetTracker
 
@@ -107,6 +112,7 @@ class AgentPool:
                 max_tokens=budget.max_tokens,
                 max_time_ms=budget.max_time_ms,
                 max_iterations=budget.max_iterations,
+                parent=self._budget_tracker,
             )
         return self._budget_tracker
 
@@ -124,19 +130,27 @@ class AgentPool:
         permission_policy: PermissionPolicy | None = None,
         approval_handler: Any = None,
         extra_trace_metadata: dict[str, Any] | None = None,
+        _allow_policy_override: bool = False,
     ) -> ChatSession:
         """Create a ChatSession governed by pool/per-agent budget, policy, and trace tags.
 
         Shared substrate used by both :meth:`add` and ``SubagentService`` so
         authority narrowing, per-task budget caps, and ``source_agent`` /
         ``bundle_id`` trace correlation live in one place.
+
+        By default (``_allow_policy_override=False``), ``permission_policy``
+        is monotonically narrowed against ``self._permission_policy``
+        (``DENY > ASK > ALLOW``) so an agent can never widen pool restrictions.
         """
+        from arcana.contracts.permission import narrow_permission_policy
+
         tracker = self._resolve_budget_tracker(budget)
-        effective_policy = (
-            permission_policy
-            if permission_policy is not None
-            else self._permission_policy
-        )
+        if _allow_policy_override and permission_policy is not None:
+            effective_policy: PermissionPolicy | None = permission_policy
+        else:
+            effective_policy = narrow_permission_policy(
+                self._permission_policy, permission_policy
+            )
         effective_approval = (
             approval_handler
             if approval_handler is not None
@@ -199,11 +213,13 @@ class AgentPool:
                 opts in. Each agent gets its own ``PinState`` /
                 recall log — cognitive state is never shared across pool
                 members.
-            budget: Optional per-agent budget cap (dedicated ``BudgetTracker``).
-                When omitted, the agent shares the pool's budget tracker.
-            permission_policy: Optional per-agent permission policy override
-                (replaces — does not merge with — the pool default to allow
-                strict narrowing).
+            budget: Optional per-agent budget cap linked to the pool's budget
+                tracker (usage counts against both, so a per-agent cap can only
+                narrow and never exceed the pool cap). When omitted, the agent
+                shares the pool's budget tracker directly.
+            permission_policy: Optional per-agent permission policy that
+                monotonically narrows the pool default (most restrictive of
+                pool and agent policy wins: ``DENY > ASK > ALLOW``).
             approval_handler: Optional per-agent approval callback for ASK /
                 write tools (overrides the pool default).
             extra_trace_metadata: Optional extra correlation keys merged onto
