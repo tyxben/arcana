@@ -563,9 +563,9 @@ class Runtime:
             "paused" again, or "failed").
 
         Raises:
-            ValueError: No checkpoint for ``run_id``, the run is not in
-                "paused" status, or the checkpoint's original provider is not
-                registered on this ``Runtime``.
+            ValueError: No checkpoint for ``run_id``, the run is neither
+                "paused" nor "running" (already terminal), or the checkpoint's
+                original provider is not registered on this ``Runtime``.
             HashVerificationError: The checkpoint failed integrity
                 verification (tampered or corrupted).
         """
@@ -577,6 +577,11 @@ class Runtime:
         from arcana.gateway.budget import BudgetTracker
         from arcana.runtime.state_manager import StateManager
 
+        # Auto-connect MCP on resume (same as run()/stream()) so MCP tools
+        # bound before pause or crash are available on a fresh Runtime.
+        if self._mcp_configs and not self._mcp_client:
+            await self.connect_mcp()
+
         state_manager = StateManager(
             trace_writer=self._trace_writer,
             checkpoint_dir=self._config.checkpoint_dir,
@@ -587,10 +592,10 @@ class Runtime:
             raise ValueError(f"No checkpoint found for run '{run_id}'.")
         state_manager.verify_snapshot(snapshot)  # raises HashVerificationError
         saved = snapshot.state
-        if saved.status != ExecutionStatus.PAUSED:
+        if saved.status not in {ExecutionStatus.PAUSED, ExecutionStatus.RUNNING}:
             raise ValueError(
-                f"Run '{run_id}' is not paused (status: {saved.status.value!r}); "
-                "only budget-paused runs can be resumed."
+                f"Run '{run_id}' is not paused or running (status: {saved.status.value!r}); "
+                "only paused or interrupted running checkpoints can be resumed."
             )
 
         # Seed the new tracker: prior usage counts, limits are used + additional.

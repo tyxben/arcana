@@ -28,6 +28,102 @@ from pathlib import Path
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "arcana"
 
 
+def _is_type_checking_expr(test: ast.expr) -> bool:
+    """Return True if ``test`` is ``TYPE_CHECKING`` or ``<mod>.TYPE_CHECKING``."""
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+
+
+def _is_not_type_checking_expr(test: ast.expr) -> bool:
+    """Return True if ``test`` is ``not TYPE_CHECKING`` or ``not <mod>.TYPE_CHECKING``."""
+    return isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and _is_type_checking_expr(test.operand)
+
+
+def _package_parts_for_rel_path(rel_path: Path) -> list[str]:
+    """Return the package path segments for ``rel_path`` under ``src/arcana/``.
+
+    For example:
+    - ``_session.py`` -> ``["arcana"]``
+    - ``runtime/conversation.py`` -> ``["arcana", "runtime"]``
+    - ``runtime/__init__.py`` -> ``["arcana", "runtime"]``
+    """
+    parts = list(rel_path.parts)
+    if parts[-1] == "__init__.py":
+        return ["arcana", *parts[:-1]]
+    return ["arcana", *parts[:-1]]
+
+
+def _collect_arcana_imports_from_source(
+    source: str,
+    rel_path: Path,
+    *,
+    include_type_checking: bool = False,
+) -> list[tuple[int, str]]:
+    """Return ``(lineno, top_target)`` pairs for all ``arcana.<target>`` imports.
+
+    Handles both absolute imports AND relative imports (``from ..sdk import ...``)
+    and inspects ONLY the runtime branch of ``if TYPE_CHECKING: ... else: ...``
+    blocks when ``include_type_checking=False``.
+    """
+    tree = ast.parse(source, filename=str(rel_path))
+    package_parts = _package_parts_for_rel_path(rel_path)
+    found: list[tuple[int, str]] = []
+
+    def _record_import_from(node: ast.ImportFrom) -> None:
+        lineno = node.lineno
+        if node.level and node.level > 0:
+            up = node.level - 1
+            if up > len(package_parts):
+                return
+            base_parts = package_parts[: len(package_parts) - up] if up > 0 else list(package_parts)
+            mod_parts = base_parts + (node.module.split(".") if node.module else [])
+            if not mod_parts or mod_parts[0] != "arcana":
+                return
+            if len(mod_parts) >= 2:
+                found.append((lineno, mod_parts[1]))
+            else:
+                for alias in node.names:
+                    if alias.name != "*":
+                        found.append((lineno, alias.name))
+            return
+
+        if node.module == "arcana":
+            for alias in node.names:
+                if alias.name != "*":
+                    found.append((lineno, alias.name))
+        elif node.module and node.module.startswith("arcana."):
+            parts = node.module.split(".")
+            found.append((lineno, parts[1]))
+
+    def _visit(node: ast.AST) -> None:
+        if isinstance(node, ast.If) and not include_type_checking:
+            if _is_type_checking_expr(node.test):
+                # Skip TYPE_CHECKING-only body, but STILL inspect runtime `else:` branch.
+                for stmt in node.orelse:
+                    _visit(stmt)
+                return
+            if _is_not_type_checking_expr(node.test):
+                # `if not TYPE_CHECKING:` body runs at runtime; `else:` is type-checking only.
+                for stmt in node.body:
+                    _visit(stmt)
+                return
+
+        if isinstance(node, ast.ImportFrom):
+            _record_import_from(node)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("arcana."):
+                    parts = alias.name.split(".")
+                    found.append((node.lineno, parts[1]))
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    _visit(tree)
+    return found
+
+
 def _collect_arcana_imports(
     file_path: Path,
     *,
@@ -35,38 +131,12 @@ def _collect_arcana_imports(
 ) -> list[tuple[int, str]]:
     """Return ``(lineno, top_target)`` pairs for all ``arcana.<target>`` imports."""
     source = file_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(file_path))
-
-    type_checking_lines: set[int] = set()
-    if not include_type_checking:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.If):
-                test_src = ast.unparse(node.test)
-                if "TYPE_CHECKING" in test_src:
-                    for sub in ast.walk(node):
-                        if hasattr(sub, "lineno"):
-                            type_checking_lines.add(sub.lineno)
-
-    found: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
-        lineno = getattr(node, "lineno", 0)
-        if not include_type_checking and lineno in type_checking_lines:
-            continue
-
-        if isinstance(node, ast.ImportFrom) and node.module:
-            if node.module == "arcana":
-                for alias in node.names:
-                    found.append((lineno, alias.name))
-            elif node.module.startswith("arcana."):
-                parts = node.module.split(".")
-                found.append((lineno, parts[1]))
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith("arcana."):
-                    parts = alias.name.split(".")
-                    found.append((lineno, parts[1]))
-
-    return found
+    rel_path = file_path.relative_to(SRC_ROOT)
+    return _collect_arcana_imports_from_source(
+        source,
+        rel_path,
+        include_type_checking=include_type_checking,
+    )
 
 
 def _iter_py_files(rel_dir: str) -> list[Path]:
@@ -229,3 +299,42 @@ def test_backward_compatible_reexports_preserved() -> None:
     assert arcana.RuntimeConfig is _config.RuntimeConfig
     assert sdk.build_content_blocks is _content.build_content_blocks
     assert sdk._FunctionToolProvider is function_tool._FunctionToolProvider
+
+
+def test_ast_guard_catches_relative_imports_and_type_checking_else_branches() -> None:
+    """Self-test for the AST guard: relative imports and TYPE_CHECKING else branches."""
+    src = """\
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from arcana.sdk import run
+    from ..sdk import Tool
+else:
+    from arcana.runtime_core import Runtime
+    from .. import sdk
+    from ..sdk import tool
+
+if not TYPE_CHECKING:
+    from .._session import Session
+else:
+    from arcana.eval import EvalGate
+"""
+    rel_path = Path("runtime/conversation.py")
+
+    runtime_targets = {
+        target
+        for _, target in _collect_arcana_imports_from_source(
+            src, rel_path, include_type_checking=False
+        )
+    }
+    # Must catch runtime `else:` of `if TYPE_CHECKING:` (both absolute and relative)
+    # and runtime `body` of `if not TYPE_CHECKING:`, while skipping type-only imports.
+    assert runtime_targets == {"runtime_core", "sdk", "_session"}
+
+    all_targets = {
+        target
+        for _, target in _collect_arcana_imports_from_source(
+            src, rel_path, include_type_checking=True
+        )
+    }
+    assert all_targets == {"runtime_core", "sdk", "_session", "eval"}
