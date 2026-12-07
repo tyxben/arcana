@@ -15,6 +15,10 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+# Sentinel distinguishing "argument omitted" (inherit RuntimeConfig) from an
+# explicit ``None`` (e.g. ``max_context_tokens=None`` to opt into full model window).
+_UNSET: Any = object()
+
 
 class Budget(BaseModel):
     """Budget configuration for a Runtime."""
@@ -160,3 +164,11 @@ class RuntimeConfig(BaseModel):
     # a SKILL.md file, a directory containing SKILL.md, or a directory tree.
     skill_paths: list[str] = Field(default_factory=list)
     max_skills: int = 3
+
+    # Context window cap (cost guardrail). Effective context window is
+    # min(model_capabilities.context_window, max_context_tokens).
+    # Default 200_000 lets Claude / o-series use their full window while
+    # capping 1M-window models (Gemini, GPT-4.1) so compression starts near
+    # ~100k rather than ~500k. Set to None to explicitly opt into the full
+    # model window (emits a one-time warning if Budget.max_tokens is smaller).
+    max_context_tokens: int | None = Field(default=200_000, gt=0)

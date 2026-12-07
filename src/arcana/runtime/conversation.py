@@ -100,7 +100,7 @@ class ConversationAgent:
         intent_classifier: IntentClassifier | None = None,
         max_turns: int = 20,
         system_prompt: str = _DEFAULT_SYSTEM_PROMPT,
-        context_window: int = 128_000,
+        context_window: int | None = None,
         memory_context: str | None = None,
         state_manager: StateManager | None = None,
         checkpoint_interval: int = 5,
@@ -190,14 +190,31 @@ class ConversationAgent:
         else:
             from arcana.context.builder import WorkingSetBuilder
             from arcana.contracts.context import TokenBudget
+            from arcana.utils.models import get_model_capabilities
+
+            if context_window is not None:
+                resolved_window = context_window
+            elif (
+                model_config is not None
+                and isinstance(getattr(model_config, "model_id", None), str)
+                and model_config.model_id
+            ):
+                cap_window = get_model_capabilities(model_config.model_id).context_window
+                resolved_window = min(cap_window or 128_000, 200_000)
+            else:
+                resolved_window = 128_000
 
             self._context_builder = WorkingSetBuilder(
                 identity=system_prompt,
-                token_budget=TokenBudget(total_window=context_window),
+                token_budget=TokenBudget(total_window=resolved_window),
                 goal=None,  # Set when run starts
                 gateway=gateway,  # Pass gateway for LLM-based context compression
             )
         self._memory_context = memory_context
+        # Optional marker set by _agent_factory when caller explicitly passed
+        # max_context_tokens on a single run (persisted across pause/resume).
+        self._max_context_tokens_override: Any = None
+        self._has_max_context_tokens_override: bool = False
 
         # Cache ask_user schema token cost (static, never changes)
         self._ask_user_token_cost = self._estimate_tool_tokens(

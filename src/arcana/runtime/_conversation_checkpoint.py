@@ -104,8 +104,15 @@ async def pause_for_budget(
                 break
 
     # Persist run-level config so Runtime.resume() restores the exact
-    # provider, model, system_prompt, and response_format_schema used before pause.
+    # provider, model, system_prompt, response_format_schema, and per-run
+    # execution parameters used before pause.
     effective_cfg = agent._resolve_model_config()
+    explicit_skills = list(getattr(agent._context_builder, "_explicit_skills", []) or [])
+    bound_tools = (
+        sorted(agent.tool_gateway.registry.list_tools())
+        if agent.tool_gateway is not None
+        else []
+    )
     run_config_snapshot: dict[str, Any] = {
         "provider": effective_cfg.provider,
         "model_id": effective_cfg.model_id,
@@ -113,9 +120,17 @@ async def pause_for_budget(
         "max_tokens": effective_cfg.max_tokens,
         "timeout_ms": effective_cfg.timeout_ms,
         "system_prompt": agent.system_prompt,
+        "max_turns": agent.max_turns,
+        "auto_route": agent._auto_route,
+        "skills": explicit_skills,
+        "tools": bound_tools,
     }
     if agent._response_format_schema is not None:
         run_config_snapshot["response_format_schema"] = agent._response_format_schema
+    if getattr(agent, "_has_max_context_tokens_override", False):
+        run_config_snapshot["max_context_tokens"] = getattr(
+            agent, "_max_context_tokens_override", None
+        )
 
     state = state.model_copy(
         update={

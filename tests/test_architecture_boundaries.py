@@ -128,6 +128,7 @@ def test_facade_and_internal_session_modules_obey_layering() -> None:
         "runtime_core.py",
         "_session.py",
         "_chat_session.py",
+        "_agent_factory.py",
         "_config.py",
         "_content.py",
     )
@@ -141,6 +142,7 @@ def test_facade_and_internal_session_modules_obey_layering() -> None:
     no_runtime_core_files = (
         "_session.py",
         "_chat_session.py",
+        "_agent_factory.py",
         "_config.py",
         "_content.py",
     )
@@ -180,6 +182,30 @@ def test_runtime_never_imports_eval() -> None:
 def test_empty_streaming_shell_removed() -> None:
     """Empty shell directory ``src/arcana/streaming`` should stay deleted."""
     assert not (SRC_ROOT / "streaming").exists()
+
+
+def test_conversation_agent_instantiated_only_in_factory() -> None:
+    """PR 1.2 guard: production code must assemble ConversationAgent via _agent_factory."""
+    violations: list[str] = []
+    for path in sorted(SRC_ROOT.rglob("*.py")):
+        rel = path.relative_to(SRC_ROOT)
+        # Allow the factory itself and eval/ CI baseline harness.
+        if rel == Path("_agent_factory.py") or rel.parts[0] == "eval":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, ast.Name) and func.id == "ConversationAgent"
+                ) or (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "ConversationAgent"
+                ):
+                    violations.append(
+                        f"{rel}:{node.lineno} instantiates ConversationAgent directly"
+                    )
+    assert not violations, _format_violations(violations)
 
 
 def test_backward_compatible_reexports_preserved() -> None:

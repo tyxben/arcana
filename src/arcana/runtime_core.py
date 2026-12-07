@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
 from pydantic import BaseModel
 
+from arcana._config import _UNSET
 from arcana._config import AgentConfig as AgentConfig
 from arcana._config import BatchResult as BatchResult
 from arcana._config import Budget as Budget
@@ -376,6 +377,7 @@ class Runtime:
         temperature: float | None = None,
         on_parse_error: Callable | None = None,  # type: ignore[type-arg]
         on_budget_exceeded: Literal["raise", "pause"] | None = None,
+        max_context_tokens: Any = _UNSET,
     ) -> RunResult:
         """
         Run a task to completion.
@@ -478,6 +480,7 @@ class Runtime:
             temperature=temperature,
             on_parse_error=on_parse_error,
             on_budget_exceeded=on_budget_exceeded,
+            max_context_tokens=max_context_tokens,
         )
 
         run_id = getattr(session, "run_id", "unknown")
@@ -566,8 +569,12 @@ class Runtime:
             HashVerificationError: The checkpoint failed integrity
                 verification (tampered or corrupted).
         """
+        from arcana._agent_factory import (
+            CheckpointOptions,
+            RunOptions,
+            assemble_agent_for_runtime,
+        )
         from arcana.gateway.budget import BudgetTracker
-        from arcana.runtime.conversation import ConversationAgent
         from arcana.runtime.state_manager import StateManager
 
         state_manager = StateManager(
@@ -608,9 +615,6 @@ class Runtime:
             cost_usd=saved.cost_usd,
             iterations_used=saved.current_step,
         )
-
-        from arcana.context.builder import WorkingSetBuilder
-        from arcana.contracts.context import TokenBudget
 
         saved_cfg = saved.working_memory.get("_arcana_run_config")
         if not isinstance(saved_cfg, dict):
@@ -655,40 +659,80 @@ class Runtime:
         ctx_system = (
             saved_system
             if isinstance(saved_system, str) and saved_system
-            else (
-                self._config.system_prompt
-                or "You are a helpful assistant. Answer the user's request directly and completely."
-            )
+            else None
         )
         saved_response_schema = saved_cfg.get("response_format_schema")
         if not isinstance(saved_response_schema, dict):
             saved_response_schema = None
 
-        effective_max_turns = self._config.max_turns
+        saved_skills_raw = saved_cfg.get("skills")
+        saved_skills = (
+            [s for s in saved_skills_raw if isinstance(s, str)]
+            if isinstance(saved_skills_raw, list)
+            else None
+        )
+        saved_auto_route = saved_cfg.get("auto_route")
+        effective_auto_route = (
+            saved_auto_route if isinstance(saved_auto_route, bool) else True
+        )
+        saved_max_turns = saved_cfg.get("max_turns")
+        base_max_turns = (
+            saved_max_turns
+            if isinstance(saved_max_turns, int) and saved_max_turns > 0
+            else self._config.max_turns
+        )
+        effective_max_turns = base_max_turns
         if additional_budget.max_iterations is not None:
             effective_max_turns = max(
                 effective_max_turns,
                 saved.current_step + additional_budget.max_iterations,
             )
 
-        agent = ConversationAgent(
-            gateway=self._gateway,
+        resumed_tool_gateway = self._tool_gateway_for_run(None)
+        saved_tools_raw = saved_cfg.get("tools")
+        if isinstance(saved_tools_raw, list) and saved_tools_raw:
+            available_tools = (
+                set(resumed_tool_gateway.registry.list_tools())
+                if resumed_tool_gateway is not None
+                else set()
+            )
+            missing_tools = sorted(
+                t
+                for t in saved_tools_raw
+                if isinstance(t, str) and t not in available_tools
+            )
+            if missing_tools:
+                import warnings as _warnings
+
+                msg = (
+                    f"Resuming run '{run_id}' without tool(s) that were bound before "
+                    f"pause: {missing_tools}. Register them on Runtime(tools=...) "
+                    "if the resumed run still needs them."
+                )
+                logger.warning(msg)
+                _warnings.warn(msg, UserWarning, stacklevel=2)
+
+        saved_max_ctx: Any = (
+            saved_cfg["max_context_tokens"]
+            if "max_context_tokens" in saved_cfg
+            else _UNSET
+        )
+
+        agent = assemble_agent_for_runtime(
+            self,
             model_config=resumed_model_config,
-            tool_gateway=self._tool_gateway_for_run(None),
+            tool_gateway=resumed_tool_gateway,
             budget_tracker=tracker,
-            trace_writer=self._trace_writer,
-            state_manager=state_manager,
-            max_turns=effective_max_turns,
-            system_prompt=ctx_system,
-            response_format_schema=saved_response_schema,
-            context_builder=WorkingSetBuilder(
-                identity=ctx_system,
-                token_budget=TokenBudget(total_window=128_000),
-                goal=None,
-                gateway=self._gateway,
+            checkpoint_options=CheckpointOptions(state_manager=state_manager),
+            run_options=RunOptions(
+                max_turns=effective_max_turns,
+                system_prompt=ctx_system,
+                auto_route=effective_auto_route,
+                response_format_schema=saved_response_schema,
+                on_budget_exceeded="pause",
+                explicit_skills=saved_skills,
+                max_context_tokens=saved_max_ctx,
             ),
-            on_budget_exceeded="pause",
-            event_emitter=self._events,
         )
 
         goal = saved.goal or ""
@@ -750,6 +794,7 @@ class Runtime:
         provider: str | None = None,
         model: str | None = None,
         auto_route: bool = True,
+        max_context_tokens: Any = _UNSET,
     ) -> AsyncGenerator[StreamEvent, None]:
         """Stream agent execution events.
 
@@ -772,8 +817,8 @@ class Runtime:
         if self._memory_store and self._memory_store.fact_count > 0:
             memory_context = self._memory_store.retrieve(goal)
 
+        from arcana._agent_factory import RunOptions, assemble_agent_for_runtime
         from arcana.routing.classifier import RuleBasedClassifier
-        from arcana.runtime.conversation import ConversationAgent
 
         if provider or model:
             resolved_provider = provider or self._config.default_provider
@@ -789,49 +834,21 @@ class Runtime:
             model_config = self._resolve_model_config()
         classifier = RuleBasedClassifier() if auto_route else None
 
-        agent_kwargs: dict[str, Any] = {
-            "gateway": self._gateway,
-            "model_config": model_config,
-            "tool_gateway": self._tool_gateway,
-            "budget_tracker": self._create_budget_tracker(),
-            "trace_writer": self._trace_writer,
-            "intent_classifier": classifier,
-            "auto_route": auto_route,
-            "max_turns": max_turns or self._config.max_turns,
-            "trace_include_prompt_snapshots": self._config.trace_include_prompt_snapshots,
-            "trace_include_turn_content": self._config.trace_include_turn_content,
-            "cognitive_primitives": list(self._config.cognitive_primitives),
-            "pin_budget_fraction": self._config.pin_budget_fraction,
-            "tool_calling_hint": self._config.tool_calling_hint,
-            "tool_calling_hints": dict(self._config.tool_calling_hints),
-            "event_emitter": self._events,
-        }
-        if memory_context:
-            agent_kwargs["memory_context"] = memory_context
-        if input_handler is not None:
-            agent_kwargs["input_handler"] = input_handler
-        resolved_system = system or self._config.system_prompt
-        if resolved_system:
-            agent_kwargs["system_prompt"] = resolved_system
-
-        # Create WorkingSetBuilder with strategy from Runtime
-        from arcana.context.builder import WorkingSetBuilder
-        from arcana.contracts.context import ContextStrategy, TokenBudget
-
-        stream_system = resolved_system or "You are a helpful assistant. Answer the user's request directly and completely."
-        ctx_strategy = getattr(self, "_context_strategy", None) or ContextStrategy()
-        ctx_builder = WorkingSetBuilder(
-            identity=stream_system,
-            token_budget=TokenBudget(total_window=128_000),
-            goal=None,
-            gateway=self._gateway,
-            strategy=ctx_strategy,
-            skill_registry=getattr(self, "_skill_registry", None),
-            max_skills=self._config.max_skills,
+        agent = assemble_agent_for_runtime(
+            self,
+            model_config=model_config,
+            tool_gateway=self._tool_gateway,
+            budget_tracker=self._create_budget_tracker(),
+            run_options=RunOptions(
+                max_turns=max_turns or self._config.max_turns,
+                system_prompt=system,
+                auto_route=auto_route,
+                intent_classifier=classifier,
+                memory_context=memory_context or None,
+                input_handler=input_handler,
+                max_context_tokens=max_context_tokens,
+            ),
         )
-        agent_kwargs["context_builder"] = ctx_builder
-
-        agent = ConversationAgent(**agent_kwargs)
 
         try:
             async for event in agent.astream(goal):
@@ -1871,6 +1888,7 @@ class Runtime:
         temperature: float | None = None,
         on_parse_error: Callable | None = None,  # type: ignore[type-arg]
         on_budget_exceeded: str | None = None,
+        max_context_tokens: Any = _UNSET,
     ) -> Session:
         """Create a new session with per-run resources."""
         return Session(
@@ -1892,6 +1910,7 @@ class Runtime:
             temperature=temperature,
             on_parse_error=on_parse_error,
             on_budget_exceeded=on_budget_exceeded,
+            max_context_tokens=max_context_tokens,
         )
 
     def _create_budget_tracker(self) -> Any:
