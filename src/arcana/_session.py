@@ -15,10 +15,11 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
+from arcana._config import Budget
 from arcana.contracts.state import AgentState
 
 if TYPE_CHECKING:
-    from arcana.runtime_core import Budget, Runtime
+    from arcana.runtime_core import Runtime
 
 logger = logging.getLogger(__name__)
 
@@ -67,12 +68,7 @@ class Session:
                 "the migration recipe."
             )
         self._max_turns = max_turns
-        if budget is None:
-            from arcana.runtime_core import Budget
-
-            self._budget_config = Budget()
-        else:
-            self._budget_config = budget
+        self._budget_config = Budget() if budget is None else budget
         self._extra_tools = extra_tools
         self._skill_names = list(skill_names or [])
         self._auto_route = auto_route
@@ -135,9 +131,9 @@ class Session:
             response_format_schema = self._response_format.model_json_schema()
 
         if self._engine == "conversation":
+            from arcana._content import build_content_blocks
             from arcana.routing.classifier import RuleBasedClassifier
             from arcana.runtime.conversation import ConversationAgent
-            from arcana.sdk import build_content_blocks
 
             classifier = RuleBasedClassifier() if self._auto_route else None
 
@@ -254,7 +250,7 @@ class Session:
             if isinstance(clean_output, dict):
                 parsed_json = clean_output
             elif isinstance(clean_output, str):
-                from arcana.runtime_core import strip_code_fences
+                from arcana.utils.text import strip_code_fences
 
                 try:
                     parsed_json = _json.loads(strip_code_fences(clean_output))
