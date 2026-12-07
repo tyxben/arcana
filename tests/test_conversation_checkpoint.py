@@ -352,8 +352,8 @@ class TestResume:
         await agent2.resume(state1.run_id)
 
         names = [s[0] for s in seen]
-        assert names == ["llm_request", "llm_response"]
-        req, resp = seen[0][1], seen[1][1]
+        assert names == ["turn_start", "llm_request", "llm_response", "turn_end"]
+        req, resp = seen[1][1], seen[2][1]
         assert isinstance(req, LLMRequestEvent)
         assert req.run_id == state1.run_id
         assert req.provider == "mock"
@@ -403,8 +403,8 @@ class TestResume:
             await agent2.resume(state1.run_id)
 
         names = [s[0] for s in seen]
-        assert names == ["llm_request", "llm_response"]
-        resp = seen[1][1]
+        assert names == ["turn_start", "llm_request", "llm_response"]
+        resp = seen[2][1]
         assert isinstance(resp, LLMResponseEvent)
         assert resp.success is False
         assert "provider down" in (resp.error or "")

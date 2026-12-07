@@ -380,8 +380,147 @@ class ConversationAgent:
         )
 
         # ------------------------------------------------------------------
-        # Phase 3: Conversation loop
+        # Phase 3: Unified conversation turn loop (shared with resume)
         # ------------------------------------------------------------------
+        async for event in self._run_turn_loop(
+            state=state,
+            messages=messages,
+            goal=goal,
+            active_tools=active_tools,
+            tool_token_cost=tool_token_cost,
+            turn_offset=0,
+            max_iterations=self.max_turns,
+            is_resume=False,
+            use_streaming=True,
+        ):
+            yield event
+
+        assert self._state is not None
+        state = self._state
+        yield StreamEvent(
+            event_type=StreamEventType.RUN_COMPLETE,
+            run_id=run_id,
+            content=state.working_memory.get("answer", ""),
+            tokens_used=state.tokens_used,
+            cost_usd=state.cost_usd,
+        )
+
+    @staticmethod
+    def _seed_seen_tool_calls(
+        messages: list[Message],
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """Seed repeat-call tracking from prior assistant tool calls (for resume)."""
+        seen: dict[tuple[str, str], dict[str, Any]] = {}
+        assistant_turn = 0
+        for msg in messages:
+            if msg.role == MessageRole.ASSISTANT:
+                assistant_turn += 1
+                if msg.tool_calls:
+                    for tc in msg.tool_calls:
+                        try:
+                            canon_args = json.dumps(
+                                json.loads(tc.arguments) if tc.arguments else {},
+                                sort_keys=True,
+                                ensure_ascii=False,
+                            )
+                        except (ValueError, TypeError):
+                            canon_args = tc.arguments or ""
+                        key = (tc.name, canon_args)
+                        if key in seen:
+                            seen[key]["count"] += 1
+                        else:
+                            seen[key] = {"first_turn": assistant_turn, "count": 1}
+        return seen
+
+    async def _finalize_structured_output(
+        self,
+        *,
+        answer: str,
+        curated: list[Message],
+        config: ModelConfig,
+        trace_ctx: Any,
+        state: AgentState,
+    ) -> tuple[str, AgentState]:
+        """Format a verified answer into ``_response_format_schema`` on a tools=None turn.
+
+        Shared by fresh runs and resumed runs so tool turns remain unconstrained
+        across all providers while structured-output contracts still hold.
+        """
+        assert self._response_format_schema is not None
+        from arcana.utils.text import strip_code_fences
+
+        required_keys = set(self._response_format_schema.get("required") or [])
+        is_valid_json = False
+        if answer:
+            try:
+                parsed_candidate = json.loads(strip_code_fences(answer))
+                is_valid_json = isinstance(
+                    parsed_candidate, dict
+                ) and required_keys.issubset(parsed_candidate.keys())
+            except (ValueError, TypeError):
+                is_valid_json = False
+
+        if is_valid_json:
+            return answer, state
+
+        fmt_messages = [
+            *curated,
+            Message(role=MessageRole.ASSISTANT, content=answer),
+            Message(
+                role=MessageRole.USER,
+                content=(
+                    "Format your verified answer above strictly as a single valid "
+                    "JSON object matching the required schema. Populate every field "
+                    "only from observed tool results and facts above; never invent "
+                    "placeholder values."
+                ),
+            ),
+        ]
+        fmt_request = LLMRequest(
+            messages=fmt_messages,
+            tools=None,
+            response_format=self._response_format_schema,
+        )
+        fmt_response = await self.gateway.generate(
+            request=fmt_request,
+            config=config,
+            trace_ctx=trace_ctx,
+        )
+        if fmt_response.usage:
+            state = state.model_copy(
+                update={
+                    "tokens_used": state.tokens_used + fmt_response.usage.total_tokens,
+                    "cost_usd": state.cost_usd + fmt_response.usage.cost_estimate,
+                }
+            )
+            if self.budget_tracker:
+                self.budget_tracker.add_usage(fmt_response.usage)
+        if fmt_response.content:
+            answer = fmt_response.content.strip()
+        return answer, state
+
+    async def _run_turn_loop(
+        self,
+        *,
+        state: AgentState,
+        messages: list[Message],
+        goal: str,
+        active_tools: list[dict[str, Any]] | None,
+        tool_token_cost: int,
+        turn_offset: int = 0,
+        max_iterations: int | None = None,
+        is_resume: bool = False,
+        use_streaming: bool = True,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        """Execute the unified 13-step conversation turn loop.
+
+        Shared by ``astream()`` and ``resume_conversation()`` so resumed runs
+        preserve identical checkpointing, lifecycle hooks, TURN tracing,
+        spin-loop observations, tool failure diagnostics, and ``last_error``
+        reporting.
+        """
+        import time as _time
+
         from arcana.contracts.lifecycle import (
             LLMRequestEvent,
             LLMResponseEvent,
@@ -390,17 +529,23 @@ class ConversationAgent:
             TurnEndEvent,
             TurnStartEvent,
         )
+        from arcana.contracts.trace import TraceContext
 
+        run_id = state.run_id
+        loop_limit = self.max_turns if max_iterations is None else max_iterations
         prev_turn_step_id: str | None = None
         # Track repeated identical tool calls across turns for non-coercive
         # runtime feedback (Constitution Principle 4: framework informs, LLM decides).
-        seen_tool_calls: dict[tuple[str, str], dict[str, Any]] = {}
+        seen_tool_calls: dict[tuple[str, str], dict[str, Any]] = (
+            self._seed_seen_tool_calls(messages) if is_resume else {}
+        )
         ask_user_no_handler_count = 0
-        for _turn in range(self.max_turns):
-            # ── Steps 1-6: happen EVERY turn ──
 
-            # Track 1-indexed turn for cognitive primitives
-            self._current_turn = _turn + 1
+        for _turn in range(loop_limit):
+            # ── Steps 1-6: happen EVERY turn ──
+            global_turn = turn_offset + _turn
+            # Track 1-indexed turn for cognitive primitives and lifecycle events
+            self._current_turn = global_turn + 1
 
             # Observer lifecycle hook: turn start (fail-open, non-blocking).
             await self._emit_lifecycle(
@@ -410,17 +555,10 @@ class ConversationAgent:
 
             # Pre-generate the step_id for this turn's TURN event so sibling
             # events (CONTEXT_DECISION, PROMPT_SNAPSHOT) and downstream
-            # TOOL_CALL events can reference it as parent_step_id. This is
-            # what makes ``arcana trace flow`` / ``arcana trace explain`` able
-            # to stitch a turn's causes and effects.
+            # TOOL_CALL events can reference it as parent_step_id.
             turn_step_id = str(uuid4())
             self._current_turn_step_id = turn_step_id
             self._prev_turn_step_id = prev_turn_step_id
-
-            # Per-turn trace context: carries run_id + this turn's step as the
-            # causal parent so provider LLM_CALL and gateway TOOL_CALL audit
-            # events fire (they are gated on trace_ctx) and link to the turn.
-            from arcana.contracts.trace import TraceContext
 
             trace_ctx = TraceContext(run_id=run_id, parent_step_id=turn_step_id)
 
@@ -436,12 +574,7 @@ class ConversationAgent:
                 except BudgetExceededError as exc:
                     if self._on_budget_exceeded != "pause":
                         raise
-                    # Budget pause: graceful exit at a turn boundary, same
-                    # template as max_turns exhaustion. Partial progress is
-                    # kept and a checkpoint is forced for later resume.
                     state = await self._pause_for_budget(state, messages, exc)
-                    # Pair the turn_start emitted at the top of this turn:
-                    # a paused turn ends here, before any LLM call ran.
                     yield StreamEvent(
                         event_type=StreamEventType.TURN_END,
                         run_id=run_id,
@@ -460,49 +593,55 @@ class ConversationAgent:
                     break
 
             # 2. Context rebuild — delegate to WorkingSetBuilder
-            #    Always include tools. Token optimization for tools belongs in
-            #    LazyToolRegistry (dynamic tool selection), not here.
-            #    Use async version for LLM-based compression when available.
-            curated = await self._context_builder.abuild_conversation_context(
-                messages,
-                memory_context=self._memory_context if _turn == 0 else None,
-                tool_token_estimate=tool_token_cost,
-                turn=_turn,
-                trace_ctx=trace_ctx,
-            )
-            # Fold any LLM-compression usage into budget + reported cost so a
-            # long conversation does not systematically under-count cost.
-            comp_usage = self._context_builder.consume_compression_usage()
-            if comp_usage is not None:
-                state = state.model_copy(
-                    update={
-                        "tokens_used": state.tokens_used + comp_usage.total_tokens,
-                        "cost_usd": state.cost_usd + comp_usage.cost_estimate,
-                    }
+            inject_memory = (not is_resume) and (_turn == 0) and bool(self._memory_context)
+            if hasattr(self._context_builder, "abuild_conversation_context"):
+                curated = await self._context_builder.abuild_conversation_context(
+                    messages,
+                    memory_context=self._memory_context if inject_memory else None,
+                    tool_token_estimate=tool_token_cost,
+                    turn=global_turn,
+                    trace_ctx=trace_ctx,
                 )
-                if self.budget_tracker:
-                    self.budget_tracker.add_usage(comp_usage)
+                if hasattr(self._context_builder, "consume_compression_usage"):
+                    comp_usage = self._context_builder.consume_compression_usage()
+                    if comp_usage is not None:
+                        state = state.model_copy(
+                            update={
+                                "tokens_used": state.tokens_used + comp_usage.total_tokens,
+                                "cost_usd": state.cost_usd + comp_usage.cost_estimate,
+                            }
+                        )
+                        if self.budget_tracker:
+                            self.budget_tracker.add_usage(comp_usage)
+            else:
+                curated = self._context_builder.build_conversation_context(
+                    messages,
+                    memory_context=self._memory_context if inject_memory else None,
+                    tool_token_estimate=tool_token_cost,
+                    turn=global_turn,
+                )
             # Write back so memory injection persists in messages for future turns
-            if _turn == 0 and self._memory_context:
+            if inject_memory:
                 messages = curated[:]
 
             # Store context report in state and yield CONTEXT_REPORT event
-            if self._context_builder.last_report:
+            if getattr(self._context_builder, "last_report", None):
                 ctx_report = self._context_builder.last_report
-                # Update with lazy registry info
                 if self._lazy_registry:
-                    ctx_report = ctx_report.model_copy(update={
-                        "tools_loaded": self._lazy_registry.loaded_count
-                        if hasattr(self._lazy_registry, "loaded_count")
-                        else len(self._lazy_registry.to_openai_tools() or []),
-                        "tools_available": self._lazy_registry.total_count
-                        if hasattr(self._lazy_registry, "total_count")
-                        else (
-                            len(self._lazy_registry._registry.list_tools())
-                            if hasattr(self._lazy_registry, "_registry")
-                            else 0
-                        ),
-                    })
+                    ctx_report = ctx_report.model_copy(
+                        update={
+                            "tools_loaded": self._lazy_registry.loaded_count
+                            if hasattr(self._lazy_registry, "loaded_count")
+                            else len(self._lazy_registry.to_openai_tools() or []),
+                            "tools_available": self._lazy_registry.total_count
+                            if hasattr(self._lazy_registry, "total_count")
+                            else (
+                                len(self._lazy_registry._registry.list_tools())
+                                if hasattr(self._lazy_registry, "_registry")
+                                else 0
+                            ),
+                        }
+                    )
                 state = state.model_copy(update={"last_context_report": ctx_report})
                 yield StreamEvent(
                     event_type=StreamEventType.CONTEXT_REPORT,
@@ -514,8 +653,7 @@ class ConversationAgent:
             # Trace the context decision (full structured evidence)
             self._emit_context_decision_event(state)
 
-            # 3. Pre-call budget affordability check (avoid issuing a call whose
-            #    known input cost/tokens already exceeds the remaining budget)
+            # 3. Pre-call budget affordability check
             if self.budget_tracker:
                 est_input_tokens = sum(m.token_count for m in curated) + tool_token_cost
                 est_input_cost = TokenUsage(
@@ -572,11 +710,6 @@ class ConversationAgent:
             curated = self._maybe_inject_tool_calling_hint(
                 curated, active_tools, config,
             )
-            # When user tools are present alongside response_format, do NOT
-            # attach response_format on tool-using turns (applies uniformly to
-            # ALL providers — including OpenAI and Gemini json_schema — so tool
-            # turns never deadlock/loop). A dedicated final tools=None turn
-            # formats the verified answer into the schema upon completion.
             turn_has_user_tools = any(
                 (t.get("function") or {}).get("name") != ASK_USER_TOOL_NAME
                 for t in (active_tools or [])
@@ -596,11 +729,6 @@ class ConversationAgent:
             # Trace full prompt snapshot if opted in (off by default)
             self._emit_prompt_snapshot_event(state, request, config)
 
-            # Observer lifecycle hook: llm_request (fail-open, non-blocking).
-            # The digest fingerprints the request; the prompt itself never
-            # appears in hook payloads.
-            import time as _time
-
             await self._emit_lifecycle(
                 "llm_request",
                 LLMRequestEvent(
@@ -615,13 +743,10 @@ class ConversationAgent:
 
             response: LLMResponse
             try:
-                if turn_response_format:
-                    # Structured output turn: use non-streaming for reliable usage
-                    # tracking and because we need complete JSON anyway
+                if turn_response_format or not use_streaming:
                     response = await self.gateway.generate(
                         request=request, config=config, trace_ctx=trace_ctx,
                     )
-                    # Still emit a chunk event for the complete text
                     if response.content:
                         yield StreamEvent(
                             event_type=StreamEventType.LLM_CHUNK,
@@ -630,7 +755,6 @@ class ConversationAgent:
                             content=response.content,
                         )
                 else:
-                    # Normal: try streaming, fall back to generate
                     try:
                         import inspect as _inspect
 
@@ -663,13 +787,10 @@ class ConversationAgent:
 
                         response = acc.to_response()
                     except (AttributeError, TypeError, NotImplementedError):
-                        # Gateway doesn't support streaming — fall back to generate
                         response = await self.gateway.generate(
                             request=request, config=config, trace_ctx=trace_ctx,
                         )
             except Exception as exc:
-                # Observer lifecycle hook: failed LLM call. The error is
-                # re-raised after notification -- hooks observe, not handle.
                 await self._emit_lifecycle(
                     "llm_response",
                     LLMResponseEvent(
@@ -709,7 +830,6 @@ class ConversationAgent:
                     estimated_completion,
                 )
 
-            # Observer lifecycle hook: llm_response (fail-open, non-blocking).
             await self._emit_lifecycle(
                 "llm_response",
                 LLMResponseEvent(
@@ -735,7 +855,6 @@ class ConversationAgent:
             self._trace_turn(facts, assessment, state)
 
             # ── Steps 7-10: conditional on facts + assessment ──
-
             yield StreamEvent(
                 event_type=StreamEventType.STEP_COMPLETE,
                 run_id=run_id,
@@ -750,16 +869,12 @@ class ConversationAgent:
                     len(facts.tool_calls),
                     [tc.name for tc in facts.tool_calls],
                 )
-                # Expand lazy registry for any tools the LLM requested
-                # (skip ask_user / cognitive primitives — they're built-in,
-                # not in the registry)
                 from arcana.runtime.cognitive import is_cognitive_tool
 
                 if self._lazy_registry:
                     for tc in facts.tool_calls:
                         if tc.name != ASK_USER_TOOL_NAME and not is_cognitive_tool(tc.name):
                             self._lazy_registry.get_tool_on_demand(tc.name)
-                    # Refresh active tools and token cost for next turn
                     active_tools = self._lazy_registry.to_openai_tools() or []
                     active_tools.append(self._ask_user_tool_schema())
                     active_tools.extend(self._cognitive_tool_schemas())
@@ -768,9 +883,6 @@ class ConversationAgent:
                         + self._ask_user_token_cost
                         + self._cognitive_token_cost
                     )
-
-                # Yield TOOL_START events before execution
-                import time as _time
 
                 _tool_start_times: dict[str, float] = {}
                 for tc in facts.tool_calls:
@@ -801,13 +913,11 @@ class ConversationAgent:
                     facts.tool_calls, run_id=run_id, trace_ctx=trace_ctx,
                 )
 
-                # Yield INPUT_NEEDED events from ask_user calls
                 for ev in ask_user_events:
                     yield ev
 
                 messages = self._add_tool_messages(messages, facts, results)
 
-                # Yield TOOL_END events after execution
                 for result in results:
                     duration_ms: int | None = None
                     start_t = _tool_start_times.get(result.tool_call_id or "")
@@ -853,8 +963,7 @@ class ConversationAgent:
                         )
                         break  # one diagnosis per turn
 
-                # 10b. Repeat-call / spin observation (factual feedback only;
-                #      LLM decides whether to pivot, change args, or finish).
+                # 10b. Repeat-call / spin observation
                 repeat_notes: list[str] = []
                 for tc, res in zip(facts.tool_calls, results, strict=False):
                     if tc.name == ASK_USER_TOOL_NAME and not self._has_input_handler:
@@ -914,61 +1023,14 @@ class ConversationAgent:
             # 7b-9b. Completed
             elif assessment.completed:
                 answer = (assessment.answer or facts.assistant_text or "").strip()
-                # Structured-output + tools final formatting turn: because tool
-                # turns run without response_format across all providers (so
-                # tools never loop/stall), format the verified answer into the
-                # target JSON schema on a dedicated tools=None turn unless the
-                # answer is already a valid JSON object with all required keys.
                 if self._response_format_schema is not None and turn_has_user_tools:
-                    import json as _json
-
-                    from arcana.utils.text import strip_code_fences
-
-                    required_keys = set(self._response_format_schema.get("required") or [])
-                    is_valid_json = False
-                    if answer:
-                        try:
-                            parsed_candidate = _json.loads(strip_code_fences(answer))
-                            is_valid_json = isinstance(
-                                parsed_candidate, dict
-                            ) and required_keys.issubset(parsed_candidate.keys())
-                        except (ValueError, TypeError):
-                            is_valid_json = False
-                    if not is_valid_json:
-                        fmt_messages = [
-                            *curated,
-                            Message(role=MessageRole.ASSISTANT, content=answer),
-                            Message(
-                                role=MessageRole.USER,
-                                content=(
-                                    "Format your verified answer above strictly as a single valid "
-                                    "JSON object matching the required schema. Populate every field "
-                                    "only from observed tool results and facts above; never invent "
-                                    "placeholder values."
-                                ),
-                            ),
-                        ]
-                        fmt_request = LLMRequest(
-                            messages=fmt_messages,
-                            tools=None,
-                            response_format=self._response_format_schema,
-                        )
-                        fmt_response = await self.gateway.generate(
-                            request=fmt_request,
-                            config=config,
-                            trace_ctx=trace_ctx,
-                        )
-                        if fmt_response.usage:
-                            state = state.model_copy(
-                                update={
-                                    "tokens_used": state.tokens_used + fmt_response.usage.total_tokens,
-                                    "cost_usd": state.cost_usd + fmt_response.usage.cost_estimate,
-                                }
-                            )
-                            if self.budget_tracker:
-                                self.budget_tracker.add_usage(fmt_response.usage)
-                        if fmt_response.content:
-                            answer = fmt_response.content.strip()
+                    answer, state = await self._finalize_structured_output(
+                        answer=answer,
+                        curated=curated,
+                        config=config,
+                        trace_ctx=trace_ctx,
+                        state=state,
+                    )
                 state = state.model_copy(
                     update={
                         "status": ExecutionStatus.COMPLETED,
@@ -995,11 +1057,8 @@ class ConversationAgent:
                 )
 
             # ── Steps 11-13: happen EVERY turn ──
-
-            # 11. Increment turn
             state = state.increment_step()
 
-            # 12. Track tokens
             cost_overshoot_exc: BudgetExceededError | None = None
             if facts.usage:
                 state = state.model_copy(
@@ -1010,11 +1069,6 @@ class ConversationAgent:
                 )
                 if self.budget_tracker:
                     self.budget_tracker.add_usage(facts.usage)
-                    # Enforce max_cost_usd immediately when a single call overshoots
-                    # the cost cap so a run cannot silently return "completed" after
-                    # spending multiples of max_cost_usd. Defer raise until after
-                    # self._state and TURN_END are synchronized so Runtime totals
-                    # and observer hooks still record the actual spent usage.
                     if (
                         self._on_budget_exceeded == "raise"
                         and self.budget_tracker.max_cost_usd is not None
@@ -1026,7 +1080,6 @@ class ConversationAgent:
                             budget_type="cost",
                         )
 
-            # Yield TURN_END event
             yield StreamEvent(
                 event_type=StreamEventType.TURN_END,
                 run_id=run_id,
@@ -1048,9 +1101,6 @@ class ConversationAgent:
             )
 
             # Record messages added this turn so `recall` can serve them.
-            # When nothing was appended (terminal turn with completed text
-            # only), include the assistant's final text as the turn's
-            # single message so recall still works.
             turn_messages = [
                 m.model_dump() for m in messages[_turn_start_idx:]
             ]
@@ -1065,7 +1115,6 @@ class ConversationAgent:
                 self._current_turn, turn_messages,
             )
 
-            # Keep _state in sync so cancellation / budget errors preserve budget data
             self._state = state
 
             if cost_overshoot_exc is not None:
@@ -1078,8 +1127,6 @@ class ConversationAgent:
                     from arcana.contracts.trace import TraceContext as _TC
                     from arcana.runtime._conversation_checkpoint import serialize_messages
 
-                    # Sync full conversation messages (including tool_calls /
-                    # tool_call_id / multimodal blocks) for lossless resume.
                     state = state.model_copy(
                         update={"messages": serialize_messages(messages)}
                     )
@@ -1087,10 +1134,8 @@ class ConversationAgent:
                         state, _TC(run_id=state.run_id), reason=reason
                     )
 
-            # Advance spine: next turn's TURN event links back to this one.
             prev_turn_step_id = turn_step_id
 
-            # Exit if terminal
             if assessment.completed or assessment.failed:
                 break
 
@@ -1104,20 +1149,12 @@ class ConversationAgent:
             state = state.model_copy(
                 update={
                     "status": ExecutionStatus.FAILED,
-                    "last_error": f"max_turns ({self.max_turns}) exhausted",
+                    "last_error": f"max_turns ({state.max_steps or self.max_turns}) exhausted",
                 }
             )
 
         self._final_messages = messages
         self._state = state
-
-        yield StreamEvent(
-            event_type=StreamEventType.RUN_COMPLETE,
-            run_id=run_id,
-            content=state.working_memory.get("answer", ""),
-            tokens_used=state.tokens_used,
-            cost_usd=state.cost_usd,
-        )
 
     @property
     def final_messages(self) -> list[Message]:
