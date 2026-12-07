@@ -104,6 +104,36 @@ def should_checkpoint(
     return None
 
 
+def build_run_config_snapshot(agent: ConversationAgent) -> dict[str, Any]:
+    """Build the ``_arcana_run_config`` snapshot persisted in checkpoints."""
+    effective_cfg = agent._resolve_model_config()
+    explicit_skills = list(getattr(agent._context_builder, "_explicit_skills", []) or [])
+    bound_tools = (
+        sorted(agent.tool_gateway.registry.list_tools())
+        if agent.tool_gateway is not None
+        else []
+    )
+    snapshot: dict[str, Any] = {
+        "provider": effective_cfg.provider,
+        "model_id": effective_cfg.model_id,
+        "temperature": effective_cfg.temperature,
+        "max_tokens": effective_cfg.max_tokens,
+        "timeout_ms": effective_cfg.timeout_ms,
+        "system_prompt": agent.system_prompt,
+        "max_turns": agent.max_turns,
+        "auto_route": agent._auto_route,
+        "skills": explicit_skills,
+        "tools": bound_tools,
+    }
+    if agent._response_format_schema is not None:
+        snapshot["response_format_schema"] = agent._response_format_schema
+    if getattr(agent, "_has_max_context_tokens_override", False):
+        snapshot["max_context_tokens"] = getattr(
+            agent, "_max_context_tokens_override", None
+        )
+    return snapshot
+
+
 async def pause_for_budget(
     agent: ConversationAgent,
     state: AgentState,
@@ -127,40 +157,18 @@ async def pause_for_budget(
     # Persist run-level config so Runtime.resume() restores the exact
     # provider, model, system_prompt, response_format_schema, and per-run
     # execution parameters used before pause.
-    effective_cfg = agent._resolve_model_config()
-    explicit_skills = list(getattr(agent._context_builder, "_explicit_skills", []) or [])
-    bound_tools = (
-        sorted(agent.tool_gateway.registry.list_tools())
-        if agent.tool_gateway is not None
-        else []
-    )
-    run_config_snapshot: dict[str, Any] = {
-        "provider": effective_cfg.provider,
-        "model_id": effective_cfg.model_id,
-        "temperature": effective_cfg.temperature,
-        "max_tokens": effective_cfg.max_tokens,
-        "timeout_ms": effective_cfg.timeout_ms,
-        "system_prompt": agent.system_prompt,
-        "max_turns": agent.max_turns,
-        "auto_route": agent._auto_route,
-        "skills": explicit_skills,
-        "tools": bound_tools,
-    }
-    if agent._response_format_schema is not None:
-        run_config_snapshot["response_format_schema"] = agent._response_format_schema
-    if getattr(agent, "_has_max_context_tokens_override", False):
-        run_config_snapshot["max_context_tokens"] = getattr(
-            agent, "_max_context_tokens_override", None
-        )
-
     updated_wm: dict[str, Any] = {
         **state.working_memory,
-        "_arcana_run_config": run_config_snapshot,
+        "_arcana_run_config": build_run_config_snapshot(agent),
     }
     if agent._cognitive_handler.pin_state.entries:
         updated_wm["_arcana_pins"] = agent._cognitive_handler.pin_state.model_dump(
             mode="json"
         )
+    else:
+        # Explicitly clear any stale pins from earlier checkpoints so unpinned
+        # entries cannot resurrect on resume.
+        updated_wm.pop("_arcana_pins", None)
 
     state = state.model_copy(
         update={
@@ -222,12 +230,7 @@ async def resume_conversation(
     # Rebuild CognitiveHandler._turn_log grouped by _turn (M1) so `recall`
     # continues working for pre-pause turns after resume even when
     # `trace_include_prompt_snapshots=False` (the default).
-    turns_grouped: dict[int, list[dict[str, Any]]] = {}
-    for m in messages:
-        if m._turn is not None and m._turn >= 1:
-            turns_grouped.setdefault(m._turn, []).append(m.model_dump())
-    for t_num in sorted(turns_grouped):
-        agent._cognitive_handler.record_turn(t_num, turns_grouped[t_num])
+    agent._cognitive_handler.rebuild_turn_log_from_messages(messages)
 
     agent._context_builder.set_goal(goal)
     agent._last_checkpoint_budget_ratio = 0.0

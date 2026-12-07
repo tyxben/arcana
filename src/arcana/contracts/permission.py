@@ -162,3 +162,58 @@ class PermissionPolicy(BaseModel):
             scope=self.default_scope,
             matched_rule_id=None,
         )
+
+
+_ACTION_SEVERITY: dict[PermissionAction, int] = {
+    PermissionAction.ALLOW: 0,
+    PermissionAction.ASK: 1,
+    PermissionAction.DENY: 2,
+}
+
+
+class CompositePermissionPolicy(PermissionPolicy):
+    """Monotonically narrowed permission policy composed of ordered layers.
+
+    Evaluates every component policy and returns the **most restrictive**
+    decision (``DENY > ASK > ALLOW``). A child/per-agent policy can further
+    restrict a parent/pool policy, but can never widen it (e.g., an agent
+    policy with ``ALLOW`` cannot bypass a pool ``DENY`` or ``ASK``).
+    """
+
+    policies: list[PermissionPolicy] = Field(default_factory=list)
+
+    def evaluate(self, request: PermissionRequest) -> PermissionDecision:
+        if not self.policies:
+            return super().evaluate(request)
+        strictest = self.policies[0].evaluate(request)
+        strictest_rank = _ACTION_SEVERITY[strictest.action]
+        for policy in self.policies[1:]:
+            decision = policy.evaluate(request)
+            rank = _ACTION_SEVERITY[decision.action]
+            if rank > strictest_rank:
+                strictest = decision
+                strictest_rank = rank
+        return strictest
+
+
+def narrow_permission_policy(
+    parent: PermissionPolicy | None,
+    child: PermissionPolicy | None,
+) -> PermissionPolicy | None:
+    """Compose ``parent`` and ``child`` policies with monotonic narrowing.
+
+    - If only one is provided, return it directly.
+    - If both are provided, return a :class:`CompositePermissionPolicy` that
+      enforces the stricter decision (``DENY > ASK > ALLOW``) across both.
+    """
+    if parent is None:
+        return child
+    if child is None:
+        return parent
+    layers: list[PermissionPolicy] = []
+    for p in (parent, child):
+        if isinstance(p, CompositePermissionPolicy):
+            layers.extend(p.policies)
+        else:
+            layers.append(p)
+    return CompositePermissionPolicy(policies=layers)

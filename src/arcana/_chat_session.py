@@ -140,11 +140,19 @@ class ChatSession:
         self._confirmation_callback = _confirmation_callback
 
         # Persistent state across send() calls
+        from arcana.contracts.cognitive import PinState
         from arcana.contracts.llm import Message, MessageRole
 
         self._messages: list[Message] = [
             Message(role=MessageRole.SYSTEM, content=self._system_prompt),
         ]
+        # Session-local cognitive state persisted across send()/stream() calls
+        # so turn numbering stays monotonic, recall(turn=1) always resolves to
+        # the true earlier turn (even after max_history trimming), and pins
+        # survive across sends without leaking across pool agents.
+        self._pin_state: PinState = PinState()
+        self._session_turn_log: dict[int, list[dict[str, Any]]] = {}
+        self._next_turn_offset: int = 0
 
         # Shared budget tracker for the entire chat session
         if _budget_tracker is not None:
@@ -240,24 +248,9 @@ class ChatSession:
             answer = state.working_memory.get("answer", "") if state else ""
             self._last_run_id = state.run_id if state else ""
 
-            # 5. Update persistent state from agent's final messages
+            # 5. Update persistent state from agent's final messages & cognitive log
             self._messages = agent.final_messages
-
-            # ConversationAgent does not append the final answer to messages
-            # when the turn is assessed as "completed" (it stores it in
-            # working_memory instead). For multi-turn chat we need the
-            # assistant reply in the history so the next send() sees it.
-            if answer:
-                from arcana.contracts.llm import Message, MessageRole
-
-                last_is_assistant = (
-                    self._messages
-                    and self._messages[-1].role == MessageRole.ASSISTANT
-                )
-                if not last_is_assistant:
-                    self._messages.append(
-                        Message(role=MessageRole.ASSISTANT, content=answer)
-                    )
+            self._sync_cognitive_state_from_agent(agent, answer=answer)
 
             self._total_tokens += turn_tokens
             self._total_cost_usd += turn_cost
@@ -345,20 +338,8 @@ class ChatSession:
         self._last_run_id = state.run_id if state else ""
 
         self._messages = agent.final_messages
-
-        # Ensure final assistant answer is in message history (see send())
         answer = state.working_memory.get("answer", "") if state else ""
-        if answer:
-            from arcana.contracts.llm import Message, MessageRole
-
-            last_is_assistant = (
-                self._messages
-                and self._messages[-1].role == MessageRole.ASSISTANT
-            )
-            if not last_is_assistant:
-                self._messages.append(
-                    Message(role=MessageRole.ASSISTANT, content=answer)
-                )
+        self._sync_cognitive_state_from_agent(agent, answer=answer)
 
         self._total_tokens += turn_tokens
         self._total_cost_usd += turn_cost
@@ -415,7 +396,7 @@ class ChatSession:
                 extra_metadata=self._extra_trace_metadata,
             )
 
-        return assemble_agent_for_runtime(
+        agent = assemble_agent_for_runtime(
             self._runtime,
             model_config=model_config,
             tool_gateway=self._resolve_tool_gateway(trace_writer=trace_writer),
@@ -430,6 +411,60 @@ class ChatSession:
                 goal_for_context=goal,
             ),
         )
+        # Seed session-local cognitive state (prior turns + pins) onto the
+        # freshly constructed agent so recall/pin remain consistent across sends.
+        for t_num in sorted(self._session_turn_log):
+            agent._cognitive_handler.record_turn(t_num, self._session_turn_log[t_num])
+        if self._pin_state.entries:
+            agent._cognitive_handler.pin_state = self._pin_state
+            if hasattr(agent._context_builder, "set_pin_state"):
+                agent._context_builder.set_pin_state(self._pin_state)
+        return agent
+
+    def _sync_cognitive_state_from_agent(self, agent: Any, *, answer: str) -> None:
+        """Persist final assistant reply (with monotonic ``_turn``), turn log, and pins."""
+        from arcana.contracts.cognitive import PinState
+        from arcana.contracts.llm import Message, MessageRole
+
+        prev_offset = self._next_turn_offset
+        handler = getattr(agent, "_cognitive_handler", None)
+        if handler is not None:
+            pin_state = getattr(handler, "pin_state", None)
+            if isinstance(pin_state, PinState):
+                self._pin_state = pin_state
+            turn_log = getattr(handler, "_turn_log", None)
+            if isinstance(turn_log, list):
+                for idx, turn_msgs in enumerate(turn_log, start=1):
+                    if turn_msgs:
+                        self._session_turn_log[idx] = list(turn_msgs)
+            max_turn_fn = getattr(handler, "max_turn", None)
+            handler_max = max_turn_fn() if callable(max_turn_fn) else 0
+            if isinstance(handler_max, int) and not isinstance(handler_max, bool):
+                self._next_turn_offset = max(self._next_turn_offset, handler_max)
+
+        raw_current_turn = getattr(agent, "_current_turn", 0)
+        current_turn = (
+            raw_current_turn
+            if isinstance(raw_current_turn, int)
+            and not isinstance(raw_current_turn, bool)
+            else 0
+        )
+        final_turn = max(current_turn, self._next_turn_offset)
+        if answer:
+            if final_turn <= prev_offset:
+                final_turn = prev_offset + 1
+            last_is_assistant = (
+                bool(self._messages)
+                and self._messages[-1].role == MessageRole.ASSISTANT
+            )
+            if not last_is_assistant:
+                asst_msg = Message(role=MessageRole.ASSISTANT, content=answer)
+                asst_msg._turn = final_turn
+                asst_msg._origin_index = len(self._messages)
+                self._messages.append(asst_msg)
+                if final_turn not in self._session_turn_log:
+                    self._session_turn_log[final_turn] = [asst_msg.model_dump()]
+                    self._next_turn_offset = max(self._next_turn_offset, final_turn)
 
     def _resolve_cognitive_primitives(self) -> list[str]:
         """Resolve the effective cognitive_primitives list for this session.
@@ -477,13 +512,16 @@ class ChatSession:
         if self._confirmation_callback is not None or self._permission_policy is not None:
             base = self._runtime._tool_gateway
             if base is not None:
+                from arcana.contracts.permission import narrow_permission_policy
                 from arcana.tool_gateway.gateway import ToolGateway
 
                 return ToolGateway(
                     registry=base.registry,
-                    trace_writer=base.trace_writer,
+                    trace_writer=effective_tw,
                     granted_capabilities=set(base.granted_capabilities),
-                    permission_policy=self._permission_policy or base.permission_policy,
+                    permission_policy=narrow_permission_policy(
+                        base.permission_policy, self._permission_policy
+                    ),
                     confirmation_callback=(
                         self._confirmation_callback
                         if self._confirmation_callback is not None

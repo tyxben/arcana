@@ -287,6 +287,26 @@ class CognitiveHandler:
     def max_turn(self) -> int:
         return len(self._turn_log)
 
+    def rebuild_turn_log_from_messages(self, messages: list[Any]) -> int:
+        """Populate ``_turn_log`` from messages carrying ``_turn`` metadata.
+
+        Groups messages by 1-indexed ``_turn`` and records each turn into
+        ``_turn_log`` (without erasing turns already seeded, e.g. from a
+        ``ChatSession`` whose ``max_history`` trimmed older messages).
+
+        Returns:
+            Highest ``_turn`` value observed across ``messages`` (0 if none).
+        """
+        turns_grouped: dict[int, list[dict[str, Any]]] = {}
+        for m in messages:
+            t_num = getattr(m, "_turn", None)
+            if isinstance(t_num, int) and not isinstance(t_num, bool) and t_num >= 1:
+                turns_grouped.setdefault(t_num, []).append(m.model_dump())
+        for t_num in sorted(turns_grouped):
+            if t_num > len(self._turn_log) or not self._turn_log[t_num - 1]:
+                self.record_turn(t_num, turns_grouped[t_num])
+        return max(turns_grouped, default=0)
+
     # ------------------------------------------------------------------
     # Recall
     # ------------------------------------------------------------------
