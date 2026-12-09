@@ -1484,10 +1484,32 @@ class ConversationAgent:
         args: dict[str, Any],
         result: dict[str, Any],
     ) -> None:
-        """Emit a COGNITIVE_PRIMITIVE trace event for observability."""
+        """Emit a COGNITIVE_PRIMITIVE trace event for observability.
+
+        Honors ``_trace_include_turn_content``: when ``False`` (default),
+        ``recall`` message bodies are redacted to counts/char totals so large
+        recalled payloads never bypass trace minimization.
+        """
         if not self.trace_writer:
             return
         from arcana.contracts.trace import EventType, TraceEvent
+
+        traced_result: dict[str, Any] = result
+        if (
+            primitive == "recall"
+            and not self._trace_include_turn_content
+            and isinstance(result.get("messages"), list)
+        ):
+            msgs = result["messages"]
+            total_chars = sum(
+                len(str(m.get("content", ""))) for m in msgs if isinstance(m, dict)
+            )
+            traced_result = {
+                k: v for k, v in result.items() if k != "messages"
+            }
+            traced_result["message_count"] = len(msgs)
+            traced_result["total_chars"] = total_chars
+            traced_result["messages_redacted"] = True
 
         self.trace_writer.write(
             TraceEvent(
@@ -1497,7 +1519,7 @@ class ConversationAgent:
                 metadata={
                     "primitive": primitive,
                     "args": args,
-                    "result": result,
+                    "result": traced_result,
                 },
             )
         )
@@ -1549,14 +1571,16 @@ class ConversationAgent:
             _MIN_TOOL_RESULT_CHARS,
         )
         strategy = getattr(self._context_builder, "_strategy", None)
+        strategy_mode = getattr(strategy, "mode", "adaptive")
         spill_chars = getattr(strategy, "tool_result_spill_chars", None)
         spill_preview_chars = getattr(strategy, "tool_result_spill_preview_chars", 800)
         recall_enabled = bool(getattr(self._context_builder, "_recall_enabled", False))
 
         # Tool result messages (one per result). Successful oversized payloads
-        # spill inline on arrival (DSH Inline & Spill) so they never spike turn-1
-        # tokens or require mutating the prefix later, while _verbatim_content
-        # preserves the full payload for lossless recall(ref="tN#cM").
+        # spill inline on arrival ONLY when explicitly opted in, mode != "off",
+        # and `recall` is enabled (otherwise omitted text would be permanently
+        # unreachable). _verbatim_content is bounded by max_chars so checkpoints
+        # cannot grow unbounded.
         from arcana.runtime.cognitive import is_cognitive_tool
         from arcana.utils.tokens import estimate_tokens
 
@@ -1565,13 +1589,24 @@ class ConversationAgent:
             verbatim: str | None = None
             if (
                 result.success
+                and recall_enabled
+                and strategy_mode != "off"
                 and not is_cognitive_tool(result.name)
                 and isinstance(spill_chars, int)
                 and spill_chars > 0
                 and raw_output
                 and len(raw_output) > spill_chars
             ):
-                verbatim = raw_output
+                # Reserve headroom for recall()'s JSON envelope so a recalled
+                # capped payload never gets sliced mid-JSON by max_chars.
+                verbatim_max_chars = max(max_chars - 2048, 4096)
+                if len(raw_output) > verbatim_max_chars:
+                    verbatim = (
+                        raw_output[:verbatim_max_chars]
+                        + f"\n[truncated: {len(raw_output)} chars total]"
+                    )
+                else:
+                    verbatim = raw_output
                 half = max(spill_preview_chars // 2, 100)
                 if len(raw_output) > half * 2:
                     omitted = len(raw_output) - half * 2
@@ -1592,7 +1627,7 @@ class ConversationAgent:
                 tool_part = f" tool={result.name}" if result.name else ""
                 recall_part = (
                     f' · recall(ref="{ref_str}")'
-                    if (recall_enabled and turn_num is not None)
+                    if turn_num is not None
                     else ""
                 )
                 content = (

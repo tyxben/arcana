@@ -167,7 +167,64 @@ class TestCommittedCompactionOpAndPrefixStability:
         assert gw.generate.call_count == 2
         assert len(builder._compactions) == 1
         assert builder._compactions[0].end_index > exported["ops"][0]["end_index"]
-        assert any("[arcana:summary" in _content_text(m.content) for m in out_t24)
+        summary_t24 = next(
+            _content_text(m.content)
+            for m in out_t24
+            if "[arcana:summary" in _content_text(m.content)
+        )
+        # 2nd consolidated compaction MUST preserve valid citation `(t2)` from
+        # epoch 1 instead of stripping it as an invalid ref!
+        assert "(t2)" in summary_t24
+        assert builder._last_invalid_summary_refs == []
+        assert 2 in builder._compactions[0].turns_covered
+
+    def test_v14_defaults_keep_spill_and_prefix_compaction_opt_in(self) -> None:
+        default_strategy = ContextStrategy()
+        assert default_strategy.tool_result_spill_chars is None
+        assert default_strategy.prefix_cache_compaction is False
+
+    @pytest.mark.asyncio
+    async def test_prefix_cache_compaction_falls_back_when_prefix_contains_tool_blocks(
+        self,
+    ) -> None:
+        """Anthropic rejects tool_use/tool_result history when tools=None;
+        same-prefix compaction must automatically fall back to standalone summary."""
+        gw = _make_mock_summary_gateway("- Tool step completed (t1)")
+        builder = WorkingSetBuilder(
+            identity="System prompt.",
+            token_budget=TokenBudget(total_window=4000, response_reserve=200),
+            gateway=gw,
+            strategy=ContextStrategy(
+                prefix_cache_compaction=True,
+                tool_result_prune_min_utilization=0.0,
+            ),
+        )
+        msgs: list[Message] = [Message(role=MessageRole.SYSTEM, content="System prompt.")]
+        for t in range(1, 13):
+            u = Message(role=MessageRole.USER, content=f"Turn {t} " + ("alpha " * 250))
+            u._turn = t
+            a = Message(
+                role=MessageRole.ASSISTANT,
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(id=f"tc_{t}", name="read_file", arguments="{}")
+                ],
+            )
+            a._turn = t
+            tr = Message(
+                role=MessageRole.TOOL,
+                content=f"Result {t} " + ("beta " * 100),
+                tool_call_id=f"tc_{t}",
+            )
+            tr._turn = t
+            msgs.extend([u, a, tr])
+
+        await builder.abuild_conversation_context(msgs, turn=13)
+        assert gw.generate.call_count == 1
+        req = gw.generate.call_args[0][0]
+        # Must fall back to standalone 2-message text summarizer (zero tool_calls/tool msgs)
+        assert len(req.messages) == 2
+        assert all(m.role != MessageRole.TOOL and not m.tool_calls for m in req.messages)
 
     @pytest.mark.asyncio
     async def test_prefix_cache_compaction_replays_warm_prefix_vs_standalone(self) -> None:
@@ -522,38 +579,132 @@ class TestInlineAndSpillWithRecall:
         assert middle_needle in str(resumed.output)
 
     @pytest.mark.asyncio
-    async def test_spill_marker_omits_recall_hint_when_recall_disabled(self) -> None:
+    async def test_spill_disabled_when_recall_off_or_mode_off(self) -> None:
+        """Even if tool_result_spill_chars is set, never spill when recall is
+        disabled (would lose data permanently) or when strategy.mode == 'off'."""
+        payload = "Z" * 20_000
+
         @arcana.tool()
         def big_tool() -> str:
-            return "A" * 20_000
+            return payload
 
+        for primitives, mode in (([], "adaptive"), (["recall"], "off")):
+            rt = arcana.Runtime(
+                providers={"deepseek": "sk-test"},
+                tools=[big_tool],
+                config=arcana.RuntimeConfig(cognitive_primitives=primitives),
+                context_strategy=ContextStrategy(
+                    mode=mode,
+                    tool_result_spill_chars=16_000,
+                ),
+            )
+            seen_inline = ""
+            step = 0
+
+            async def handler(
+                request: Any, config: Any, trace_ctx: Any = None
+            ) -> LLMResponse:
+                nonlocal step, seen_inline
+                step += 1
+                if step == 1:
+                    return LLMResponse(
+                        content=None,
+                        tool_calls=[
+                            ToolCallRequest(id="c1", name="big_tool", arguments="{}")
+                        ],
+                        model="mock",
+                        usage=TokenUsage(
+                            prompt_tokens=10, completion_tokens=5, total_tokens=15
+                        ),
+                        finish_reason="tool_calls",
+                    )
+                seen_inline = next(
+                    _content_text(m.content)
+                    for m in request.messages
+                    if m.tool_call_id == "c1"
+                )
+                return LLMResponse(
+                    content="done",
+                    model="mock",
+                    usage=TokenUsage(
+                        prompt_tokens=10, completion_tokens=5, total_tokens=15
+                    ),
+                    finish_reason="stop",
+                )
+
+            _wire_scripted_gateway(rt, handler)
+            res = await rt.run("call big_tool")
+            assert res.success is True
+            assert seen_inline == payload, (
+                f"Should NOT spill when primitives={primitives}, mode={mode}"
+            )
+
+    @pytest.mark.asyncio
+    async def test_recall_trace_redacts_messages_by_default_and_caps_verbatim(
+        self, tmp_path: Path
+    ) -> None:
+        from arcana.contracts.trace import EventType
+        from arcana.trace.reader import TraceReader
+
+        secret_body = "TOP_SECRET_TRACE_BODY_" + ("X" * 17_000)
+
+        @arcana.tool()
+        def big_secret() -> str:
+            return secret_body
+
+        trace_dir = tmp_path / "traces"
         rt = arcana.Runtime(
             providers={"deepseek": "sk-test"},
-            tools=[big_tool],
-            config=arcana.RuntimeConfig(cognitive_primitives=[]),  # recall OFF
+            tools=[big_secret],
+            trace=True,
+            config=arcana.RuntimeConfig(
+                trace_dir=str(trace_dir),
+                trace_include_turn_content=False,
+                cognitive_primitives=["recall"],
+                max_context_tokens=10_000,
+            ),
+            context_strategy=ContextStrategy(
+                tool_result_spill_chars=5_000,
+                tool_result_spill_preview_chars=300,
+            ),
         )
 
-        seen_inline = ""
         step = 0
+        recalled_content = ""
 
         async def handler(request: Any, config: Any, trace_ctx: Any = None) -> LLMResponse:
-            nonlocal step, seen_inline
+            nonlocal step, recalled_content
             step += 1
             if step == 1:
                 return LLMResponse(
                     content=None,
                     tool_calls=[
-                        ToolCallRequest(id="c1", name="big_tool", arguments="{}")
+                        ToolCallRequest(id="c1", name="big_secret", arguments="{}")
                     ],
                     model="mock",
                     usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
                     finish_reason="tool_calls",
                 )
-            seen_inline = next(
+            if step == 2:
+                return LLMResponse(
+                    content=None,
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="c2", name="recall", arguments='{"ref":"t1#c1"}'
+                        )
+                    ],
+                    model="mock",
+                    usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                    finish_reason="tool_calls",
+                )
+            rec_msg = next(
                 _content_text(m.content)
                 for m in request.messages
-                if m.tool_call_id == "c1"
+                if m.tool_call_id == "c2"
             )
+            rec_payload = json.loads(rec_msg)
+            tool_entries = [m for m in rec_payload["messages"] if m["role"] == "tool"]
+            recalled_content = tool_entries[0]["content"]
             return LLMResponse(
                 content="done",
                 model="mock",
@@ -562,7 +713,27 @@ class TestInlineAndSpillWithRecall:
             )
 
         _wire_scripted_gateway(rt, handler)
-        res = await rt.run("call big_tool")
+        res = await rt.run("fetch and recall")
         assert res.success is True
-        assert seen_inline.startswith("[arcana:spilled ref=t1#c1 tool=big_tool")
-        assert "recall(" not in seen_inline
+
+        # Verbatim storage must be capped at max_chars (10_000) rather than
+        # allowing unbounded payloads into checkpoints.
+        assert len(recalled_content) < len(secret_body)
+        assert f"[truncated: {len(secret_body)} chars total]" in recalled_content
+        assert recalled_content.startswith("TOP_SECRET_TRACE_BODY_")
+
+        reader = TraceReader(trace_dir=trace_dir)
+        events = reader.read_events(res.run_id)
+        recall_events = [
+            e
+            for e in events
+            if e.event_type == EventType.COGNITIVE_PRIMITIVE
+            and e.metadata.get("primitive") == "recall"
+        ]
+        assert len(recall_events) == 1
+        traced_res = recall_events[0].metadata["result"]
+        assert traced_res["found"] is True
+        assert traced_res["messages_redacted"] is True
+        assert "messages" not in traced_res
+        assert traced_res["message_count"] >= 1
+        assert "TOP_SECRET_TRACE_BODY_" not in json.dumps(traced_res)
