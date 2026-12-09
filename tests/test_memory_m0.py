@@ -119,7 +119,10 @@ def test_g8_extracted_fact_importance_and_source_metadata() -> None:
 
 
 def test_g3_pruning_uses_structured_tool_success_not_substrings() -> None:
-    strategy = ContextStrategy(tool_result_staleness_turns=2)
+    strategy = ContextStrategy(
+        tool_result_staleness_turns=2,
+        tool_result_prune_min_utilization=0.0,
+    )
     builder = WorkingSetBuilder(
         identity="You are helpful.",
         token_budget=TokenBudget(total_window=128_000),

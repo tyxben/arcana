@@ -193,17 +193,78 @@ def to_anthropic_request(request: LLMRequest, config: ModelConfig) -> dict[str, 
         }
 
     # Tools
+    prompt_caching = (
+        request.anthropic
+        and request.anthropic.prompt_caching is not False
+    ) or (request.anthropic is None)
     if request.tools:
         converted_tools = [_convert_tool_def(t) for t in request.tools]
         # Prompt caching: mark the last tool definition with cache_control
         # so that the entire tool schema prefix is cached across turns.
-        prompt_caching = (
-            request.anthropic
-            and request.anthropic.prompt_caching is not False
-        ) or (request.anthropic is None)
         if prompt_caching and converted_tools:
             converted_tools[-1]["cache_control"] = {"type": "ephemeral"}
         params["tools"] = converted_tools
+
+    # Prompt caching for multi-turn conversation history (v1.4.0, DSH-inspired):
+    # Mark the last non-thinking content block of the trailing message so the
+    # entire prior conversation prefix is cached across turns (90% discount),
+    # while staying within Anthropic's 4-breakpoint limit (system + tools +
+    # history <= 3). Single-turn requests (len < 2) are left untouched.
+    if prompt_caching and len(api_messages) >= 2:
+        existing_cc = 0
+        sys_val = params.get("system")
+        if isinstance(sys_val, list):
+            existing_cc += sum(
+                1 for b in sys_val if isinstance(b, dict) and "cache_control" in b
+            )
+        tools_val = params.get("tools")
+        if isinstance(tools_val, list):
+            existing_cc += sum(
+                1 for t in tools_val if isinstance(t, dict) and "cache_control" in t
+            )
+        for m in api_messages:
+            c = m.get("content")
+            if isinstance(c, list):
+                existing_cc += sum(
+                    1 for b in c if isinstance(b, dict) and "cache_control" in b
+                )
+
+        if existing_cc < 4:
+            # Walk backward to place one breakpoint on the latest cacheable block.
+            for idx in range(len(api_messages) - 1, -1, -1):
+                msg_dict = api_messages[idx]
+                content = msg_dict.get("content")
+                if isinstance(content, str) and content:
+                    api_messages[idx] = {
+                        **msg_dict,
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": content,
+                                "cache_control": {"type": "ephemeral"},
+                            }
+                        ],
+                    }
+                    break
+                if isinstance(content, list) and content:
+                    target_bidx: int | None = None
+                    for bidx in range(len(content) - 1, -1, -1):
+                        blk = content[bidx]
+                        if isinstance(blk, dict) and blk.get("type") not in (
+                            "thinking",
+                            "redacted_thinking",
+                        ):
+                            target_bidx = bidx
+                            break
+                    if target_bidx is not None:
+                        new_blocks = list(content)
+                        if "cache_control" not in new_blocks[target_bidx]:
+                            new_blocks[target_bidx] = {
+                                **new_blocks[target_bidx],
+                                "cache_control": {"type": "ephemeral"},
+                            }
+                            api_messages[idx] = {**msg_dict, "content": new_blocks}
+                        break
 
     # Seed
     if config.seed is not None:

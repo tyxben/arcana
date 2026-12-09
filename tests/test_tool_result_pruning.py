@@ -97,7 +97,11 @@ class TestOldToolResultsPruned:
     """Tool results beyond the staleness threshold must be pruned to summary."""
 
     def test_old_tool_results_pruned(self):
-        strategy = ContextStrategy(tool_result_staleness_turns=4, tool_result_prune_max_chars=200)
+        strategy = ContextStrategy(
+            tool_result_staleness_turns=4,
+            tool_result_prune_max_chars=200,
+            tool_result_prune_min_utilization=0.0,
+        )
         builder = WorkingSetBuilder(
             identity="You are helpful.",
             token_budget=TokenBudget(total_window=128000),
@@ -225,6 +229,7 @@ class TestPrunedMessagePreservesFirstNChars:
         strategy = ContextStrategy(
             tool_result_staleness_turns=2,
             tool_result_prune_max_chars=max_chars,
+            tool_result_prune_min_utilization=0.0,
         )
         builder = WorkingSetBuilder(
             identity="You are helpful.",
@@ -262,7 +267,11 @@ class TestTokensSavedCalculation:
     """tokens_saved must be correctly calculated."""
 
     def test_tokens_saved_positive(self):
-        strategy = ContextStrategy(tool_result_staleness_turns=2, tool_result_prune_max_chars=50)
+        strategy = ContextStrategy(
+            tool_result_staleness_turns=2,
+            tool_result_prune_max_chars=50,
+            tool_result_prune_min_utilization=0.0,
+        )
         builder = WorkingSetBuilder(
             identity="You are helpful.",
             token_budget=TokenBudget(total_window=128000),
@@ -286,7 +295,11 @@ class TestContextReportIncludesPruningStats:
     """ContextReport must include Phase 0 pruning statistics."""
 
     def test_report_has_pruning_stats(self):
-        strategy = ContextStrategy(tool_result_staleness_turns=2, tool_result_prune_max_chars=100)
+        strategy = ContextStrategy(
+            tool_result_staleness_turns=2,
+            tool_result_prune_max_chars=100,
+            tool_result_prune_min_utilization=0.0,
+        )
         builder = WorkingSetBuilder(
             identity="You are helpful.",
             token_budget=TokenBudget(total_window=128000),
@@ -386,7 +399,11 @@ class TestPhase0AsyncMethod:
 
     @pytest.mark.asyncio
     async def test_async_build_prunes_stale_tools(self):
-        strategy = ContextStrategy(tool_result_staleness_turns=2, tool_result_prune_max_chars=100)
+        strategy = ContextStrategy(
+            tool_result_staleness_turns=2,
+            tool_result_prune_max_chars=100,
+            tool_result_prune_min_utilization=0.0,
+        )
         builder = WorkingSetBuilder(
             identity="You are helpful.",
             token_budget=TokenBudget(total_window=128000),

@@ -173,7 +173,10 @@ class TestNoSummaryBudget:
 
 class TestStaleToolPruning:
     def test_pruned_indices_marked_in_decisions(self):
-        strategy = ContextStrategy(tool_result_staleness_turns=1)
+        strategy = ContextStrategy(
+            tool_result_staleness_turns=1,
+            tool_result_prune_min_utilization=0.0,
+        )
         builder = _builder(strategy=strategy)
 
         messages: list[Message] = [_msg(MessageRole.SYSTEM, "sys")]

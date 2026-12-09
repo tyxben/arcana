@@ -122,6 +122,7 @@ class TestUnifiedMarkersAndRecallGating:
         strategy = ContextStrategy(
             tool_result_staleness_turns=1,
             tool_result_prune_max_chars=40,
+            tool_result_prune_min_utilization=0.0,
         )
         msgs: list[Message] = [Message(role=MessageRole.SYSTEM, content="System.")]
         # Turn 1: assistant invokes file_read, tool returns long content (msg.name=None)
@@ -365,6 +366,7 @@ class TestM1EndToEndEvals:
             context_strategy=ContextStrategy(
                 tool_result_staleness_turns=1,
                 tool_result_prune_max_chars=60,
+                tool_result_prune_min_utilization=0.0,
             ),
         )
 
