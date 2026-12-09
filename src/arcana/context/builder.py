@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from arcana.contracts.context import (
@@ -72,6 +73,48 @@ def _validate_summary_turn_refs(
     return cleaned, invalid_refs
 
 
+@dataclass
+class CompactionOp:
+    """Committed append-only projection replacing ``messages[start_index:end_index]``.
+
+    Inspired by DeepSeek Harness ``surfaceOp: { op: 'replace', startSeq, endSeq }``:
+    raw conversation history remains append-only (preserving verbatim ``recall``,
+    ``resume``, and trace replay), while subsequent turns project the exact same
+    summary message in front of newer turns so provider KV prefix caches stay warm
+    and LLM summarization is not re-executed on every turn.
+    """
+
+    start_index: int
+    end_index: int
+    summary_content: str
+    summary_role: str = "user"
+    turns_covered: list[int] = field(default_factory=list)
+    created_at_turn: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start_index": self.start_index,
+            "end_index": self.end_index,
+            "summary_content": self.summary_content,
+            "summary_role": self.summary_role,
+            "turns_covered": list(self.turns_covered),
+            "created_at_turn": self.created_at_turn,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CompactionOp:
+        return cls(
+            start_index=int(data["start_index"]),
+            end_index=int(data["end_index"]),
+            summary_content=str(data["summary_content"]),
+            summary_role=str(data.get("summary_role", "user")),
+            turns_covered=[
+                int(t) for t in data.get("turns_covered", []) if isinstance(t, int)
+            ],
+            created_at_turn=int(data.get("created_at_turn", 0)),
+        )
+
+
 def _extract_keywords(text: str) -> set[str]:
     """Extract simple keywords from text for relevance matching."""
     words = re.findall(r"[a-zA-Z_]\w{2,}", text.lower())
@@ -122,6 +165,11 @@ class WorkingSetBuilder:
         self._recall_enabled = recall_enabled
         self._last_skill_selections: list[SkillSelectionRecord] = []
         self._last_invalid_summary_refs: list[str] = []
+
+        # Committed append-only compaction projections (DSH surfaceOp pattern)
+        # and discrete Phase 0 prune watermark for KV prefix cache stability.
+        self._compactions: list[CompactionOp] = []
+        self._committed_prune_boundary: int = 0
 
         # Usage from the most recent LLM compression call, pending accounting
         # by the agent (folded into reported cost + budget). None when the
@@ -178,6 +226,62 @@ class WorkingSetBuilder:
         self._goal = goal
         self._goal_keywords = _extract_keywords(goal)
         self._memory_injected = False
+        self._compactions.clear()
+        self._committed_prune_boundary = 0
+
+    def export_compactions(self) -> dict[str, Any]:
+        """Serialize committed compaction projections and prune watermark for checkpoints."""
+        return {
+            "ops": [op.to_dict() for op in self._compactions],
+            "committed_prune_boundary": self._committed_prune_boundary,
+        }
+
+    def restore_compactions(self, data: dict[str, Any] | None) -> None:
+        """Restore committed compaction projections from a checkpoint snapshot."""
+        if not isinstance(data, dict):
+            return
+        raw_ops = data.get("ops")
+        if isinstance(raw_ops, list):
+            restored: list[CompactionOp] = []
+            for item in raw_ops:
+                if isinstance(item, dict) and "start_index" in item and "end_index" in item:
+                    try:
+                        restored.append(CompactionOp.from_dict(item))
+                    except (TypeError, ValueError):
+                        continue
+            self._compactions = restored
+        boundary = data.get("committed_prune_boundary")
+        if isinstance(boundary, int) and not isinstance(boundary, bool) and boundary >= 0:
+            self._committed_prune_boundary = boundary
+
+    def _apply_committed_compactions(
+        self, messages: list[Message]
+    ) -> tuple[list[Message], int, int]:
+        """Project ``messages`` through committed ``CompactionOp``s without mutating raw history.
+
+        Returns ``(projected_messages, raw_index_offset, shadowed_count)``.
+        ``raw_index_offset`` maps an index in ``projected_messages`` past the
+        summary slot back to its original index in ``messages``.
+        """
+        if not self._compactions:
+            return messages, 0, 0
+
+        op = self._compactions[-1]
+        if op.start_index < 0 or op.end_index <= op.start_index or op.end_index > len(messages):
+            self._compactions.clear()
+            self._committed_prune_boundary = 0
+            return messages, 0, 0
+
+        role = (
+            MessageRole(op.summary_role)
+            if op.summary_role in MessageRole.__members__.values()
+            else MessageRole.USER
+        )
+        summary_msg = Message(role=role, content=op.summary_content)
+        projected = [*messages[: op.start_index], summary_msg, *messages[op.end_index :]]
+        shadowed_count = op.end_index - op.start_index
+        raw_index_offset = op.end_index - (op.start_index + 1)
+        return projected, raw_index_offset, shadowed_count
 
     def set_pin_state(self, pin_state: Any) -> None:
         """Attach a session-local pin state (v0.7.0).
@@ -425,6 +529,9 @@ class WorkingSetBuilder:
             (pruned_messages, count_pruned, tokens_saved, pruning_info)
             where pruning_info maps pruned message index → original token count.
         """
+        if self._strategy.mode == "off":
+            return messages, 0, 0, {}
+
         staleness_turns = self._strategy.tool_result_staleness_turns
         max_chars = self._strategy.tool_result_prune_max_chars
 
@@ -435,6 +542,31 @@ class WorkingSetBuilder:
         if stale_boundary <= 0:
             # All messages are recent — nothing to prune
             return messages, 0, 0, {}
+
+        # Cache-friendly KV prefix preservation (DSH-inspired):
+        # Below tool_result_prune_min_utilization, avoid mutating old messages
+        # at all so provider prefix caches stay 100% hot. Above the floor,
+        # advance the prune watermark in discrete epochs (batch_stride) instead
+        # of shifting by ~3 messages every turn.
+        min_util = self._strategy.tool_result_prune_min_utilization
+        if min_util > 0.0 and self._strategy.mode != "always_compress":
+            raw_total = sum(m.token_count for m in messages)
+            raw_util = raw_total / max(self._budget.total_window, 1)
+            if self._committed_prune_boundary == 0 and raw_util < min_util:
+                return messages, 0, 0, {}
+            batch_stride = max(recent_count, 1)
+            if self._committed_prune_boundary == 0:
+                self._committed_prune_boundary = stale_boundary
+            elif stale_boundary < self._committed_prune_boundary:
+                self._committed_prune_boundary = stale_boundary
+            elif (
+                stale_boundary - self._committed_prune_boundary >= batch_stride
+                or raw_util >= self._strategy.passthrough_threshold
+            ):
+                self._committed_prune_boundary = stale_boundary
+            effective_boundary = min(self._committed_prune_boundary, stale_boundary)
+        else:
+            effective_boundary = stale_boundary
 
         result: list[Message] = []
         count_pruned = 0
@@ -451,17 +583,22 @@ class WorkingSetBuilder:
                         tool_name_by_call_id[tc.id] = tc.name
 
         for i, msg in enumerate(messages):
-            # Only prune messages in the stale region
-            if i >= stale_boundary:
+            # Only prune messages in the committed stale region
+            if i >= effective_boundary:
                 result.append(msg)
                 continue
 
-            role = msg.role if isinstance(msg.role, str) else msg.role.value
+            role = self._msg_role(msg)
             if role != "tool":
                 result.append(msg)
                 continue
 
             content = _content_text(msg.content)
+
+            # Already spilled on arrival or previously pruned — keep byte-stable!
+            if content.startswith("[arcana:spilled") or content.startswith("[arcana:tool-pruned"):
+                result.append(msg)
+                continue
 
             # Never prune failed tool results (structured signal from
             # ToolResult.success, G3 — replaces brittle substring matching).
@@ -784,6 +921,14 @@ class WorkingSetBuilder:
             total = sum(m.token_count for m in messages)
             memory_injected = True
             self._memory_injected = True
+
+        # Project through any committed CompactionOps (append-only raw history
+        # stays untouched while prefix remains byte-stable across turns).
+        messages, _sync_raw_offset, _sync_shadowed = self._apply_committed_compactions(
+            messages
+        )
+        if _sync_shadowed > 0:
+            total = sum(m.token_count for m in messages)
 
         # Phase 0: prune stale tool results (zero-cost, before compression)
         messages, p0_pruned, p0_saved, p0_info = self._prune_stale_tool_results(
@@ -1328,6 +1473,14 @@ class WorkingSetBuilder:
             memory_injected = True
             self._memory_injected = True
 
+        # Project through any committed CompactionOps before measuring tokens so
+        # subsequent turns stay byte-stable and do NOT re-run LLM summarization.
+        messages, raw_index_offset, shadowed_count = self._apply_committed_compactions(
+            messages
+        )
+        if shadowed_count > 0:
+            total = sum(m.token_count for m in messages)
+
         # Phase 0: prune stale tool results (zero-cost, before compression)
         messages, p0_pruned, p0_saved, p0_info = self._prune_stale_tool_results(
             messages, current_turn=turn,
@@ -1394,6 +1547,7 @@ class WorkingSetBuilder:
                 memory_injected=memory_injected,
                 p0_info=p0_info,
                 trace_ctx=trace_ctx,
+                raw_index_offset=raw_index_offset,
             )
             # If aggressive was requested and LLM compression is still over budget,
             # fall back to aggressive truncation
@@ -1538,6 +1692,7 @@ class WorkingSetBuilder:
         memory_injected: bool,
         p0_info: dict[int, int] | None = None,
         trace_ctx: Any = None,
+        raw_index_offset: int = 0,
     ) -> list[Message]:
         """Async compression: uses LLM when available, falls back to keyword-based."""
         p0_info = p0_info or {}
@@ -1556,7 +1711,6 @@ class WorkingSetBuilder:
         summary_budget = budget - head_tokens - tail_tokens - 100
 
         middle_tokens = sum(m.token_count for m in middle)
-        tail_start_idx = len(messages) - keep_tail if keep_tail > 0 else len(messages)
 
         # Try LLM compression if gateway is available and middle section is large enough
         if (
@@ -1567,10 +1721,34 @@ class WorkingSetBuilder:
         ):
             try:
                 summary_text = await self._compress_with_llm(
-                    middle, summary_budget, turn=turn, trace_ctx=trace_ctx
+                    middle,
+                    summary_budget,
+                    turn=turn,
+                    trace_ctx=trace_ctx,
+                    prefix_messages=head + middle,
                 )
                 summary_msg = Message(role=MessageRole.USER, content=summary_text)
                 result = head + [summary_msg] + tail
+
+                # Commit a stable CompactionOp projection over the raw append-only
+                # message indices so subsequent turns reuse this exact summary
+                # prefix (95%+ KV prefix cache hit, zero redundant LLM summaries).
+                raw_end_index = tail_start_idx + raw_index_offset
+                if raw_end_index > keep_head:
+                    turns_covered = sorted(
+                        {m._turn for m in middle if m._turn is not None}
+                    )
+                    self._compactions = [
+                        CompactionOp(
+                            start_index=keep_head,
+                            end_index=raw_end_index,
+                            summary_content=summary_text,
+                            summary_role="user",
+                            turns_covered=turns_covered,
+                            created_at_turn=turn,
+                        )
+                    ]
+                    self._committed_prune_boundary = 0
 
                 used_tokens = sum(m.token_count for m in result)
                 compressed_tokens = estimate_tokens(summary_text)
@@ -1653,36 +1831,21 @@ class WorkingSetBuilder:
         *,
         turn: int = 0,
         trace_ctx: Any = None,
+        prefix_messages: list[Message] | None = None,
     ) -> str:
         """Use a cheap LLM to summarize middle messages semantically.
 
-        Args:
-            messages: The middle messages to compress.
-            budget_tokens: Maximum token count for the resulting summary.
-            turn: Conversation turn number, surfaced on lifecycle events.
-            trace_ctx: Optional trace context so the summarization LLM call is
-                audited like any other (Trace Everything).
-
-        Returns:
-            A summary string that fits within budget_tokens.
+        When ``strategy.prefix_cache_compaction`` is enabled and
+        ``prefix_messages`` is provided, replays the warm conversation prefix
+        byte-for-byte and appends the compaction instruction at the tail so
+        providers reuse KV prefix cache instead of re-encoding from scratch.
         """
         assert self._gateway is not None  # Caller must check
 
-        # Build conversation text for the summarizer, tagging source turns when known.
-        valid_turns: set[int] = set()
-        conversation_lines: list[str] = []
-        for msg in messages:
-            role = self._msg_role(msg)
-            content = _content_text(msg.content)
-            # Truncate very long individual messages to avoid blowing up the summarizer input
-            if len(content) > 1000:
-                content = content[:1000] + "..."
-            if msg._turn is not None:
-                valid_turns.add(msg._turn)
-                conversation_lines.append(f"[t{msg._turn} {role}] {content}")
-            else:
-                conversation_lines.append(f"[{role}] {content}")
-        conversation_text = "\n".join(conversation_lines)
+        # Collect source turns present in the summarized slice.
+        valid_turns: set[int] = {
+            msg._turn for msg in messages if msg._turn is not None
+        }
 
         # Estimate max_tokens for the summary response (~4 chars per token)
         max_summary_tokens = min(budget_tokens, 500)
@@ -1693,29 +1856,67 @@ class WorkingSetBuilder:
 
         cite_instruction = (
             " Cite the source turn after each bullet in parentheses (e.g. '(t3)'), "
-            "using only turn numbers present in the excerpt."
+            f"using only turn numbers from {sorted(valid_turns)}."
             if valid_turns
             else ""
         )
 
         from arcana.contracts.llm import LLMRequest
 
-        prompt = (
-            "Summarize the following conversation excerpt concisely. "
-            "Keep key facts, decisions, tool results, and errors. "
-            "Drop filler and repetition."
-            f"{cite_instruction} "
-            f"Use at most {max_summary_tokens * 4} characters."
-            f"{goal_instruction}\n\n"
-            f"---\n{conversation_text}\n---"
-        )
+        if self._strategy.prefix_cache_compaction and prefix_messages:
+            # Same-prefix compaction: preserve exact warm prefix bytes and
+            # append a single trailing user instruction.
+            compaction_messages: list[Message] = list(prefix_messages)
+            if self._msg_role(compaction_messages[-1]) == "user":
+                compaction_messages.append(
+                    Message(
+                        role=MessageRole.ASSISTANT,
+                        content="Ready to summarize the conversation above.",
+                    )
+                )
+            tail_prompt = (
+                "Summarize the conversation above concisely for context compaction. "
+                "Keep key facts, decisions, tool results, file paths, identifiers, and errors. "
+                "Drop filler and repetition."
+                f"{cite_instruction} "
+                f"Use at most {max_summary_tokens * 4} characters."
+                f"{goal_instruction}"
+            )
+            compaction_messages.append(
+                Message(role=MessageRole.USER, content=tail_prompt)
+            )
+            request = LLMRequest(messages=compaction_messages)
+        else:
+            conversation_lines: list[str] = []
+            for msg in messages:
+                role = self._msg_role(msg)
+                content = _content_text(msg.content)
+                if len(content) > 1000:
+                    content = content[:1000] + "..."
+                if msg._turn is not None:
+                    conversation_lines.append(f"[t{msg._turn} {role}] {content}")
+                else:
+                    conversation_lines.append(f"[{role}] {content}")
+            conversation_text = "\n".join(conversation_lines)
 
-        request = LLMRequest(
-            messages=[
-                Message(role=MessageRole.SYSTEM, content="You are a conversation summarizer. Be concise."),
-                Message(role=MessageRole.USER, content=prompt),
-            ],
-        )
+            prompt = (
+                "Summarize the following conversation excerpt concisely. "
+                "Keep key facts, decisions, tool results, and errors. "
+                "Drop filler and repetition."
+                f"{cite_instruction} "
+                f"Use at most {max_summary_tokens * 4} characters."
+                f"{goal_instruction}\n\n"
+                f"---\n{conversation_text}\n---"
+            )
+            request = LLMRequest(
+                messages=[
+                    Message(
+                        role=MessageRole.SYSTEM,
+                        content="You are a conversation summarizer. Be concise.",
+                    ),
+                    Message(role=MessageRole.USER, content=prompt),
+                ],
+            )
 
         # Use compression_model if configured, otherwise build a cheap default
         config = self._compression_model

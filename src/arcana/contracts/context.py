@@ -182,6 +182,26 @@ class ContextStrategy(BaseModel):
     # Tool result pruning (Phase 0 — zero-cost, applied before compression)
     tool_result_staleness_turns: int = 4    # tool results older than N turns are stale
     tool_result_prune_max_chars: int = 200  # keep this many chars as summary
+    # Cache-friendly KV prefix preservation (v1.4.0, DSH-inspired):
+    # Skip Phase 0 sliding-window pruning when window utilization is below this
+    # floor (default 0.35), and advance the prune boundary in discrete epochs
+    # above the floor so the prompt prefix stays byte-stable across turns.
+    # Set to 0.0 for legacy immediate per-turn pruning.
+    tool_result_prune_min_utilization: float = 0.35
+
+    # Inline & Spill on tool arrival (v1.4.0, DSH-inspired):
+    # Successful tool outputs exceeding this character threshold are kept
+    # verbatim in the turn log (accessible via recall(ref="tN#cM")) while the
+    # active conversation message stores a compact head+tail inline preview so
+    # it neither spikes turn-1 tokens nor mutates the prefix later.
+    # Set to None to disable spilling.
+    tool_result_spill_chars: int | None = 16_000
+    tool_result_spill_preview_chars: int = 800
+
+    # Prefix-cache-preserving LLM compaction (v1.4.0, DSH-inspired):
+    # Replay the warm conversation prefix and append the compaction prompt at
+    # the tail so providers reuse KV prefix cache during summarization.
+    prefix_cache_compaction: bool = True
 
 
 class ContextReport(BaseModel):

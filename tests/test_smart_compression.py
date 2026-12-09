@@ -155,7 +155,7 @@ class TestAsyncLLMCompression:
         gateway.generate.assert_called_once()
         call_args = gateway.generate.call_args
         request = call_args[0][0]  # First positional arg is the LLMRequest
-        user_msg = request.messages[1]  # Second message is the user prompt
+        user_msg = request.messages[-1]  # Trailing message is the compaction prompt
         assert "debug the authentication module" in (user_msg.content or "")
 
     @pytest.mark.asyncio
