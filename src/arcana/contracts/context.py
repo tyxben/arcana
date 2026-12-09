@@ -189,19 +189,20 @@ class ContextStrategy(BaseModel):
     # Set to 0.0 for legacy immediate per-turn pruning.
     tool_result_prune_min_utilization: float = 0.35
 
-    # Inline & Spill on tool arrival (v1.4.0, DSH-inspired):
-    # Successful tool outputs exceeding this character threshold are kept
+    # Inline & Spill on tool arrival (v1.4.0 opt-in, DSH-inspired):
+    # When set (and `recall` cognitive primitive is enabled and mode != "off"),
+    # successful tool outputs exceeding this character threshold are kept
     # verbatim in the turn log (accessible via recall(ref="tN#cM")) while the
-    # active conversation message stores a compact head+tail inline preview so
-    # it neither spikes turn-1 tokens nor mutates the prefix later.
-    # Set to None to disable spilling.
-    tool_result_spill_chars: int | None = 16_000
+    # active conversation message stores a compact head+tail inline preview.
+    # Default None (disabled) in v1.4.0; default-on evaluation slated for v1.5.0.
+    tool_result_spill_chars: int | None = None
     tool_result_spill_preview_chars: int = 800
 
-    # Prefix-cache-preserving LLM compaction (v1.4.0, DSH-inspired):
-    # Replay the warm conversation prefix and append the compaction prompt at
-    # the tail so providers reuse KV prefix cache during summarization.
-    prefix_cache_compaction: bool = True
+    # Prefix-cache-preserving LLM compaction (v1.4.0 opt-in, DSH-inspired):
+    # When True (and prefix has no tool-call blocks lacking tool definitions),
+    # replays the warm conversation prefix and appends the compaction prompt at
+    # the tail. Default False in v1.4.0; default-on evaluation slated for v1.5.0.
+    prefix_cache_compaction: bool = False
 
 
 class ContextReport(BaseModel):

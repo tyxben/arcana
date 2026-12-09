@@ -4,7 +4,7 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
-## [1.4.0] - 2026-12-07
+## [1.4.0] - 2026-12-09
 
 ### Behavior Changes
 
@@ -76,26 +76,32 @@ All notable changes to Arcana will be documented in this file.
     KV prefix caches stay hot; above 35%, pruning advances in discrete epochs
     instead of mutating the prefix every turn (set `0.0` for legacy immediate
     per-turn pruning).
-  - **Committed `CompactionOp` projections & same-prefix LLM compaction**
-    (`ContextStrategy.prefix_cache_compaction=True`): once LLM summarization
-    runs, the summary replaces `messages[start:end]` via a committed projection
-    (persisted in `working_memory["_arcana_compactions"]`) while raw history
-    stays append-only — eliminating redundant per-turn LLM re-summarization and
-    keeping prefixes byte-stable across turns. The compaction request itself
-    replays the warm prefix with a trailing instruction so providers reuse KV
-    prefix cache.
+  - **Committed `CompactionOp` projections & opt-in same-prefix LLM compaction**
+    (`ContextStrategy.prefix_cache_compaction=False` by default in `v1.4.0`;
+    default-on evaluation slated for `v1.5.0`): once LLM summarization runs,
+    the summary replaces `messages[start:end]` via a committed projection
+    (persisted in `working_memory["_arcana_compactions"]`, carrying forward
+    prior `turns_covered` across consolidated epochs) while raw history stays
+    append-only — eliminating redundant per-turn LLM re-summarization and
+    keeping prefixes byte-stable across turns. Opting into
+    `prefix_cache_compaction=True` replays the warm prefix on text-only
+    histories (automatically falling back to standalone summarization when tool
+    blocks are present without tool definitions).
   - **Anthropic multi-turn conversation history `cache_control` breakpoint**:
     automatically places `{"type": "ephemeral"}` on the trailing non-thinking
     content block when `len(messages) >= 2` and `prompt_caching` is enabled
     (strictly within Anthropic's 4-breakpoint limit).
-  - **Inline & Spill on tool arrival**
-    (`ContextStrategy.tool_result_spill_chars=16_000`,
-    `tool_result_spill_preview_chars=800`): successful tool outputs exceeding
-    16k chars stay compact from turn 1 (head + tail preview +
-    `[arcana:spilled ref=tN#cM ...]`) while the 100% verbatim payload is
-    preserved in `_turn_log` and checkpoints (`Message._verbatim_content`) for
-    lossless `recall(ref="tN#cM")`. Failed tool outputs are never spilled. Set
-    `tool_result_spill_chars=None` to disable.
+  - **Opt-in Inline & Spill on tool arrival**
+    (`ContextStrategy.tool_result_spill_chars=None` by default in `v1.4.0`;
+    default-on evaluation slated for `v1.5.0`): when configured together with
+    `cognitive_primitives=["recall"]` and `mode != "off"`, successful tool
+    outputs exceeding the threshold enter active context as compact head+tail
+    previews (`[arcana:spilled ref=tN#cM ...]`) while the bounded verbatim
+    payload is preserved in `_turn_log` and checkpoints
+    (`Message._verbatim_content`) for lossless `recall(ref="tN#cM")`. Failed
+    tool outputs and cognitive primitive results are never spilled, and
+    `COGNITIVE_PRIMITIVE` trace events redact recalled message bodies unless
+    `trace_include_turn_content=True`.
 
 ### Added
 

@@ -1720,12 +1720,20 @@ class WorkingSetBuilder:
             and summary_budget > 0
         ):
             try:
+                # Preserve turn numbers already covered by prior committed
+                # CompactionOps so a 2nd/3rd consolidated compaction does NOT
+                # strip valid turn citations carried forward from epoch 1.
+                prior_turns_covered: set[int] = set()
+                for prev_op in self._compactions:
+                    prior_turns_covered.update(prev_op.turns_covered)
+
                 summary_text = await self._compress_with_llm(
                     middle,
                     summary_budget,
                     turn=turn,
                     trace_ctx=trace_ctx,
                     prefix_messages=head + middle,
+                    extra_valid_turns=prior_turns_covered,
                 )
                 summary_msg = Message(role=MessageRole.USER, content=summary_text)
                 result = head + [summary_msg] + tail
@@ -1736,7 +1744,8 @@ class WorkingSetBuilder:
                 raw_end_index = tail_start_idx + raw_index_offset
                 if raw_end_index > keep_head:
                     turns_covered = sorted(
-                        {m._turn for m in middle if m._turn is not None}
+                        prior_turns_covered
+                        | {m._turn for m in middle if m._turn is not None}
                     )
                     self._compactions = [
                         CompactionOp(
@@ -1832,20 +1841,25 @@ class WorkingSetBuilder:
         turn: int = 0,
         trace_ctx: Any = None,
         prefix_messages: list[Message] | None = None,
+        extra_valid_turns: set[int] | None = None,
     ) -> str:
         """Use a cheap LLM to summarize middle messages semantically.
 
         When ``strategy.prefix_cache_compaction`` is enabled and
-        ``prefix_messages`` is provided, replays the warm conversation prefix
-        byte-for-byte and appends the compaction instruction at the tail so
-        providers reuse KV prefix cache instead of re-encoding from scratch.
+        ``prefix_messages`` has no tool-call/tool-result blocks (which providers
+        like Anthropic reject when ``tools`` are omitted), replays the warm
+        conversation prefix byte-for-byte with a trailing compaction prompt.
+        Otherwise uses the provider-universal standalone 2-message summarizer.
         """
         assert self._gateway is not None  # Caller must check
 
-        # Collect source turns present in the summarized slice.
+        # Collect source turns present in the summarized slice PLUS turns
+        # already covered by prior committed CompactionOps.
         valid_turns: set[int] = {
             msg._turn for msg in messages if msg._turn is not None
         }
+        if extra_valid_turns:
+            valid_turns |= extra_valid_turns
 
         # Estimate max_tokens for the summary response (~4 chars per token)
         max_summary_tokens = min(budget_tokens, 500)
@@ -1863,7 +1877,18 @@ class WorkingSetBuilder:
 
         from arcana.contracts.llm import LLMRequest
 
-        if self._strategy.prefix_cache_compaction and prefix_messages:
+        # Anthropic rejects requests containing tool_use / tool_result blocks
+        # when `tools` is omitted. Only use same-prefix compaction when the
+        # prefix contains no tool blocks; otherwise use standalone text summary.
+        prefix_has_tool_blocks = bool(prefix_messages) and any(
+            bool(m.tool_calls) or self._msg_role(m) == "tool"
+            for m in (prefix_messages or ())
+        )
+        if (
+            self._strategy.prefix_cache_compaction
+            and prefix_messages
+            and not prefix_has_tool_blocks
+        ):
             # Same-prefix compaction: preserve exact warm prefix bytes and
             # append a single trailing user instruction.
             compaction_messages: list[Message] = list(prefix_messages)
