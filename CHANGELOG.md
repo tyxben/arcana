@@ -62,12 +62,40 @@ All notable changes to Arcana will be documented in this file.
   substrings `"error"` / `"failed"`. Successful tool outputs mentioning the
   word `"error"` are now pruned normally, while failed tool results without
   those keywords are protected.
-- **Unified `arcana:` addressable compression markers** (Memory M1,
-  `arcana.context.builder`): compressed, tool-pruned, and LLM-summarized
-  messages now use `[arcana:compressed ...]`, `[arcana:tool-pruned ...]`, and
-  `[arcana:summary ...]` headers with turn pointers (`ref=tN`). `recall(...)`
-  hints are emitted **only** when `recall` is enabled in
-  `cognitive_primitives`.
+- **Unified `arcana:` addressable compression markers & KV prefix-cache
+  preservation** (Memory M1 + DSH-inspired optimizations,
+  `arcana.context.builder`, `arcana.gateway.providers.anthropic`,
+  `arcana.runtime.conversation`):
+  - Compressed, tool-pruned, spilled, and LLM-summarized messages now use
+    `[arcana:compressed ...]`, `[arcana:tool-pruned ...]`,
+    `[arcana:spilled ...]`, and `[arcana:summary ...]` headers with turn/call
+    pointers (`ref=tN` / `ref=tN#cM`). `recall(...)` hints are emitted
+    **only** when `recall` is enabled in `cognitive_primitives`.
+  - **Cache-friendly Phase 0 pruning** (`ContextStrategy.tool_result_prune_min_utilization=0.35`):
+    below 35% context utilization, Phase 0 leaves history untouched so provider
+    KV prefix caches stay hot; above 35%, pruning advances in discrete epochs
+    instead of mutating the prefix every turn (set `0.0` for legacy immediate
+    per-turn pruning).
+  - **Committed `CompactionOp` projections & same-prefix LLM compaction**
+    (`ContextStrategy.prefix_cache_compaction=True`): once LLM summarization
+    runs, the summary replaces `messages[start:end]` via a committed projection
+    (persisted in `working_memory["_arcana_compactions"]`) while raw history
+    stays append-only — eliminating redundant per-turn LLM re-summarization and
+    keeping prefixes byte-stable across turns. The compaction request itself
+    replays the warm prefix with a trailing instruction so providers reuse KV
+    prefix cache.
+  - **Anthropic multi-turn conversation history `cache_control` breakpoint**:
+    automatically places `{"type": "ephemeral"}` on the trailing non-thinking
+    content block when `len(messages) >= 2` and `prompt_caching` is enabled
+    (strictly within Anthropic's 4-breakpoint limit).
+  - **Inline & Spill on tool arrival**
+    (`ContextStrategy.tool_result_spill_chars=16_000`,
+    `tool_result_spill_preview_chars=800`): successful tool outputs exceeding
+    16k chars stay compact from turn 1 (head + tail preview +
+    `[arcana:spilled ref=tN#cM ...]`) while the 100% verbatim payload is
+    preserved in `_turn_log` and checkpoints (`Message._verbatim_content`) for
+    lossless `recall(ref="tN#cM")`. Failed tool outputs are never spilled. Set
+    `tool_result_spill_chars=None` to disable.
 
 ### Added
 

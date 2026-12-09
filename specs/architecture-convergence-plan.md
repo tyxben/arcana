@@ -299,8 +299,12 @@ flowchart TD
    - **Normalized Wire Trace**：Provider 级标准化请求/响应摘要（模型、工具数、模式、耗时、原始错误码；原始 HTTP payload 仅 opt-in 且默认脱敏）。
    - **最小 `arcana chat` CLI**：装包后直接命令行验证模型连通性、工具确认与流式输出。
 8. **上下文与记忆：M2 + M3**（详见 `specs/memory-design.md` §4.2、§4.3、§6）
-   - **M2 按信息类型压缩**：在 PR 1.4 拆出的 `context/compression.py` 上实现确定性摘要（保留路径、标识符、数字、错误行），并识别已被取代的工具结果。
+   - **M2 按信息类型压缩 + 统一 Append-Only Session Log**：在 PR 1.4 拆出的 `context/compression.py` 上实现确定性摘要（保留路径、标识符、数字、错误行）、识别已被取代的工具结果，并将 `messages` + `_turn_log` + `_arcana_compactions` 收口为单一 Append-Only 会话日志与投影视图（延续 `v1.4.0` 借鉴 DeepSeek Harness 落地的 `CompactionOp` + `Inline & Spill`）。
    - **M3 任务账本**：新增模型撰写、框架托管的 `ledger` 认知原语（初期归 Experimental 档），常驻 L0、随 checkpoint 持久化；需要在 Amendment 7 中同步修订 Principle 9 的原语清单。
+9. **Harness 工具层与可选观测原语（借鉴 DeepSeek Harness / Super Agent，遵循宪章边界）**
+   - **`ToolResult` 规范输出与模型视图分离**：支持工具提供 `render_for_llm`，审计与程序读取结构化数据，LLM 读取精简视图。
+   - **长耗时工具后台降级 + 可选 Watchdog 观测器**：配合 `AgentPool.delegate()` 提供非阻塞后台任务句柄与停滞/循环/超时信号订阅钩子（严格遵循 Principle 8：只发观测信号、绝不强加默认多 Agent 拓扑或自动重启策略）。
+   - **可选 PTC（Programmatic Tool Calling / Code Mode，归 `v1.6.0` 评估）**：基于现有 `SubprocessBackend` + `PermissionPolicy` 评估 opt-in 沙箱脚本编排多工具调用模式，不替代标准工具调用。
 
 ---
 

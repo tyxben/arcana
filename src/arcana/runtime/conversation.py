@@ -1129,9 +1129,12 @@ class ConversationAgent:
                 if messages[msg_idx]._origin_index is None:
                     messages[msg_idx]._origin_index = msg_idx
 
-            turn_messages = [
-                m.model_dump() for m in messages[_turn_start_idx:]
-            ]
+            turn_messages: list[dict[str, Any]] = []
+            for m in messages[_turn_start_idx:]:
+                d = m.model_dump()
+                if m._verbatim_content is not None:
+                    d["content"] = m._verbatim_content
+                turn_messages.append(d)
             if not turn_messages and facts.assistant_text:
                 turn_messages = [
                     {
@@ -1168,6 +1171,12 @@ class ConversationAgent:
                         # Clear any stale pins from earlier checkpoints so
                         # unpinned entries cannot resurrect on resume.
                         ckpt_wm.pop("_arcana_pins", None)
+                    if hasattr(self._context_builder, "export_compactions"):
+                        comp_state = self._context_builder.export_compactions()
+                        if comp_state.get("ops") or comp_state.get("committed_prune_boundary"):
+                            ckpt_wm["_arcana_compactions"] = comp_state
+                        else:
+                            ckpt_wm.pop("_arcana_compactions", None)
                     state = state.model_copy(
                         update={
                             "messages": serialize_messages(messages),
@@ -1539,21 +1548,73 @@ class ConversationAgent:
             self._context_builder.budget.total_window,
             _MIN_TOOL_RESULT_CHARS,
         )
+        strategy = getattr(self._context_builder, "_strategy", None)
+        spill_chars = getattr(strategy, "tool_result_spill_chars", None)
+        spill_preview_chars = getattr(strategy, "tool_result_spill_preview_chars", 800)
+        recall_enabled = bool(getattr(self._context_builder, "_recall_enabled", False))
 
-        # Tool result messages (one per result, truncated if oversized)
-        for result in results:
-            content = result.output_str
-            if content and len(content) > max_chars:
-                content = (
-                    content[:max_chars]
-                    + f"\n[truncated: {len(result.output_str)} chars total]"
+        # Tool result messages (one per result). Successful oversized payloads
+        # spill inline on arrival (DSH Inline & Spill) so they never spike turn-1
+        # tokens or require mutating the prefix later, while _verbatim_content
+        # preserves the full payload for lossless recall(ref="tN#cM").
+        from arcana.runtime.cognitive import is_cognitive_tool
+        from arcana.utils.tokens import estimate_tokens
+
+        for call_idx, result in enumerate(results, start=1):
+            raw_output = result.output_str
+            verbatim: str | None = None
+            if (
+                result.success
+                and not is_cognitive_tool(result.name)
+                and isinstance(spill_chars, int)
+                and spill_chars > 0
+                and raw_output
+                and len(raw_output) > spill_chars
+            ):
+                verbatim = raw_output
+                half = max(spill_preview_chars // 2, 100)
+                if len(raw_output) > half * 2:
+                    omitted = len(raw_output) - half * 2
+                    preview = (
+                        f"{raw_output[:half]}\n"
+                        f"... [omitted {omitted} chars] ...\n"
+                        f"{raw_output[-half:]}"
+                    )
+                else:
+                    preview = raw_output[:spill_preview_chars]
+                orig_tok = estimate_tokens(raw_output)
+                turn_num = self._current_turn if self._current_turn >= 1 else None
+                ref_str = (
+                    f"t{turn_num}#c{call_idx}"
+                    if turn_num is not None
+                    else f"c{call_idx}"
                 )
+                tool_part = f" tool={result.name}" if result.name else ""
+                recall_part = (
+                    f' · recall(ref="{ref_str}")'
+                    if (recall_enabled and turn_num is not None)
+                    else ""
+                )
+                content = (
+                    f"[arcana:spilled ref={ref_str}{tool_part} "
+                    f"was≈{orig_tok}tok ({len(raw_output)} chars){recall_part}]\n"
+                    f"{preview}"
+                )
+            else:
+                content = raw_output
+                if content and len(content) > max_chars:
+                    content = (
+                        content[:max_chars]
+                        + f"\n[truncated: {len(raw_output)} chars total]"
+                    )
             tool_msg = Message(
                 role=MessageRole.TOOL,
                 content=content,
                 tool_call_id=result.tool_call_id,
             )
             tool_msg._tool_success = result.success
+            if verbatim is not None:
+                tool_msg._verbatim_content = verbatim
             messages.append(tool_msg)
 
         return messages

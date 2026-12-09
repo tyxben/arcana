@@ -301,7 +301,11 @@ class CognitiveHandler:
         for m in messages:
             t_num = getattr(m, "_turn", None)
             if isinstance(t_num, int) and not isinstance(t_num, bool) and t_num >= 1:
-                turns_grouped.setdefault(t_num, []).append(m.model_dump())
+                d = m.model_dump()
+                verbatim = getattr(m, "_verbatim_content", None)
+                if isinstance(verbatim, str):
+                    d["content"] = verbatim
+                turns_grouped.setdefault(t_num, []).append(d)
         for t_num in sorted(turns_grouped):
             if t_num > len(self._turn_log) or not self._turn_log[t_num - 1]:
                 self.record_turn(t_num, turns_grouped[t_num])

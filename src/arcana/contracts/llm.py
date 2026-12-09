@@ -106,6 +106,8 @@ class Message(BaseModel):
     _turn: int | None = PrivateAttr(default=None)
     # Original index in the conversation message list (M1, private)
     _origin_index: int | None = PrivateAttr(default=None)
+    # Full verbatim payload preserved off-window when tool output spilled inline (private)
+    _verbatim_content: str | None = PrivateAttr(default=None)
 
     @property
     def token_count(self) -> int:

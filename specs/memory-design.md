@@ -239,8 +239,8 @@ supersedes: str | None     # 被本条取代的旧事实 id
 | 里程碑 | 内容 | 版本 | 依赖 | 粗估 |
 |---|---|---|---|---|
 | **M0 记忆 bug 修复** | 中文分词（G7）；pin 进 checkpoint（G5）；剪枝改用 `success` 字段（G3）；停止把 `answer[:300]` 当事实存并收紧 `_extract_key_facts`（仅扫 `goal`、窄触发词 + 标点截断 + 限长、`importance=0.5`、`metadata["source"]="user_stated"`）（G8 止血） | `v1.4.0` | 无 | 1.5–2 天 |
-| **M1 可寻址压缩** | 轮次标注、`resume` 重建 `_turn_log`、`recall_enabled` 门控的统一标记、`recall(ref=)`（含校验器与子轮次格式预留）、摘要标注出处、`MessageDecision.ref`、大海捞针与 resume 召回评测用例 | `v1.4.0`（偏紧则顺延至 `v1.5.0`，新增稳定契约字段不可进 `v1.4.1`） | 建议在 PR 1.3 之后（合并循环后只需改一处） | 2–3 天 |
-| **M2 按信息类型压缩** | 确定性摘要、识别已被取代的内容 | `v1.5.0` | PR 1.4 拆出 `context/compression.py` | 2–3 天 |
+| **M1 可寻址压缩 + 前缀缓存保活 & Inline/Spill** | 轮次标注、`resume` 重建 `_turn_log`、`recall_enabled` 门控的统一标记、`recall(ref=)`（含校验器与 `t7#c2` 子轮次格式）、摘要标注出处、`MessageDecision.ref`；借鉴 DeepSeek Harness 补充 `CompactionOp` 固化投影（避免每轮重调摘要与击穿 KV Cache）、同前缀 LLM 摘要、Phase 0 低水位保缓存（`tool_result_prune_min_utilization=0.35` + 批次推进）、Anthropic 历史 `cache_control` 断点，以及大工具入口 `Inline & Spill`（`tool_result_spill_chars=16_000`、头+尾预览、`_verbatim_content` 无损进 `_turn_log` 与 checkpoint） | `v1.4.0`（已完成） | PR 1.3 | 2–3 天 |
+| **M2 按信息类型压缩 + 统一 Append-Only Log** | 在 PR 1.4 拆出的 `context/compression.py` 上实现确定性摘要、识别已被取代的工具结果，并将 `messages` + `_turn_log` + `_arcana_compactions` 收口为单一 Append-Only Session Log 与投影视图 | `v1.5.0` | PR 1.4 拆出 `context/compression.py` | 2–3 天 |
 | **M3 任务账本** | `ledger` 原语（Experimental）、L0 渲染、checkpoint 持久化、trace、评测 | `v1.5.0` | Principle 9 修订（并入 Amendment 7） | 3–4 天 |
 | **M4 有出处的长期记忆** | `MemoryFact` 出处字段、从账本写入、出处加权检索、独立注入块、可选 embedding | `v1.6.0` | M3；`v1.5` 按模型计价（LLM 抽取需要准确计费） | 4–5 天 |
 | **M5 评测持续扩充** | 每个里程碑同步补充 §4.5 的对应用例 | 持续 | — | — |

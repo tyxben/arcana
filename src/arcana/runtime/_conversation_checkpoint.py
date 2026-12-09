@@ -34,11 +34,15 @@ def serialize_messages(messages: list[Message]) -> list[dict[str, Any]]:
             d["_turn"] = m._turn
         if m._origin_index is not None:
             d["_origin_index"] = m._origin_index
+        if m._verbatim_content is not None:
+            d["_verbatim_content"] = m._verbatim_content
         out.append(d)
     return out
 
 
-_PRIVATE_MESSAGE_KEYS = frozenset({"_tool_success", "_turn", "_origin_index"})
+_PRIVATE_MESSAGE_KEYS = frozenset(
+    {"_tool_success", "_turn", "_origin_index", "_verbatim_content"}
+)
 
 
 def restore_messages(raw_messages: list[dict[str, Any]]) -> list[Message]:
@@ -52,6 +56,7 @@ def restore_messages(raw_messages: list[dict[str, Any]]) -> list[Message]:
             tool_success = m.get("_tool_success")
             turn_num = m.get("_turn")
             origin_idx = m.get("_origin_index")
+            verbatim = m.get("_verbatim_content")
             payload = {k: v for k, v in m.items() if k not in _PRIVATE_MESSAGE_KEYS}
             try:
                 msg = Message.model_validate(payload)
@@ -70,6 +75,8 @@ def restore_messages(raw_messages: list[dict[str, Any]]) -> list[Message]:
                 msg._turn = turn_num
             if isinstance(origin_idx, int) and not isinstance(origin_idx, bool):
                 msg._origin_index = origin_idx
+            if isinstance(verbatim, str):
+                msg._verbatim_content = verbatim
             restored.append(msg)
         else:
             restored.append(Message(role=MessageRole.USER, content=str(m)))
@@ -169,6 +176,12 @@ async def pause_for_budget(
         # Explicitly clear any stale pins from earlier checkpoints so unpinned
         # entries cannot resurrect on resume.
         updated_wm.pop("_arcana_pins", None)
+    if hasattr(agent._context_builder, "export_compactions"):
+        comp_state = agent._context_builder.export_compactions()
+        if comp_state.get("ops") or comp_state.get("committed_prune_boundary"):
+            updated_wm["_arcana_compactions"] = comp_state
+        else:
+            updated_wm.pop("_arcana_compactions", None)
 
     state = state.model_copy(
         update={
@@ -234,6 +247,14 @@ async def resume_conversation(
 
     agent._context_builder.set_goal(goal)
     agent._last_checkpoint_budget_ratio = 0.0
+
+    # Restore committed compaction projections & prune watermark so resumed
+    # runs keep the exact prefix projection active before pause.
+    saved_compactions = saved_state.working_memory.get("_arcana_compactions")
+    if isinstance(saved_compactions, dict) and hasattr(
+        agent._context_builder, "restore_compactions"
+    ):
+        agent._context_builder.restore_compactions(saved_compactions)
 
     # Restore persisted PinState (G5) so content the model pinned before pause
     # stays protected after resume rather than silently disappearing.
