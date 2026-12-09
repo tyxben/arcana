@@ -1449,6 +1449,24 @@ class TestStripCodeFences:
         assert person.name == "Grace"
         assert person.age == 35
 
+    def test_strip_leading_think_blocks_before_json(self) -> None:
+        """Reasoning models (MiniMax, DeepSeek-R1, etc.) may prepend <think>...</think>."""
+        from arcana.runtime_core import strip_code_fences
+
+        raw = '<think>Compute 23*29 = 667.</think>\n\n{"name": "Hank", "age": 29}'
+        assert strip_code_fences(raw) == '{"name": "Hank", "age": 29}'
+
+        fenced = '<think>Step 1\nStep 2</think>\n```json\n{"name": "Ivy", "age": 31}\n```'
+        assert strip_code_fences(fenced) == '{"name": "Ivy", "age": 31}'
+
+        # Embedded <think> inside JSON values is untouched
+        embedded = '{"note": "<think>literal</think>"}'
+        assert strip_code_fences(embedded) == embedded
+
+        # Standalone <think> with nothing after is returned intact
+        only_think = "<think>nothing else</think>"
+        assert strip_code_fences(only_think) == only_think
+
 
 # =========================================================================
 # Strengthened schema prompt for json_object fallback

@@ -51,6 +51,25 @@ def _resolve_api_key(provider: str, env_vars: tuple[str, ...]) -> str:
     pytest.skip(f"Live test skipped: none of {env_vars} is set for provider '{provider}'.")
 
 
+def _build_provider_entry(provider: str, api_key: str) -> str | dict[str, Any]:
+    """Allow optional `<PROVIDER>_BASE_URL`, `<PROVIDER>_MODEL`, and
+    `<PROVIDER>_USER_AGENT` env overrides for coding-plan / proxy endpoints."""
+    prefix = provider.upper()
+    base_url = os.environ.get(f"{prefix}_BASE_URL", "").strip()
+    model = os.environ.get(f"{prefix}_MODEL", "").strip()
+    user_agent = os.environ.get(f"{prefix}_USER_AGENT", "").strip()
+    if not (base_url or model or user_agent):
+        return api_key
+    entry: dict[str, Any] = {"api_key": api_key}
+    if base_url:
+        entry["base_url"] = base_url
+    if model:
+        entry["model"] = model
+    if user_agent:
+        entry["extra_headers"] = {"User-Agent": user_agent}
+    return entry
+
+
 def _make_live_runtime(
     provider: str,
     api_key: str,
@@ -61,11 +80,12 @@ def _make_live_runtime(
     max_context_tokens: int | None = 200_000,
 ) -> arcana.Runtime:
     return arcana.Runtime(
-        providers={provider: api_key},
+        providers={provider: _build_provider_entry(provider, api_key)},
         tools=tools or [],
         on_budget_exceeded=on_budget_exceeded,  # type: ignore[arg-type]
         storage=storage,
         config=arcana.RuntimeConfig(
+            default_provider=provider,
             max_turns=6,
             max_context_tokens=max_context_tokens,
         ),
@@ -140,9 +160,9 @@ class TestLiveProviderSmokeMatrix:
             return False
 
         await rt.run(
-            "Call write_note with note='secret' right now.",
+            "Call write_note with note='secret' right now. If it is denied, stop immediately and explain.",
             confirmation_handler=deny_all,
-            budget=arcana.Budget(max_cost_usd=0.05, max_tokens=2048),
+            budget=arcana.Budget(max_cost_usd=0.05, max_tokens=8192, max_iterations=4),
         )
         assert executed == [], "Denied WRITE tool must never execute"
 
@@ -182,13 +202,14 @@ class TestLiveProviderSmokeMatrix:
                 "broken_primary": {
                     "api_key": "sk-invalid-key",
                     "base_url": "http://127.0.0.1:1/v1",
-                    "default_model": "broken-model",
+                    "model": "broken-model",
                 },
-                provider: key,
+                provider: _build_provider_entry(provider, key),
             },
-            default_provider="broken_primary",
-            fallback_order=["broken_primary", provider],
-            config=arcana.RuntimeConfig(max_turns=3),
+            config=arcana.RuntimeConfig(
+                default_provider="broken_primary",
+                max_turns=3,
+            ),
         )
         res = await rt.run(
             "Say OK.",
