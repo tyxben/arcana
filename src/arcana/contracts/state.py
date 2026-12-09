@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field, field_serializer
 
 from arcana.contracts.context import ContextReport
 
@@ -59,6 +59,10 @@ class AgentState(BaseModel):
     consecutive_errors: int = 0
     consecutive_no_progress: int = 0
 
+    @field_serializer("start_time", when_used="json")
+    def _serialize_start_time(self, value: datetime | None) -> str | None:
+        return value.isoformat() if value is not None else None
+
     def with_step(self, step: int) -> AgentState:
         """Return a new state with updated step counter."""
         return self.model_copy(update={"current_step": step})
@@ -96,6 +100,6 @@ class StateSnapshot(BaseModel):
     plan_progress: dict[str, Any] = Field(default_factory=dict)  # Plan state at checkpoint time
     is_resumable: bool = True
 
-    model_config = ConfigDict(
-        json_encoders={datetime: lambda v: v.isoformat()}
-    )
+    @field_serializer("timestamp", when_used="json")
+    def _serialize_timestamp(self, value: datetime) -> str:
+        return value.isoformat()

@@ -131,13 +131,16 @@ All notable changes to Arcana will be documented in this file.
 - **`AgentPool` multi-agent mechanism sink** (`arcana.multi_agent.agent_pool`,
   `arcana.contracts.permission`, `arcana.gateway.budget`, `arcana.runtime_core`):
   added optional `permission_policy`, `approval_handler`, and `bundle_id` on
-  `AgentPool` / `Runtime.collaborate()`, plus per-agent `permission_policy` and
-  `budget` on `AgentPool.add()`. Per-agent policies monotonically narrow the
-  pool policy (`DENY > ASK > ALLOW`, via `CompositePermissionPolicy` /
-  `narrow_permission_policy`) and per-agent `BudgetTracker`s link to the pool
-  tracker via `parent=` so an agent can never widen pool permissions or escape
-  pool budget caps. `SubagentService` delegates session & budget plumbing to
-  `AgentPool`.
+  `AgentPool` / `Runtime.collaborate()`, plus per-agent `permission_policy`,
+  `approval_handler`, and `budget` on `AgentPool.add()`. Per-agent policies
+  monotonically narrow runtime/pool policies (`DENY > ASK > ALLOW`, via
+  `CompositePermissionPolicy` / `narrow_permission_policy`), per-agent
+  `approval_handler` composes via logical AND with runtime/pool handlers and
+  fails closed whenever a parent policy or write tool requires confirmation
+  with no parent handler configured, and per-agent `BudgetTracker`s link to
+  the pool tracker via `parent=` so an agent can never widen pool permissions
+  or escape pool budget caps. `SubagentService` delegates session & budget
+  plumbing to `AgentPool`.
 - **`TraceEvent.agent_name: str | None`** (`arcana.contracts.trace`): additive
   free-form agent attribution field replacing deprecated `TraceEvent.role`.
 - **`StreamEvent.status: str | None`** (`arcana.contracts.streaming`): additive
@@ -169,11 +172,14 @@ All notable changes to Arcana will be documented in this file.
 
 ### Fixed
 
-- **`Runtime.resume()` crash recovery & MCP auto-connect**:
+- **`Runtime.resume()` MCP auto-connect**:
   `Runtime.resume()` now auto-connects configured MCP servers before checking
-  bound tools and accepts interrupted `RUNNING` checkpoints (e.g. periodic
-  checkpoints after a process crash) in addition to `PAUSED` checkpoints, while
-  still rejecting terminal (`COMPLETED` / `FAILED` / `CANCELLED`) states.
+  bound tools. `resume()` strictly accepts `PAUSED` checkpoints (crash-checkpoint
+  recovery with concurrency locking/leases is planned for `v1.5.0`).
+- **Pydantic v2 `json_encoders` deprecation warnings on import**:
+  migrated `StateSnapshot`, `AgentState`, and `TraceEvent` from deprecated
+  `ConfigDict(json_encoders=...)` to `@field_serializer(..., when_used="json")`
+  so bare `import arcana` emits zero warnings even under `python -W error`.
 - **`ChatSession` / `AgentPool` monotonic turn numbering & cross-`send()`
   `recall`/`pin`**: turn numbering now continues monotonically across
   `ChatSession.send()` / `stream()` calls and preserves each session's recall

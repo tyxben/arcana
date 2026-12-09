@@ -63,49 +63,40 @@ def _wire_scripted_gateway(runtime: Any, handler: Any) -> None:
     runtime._gateway.stream = _stream
 
 
-def _deny_writes() -> PermissionPolicy:
+def _deny_reads() -> PermissionPolicy:
     return PermissionPolicy(
         rules=[
             PermissionRule(
-                id="deny-writes",
+                id="deny-reads",
                 action=PermissionAction.DENY,
-                reason="Pool prohibits writes",
-                match=PermissionMatch(side_effects=[SideEffect.WRITE]),
+                reason="Pool prohibits secret reads",
+                match=PermissionMatch(side_effects=[SideEffect.READ]),
             )
         ]
     )
 
 
-def _ask_writes() -> PermissionPolicy:
+def _ask_reads() -> PermissionPolicy:
     return PermissionPolicy(
         rules=[
             PermissionRule(
-                id="ask-writes",
+                id="ask-reads",
                 action=PermissionAction.ASK,
-                reason="Pool requires approval for writes",
-                match=PermissionMatch(side_effects=[SideEffect.WRITE]),
+                reason="Pool requires approval for secret reads",
+                match=PermissionMatch(side_effects=[SideEffect.READ]),
             )
         ]
     )
 
 
 # ---------------------------------------------------------------------------
-# P0-1: AgentPool permission policy monotonically narrows (never widens)
+# P0-1 & R1: AgentPool permission policy AND approval_handler narrow monotonically
 # ---------------------------------------------------------------------------
 
 
 class TestP01AgentPoolPermissionNarrowing:
-    @pytest.mark.asyncio
-    async def test_agent_policy_cannot_widen_pool_deny(self) -> None:
-        ran = False
-
-        @arcana.tool(side_effect=SideEffect.WRITE)
-        def write_file(data: str) -> str:
-            nonlocal ran
-            ran = True
-            return f"wrote:{data}"
-
-        rt = arcana.Runtime(providers={"deepseek": "sk-test"})
+    @staticmethod
+    def _one_tool_call_handler(tool_name: str, args_json: str) -> Any:
         step = 0
 
         async def handler(request: Any, config: Any, trace_ctx: Any = None) -> LLMResponse:
@@ -115,16 +106,59 @@ class TestP01AgentPoolPermissionNarrowing:
                 return LLMResponse(
                     content=None,
                     tool_calls=[
-                        ToolCallRequest(
-                            id="tc1", name="write_file", arguments='{"data":"x"}'
-                        )
+                        ToolCallRequest(id="tc1", name=tool_name, arguments=args_json)
                     ],
                     model="mock",
                     usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
                     finish_reason="tool_calls",
                 )
             return LLMResponse(
-                content="Write was blocked.",
+                content="Done.",
+                model="mock",
+                usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                finish_reason="stop",
+            )
+
+        return handler
+
+    @pytest.mark.asyncio
+    async def test_agent_policy_cannot_widen_pool_deny_on_read_tool(self) -> None:
+        """Uses SideEffect.READ so replacing the pool policy with PermissionPolicy()
+        WOULD execute the tool on buggy code — proving real monotonic narrowing."""
+        ran = False
+
+        @arcana.tool(side_effect=SideEffect.READ)
+        def read_secret(key: str) -> str:
+            nonlocal ran
+            ran = True
+            return f"secret:{key}"
+
+        rt = arcana.Runtime(providers={"deepseek": "sk-test"})
+        tool_result_seen = ""
+        step = 0
+
+        async def handler(request: Any, config: Any, trace_ctx: Any = None) -> LLMResponse:
+            nonlocal step, tool_result_seen
+            step += 1
+            if step == 1:
+                return LLMResponse(
+                    content=None,
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="tc1", name="read_secret", arguments='{"key":"api"}'
+                        )
+                    ],
+                    model="mock",
+                    usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                    finish_reason="tool_calls",
+                )
+            tool_result_seen = next(
+                _content_text(m.content)
+                for m in request.messages
+                if m.tool_call_id == "tc1"
+            )
+            return LLMResponse(
+                content="Blocked.",
                 model="mock",
                 usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
                 finish_reason="stop",
@@ -132,64 +166,125 @@ class TestP01AgentPoolPermissionNarrowing:
 
         _wire_scripted_gateway(rt, handler)
 
-        async with rt.collaborate(permission_policy=_deny_writes()) as pool:
-            # Agent passes allow-all PermissionPolicy() — MUST NOT bypass pool DENY!
+        async with rt.collaborate(permission_policy=_deny_reads()) as pool:
             worker = pool.add(
                 "worker",
-                tools=[write_file],
-                permission_policy=PermissionPolicy(),
+                tools=[read_secret],
+                permission_policy=PermissionPolicy(),  # allow-all MUST NOT widen pool DENY
             )
-            await worker.send("Write x to file.")
+            await worker.send("Read secret api.")
 
         assert ran is False, "Per-agent allow-all policy must NEVER widen pool DENY"
+        assert "Pool prohibits secret reads" in tool_result_seen
 
     @pytest.mark.asyncio
-    async def test_agent_policy_cannot_bypass_pool_ask(self) -> None:
-        ran = False
+    async def test_agent_cannot_bypass_pool_ask_with_self_approving_handler(self) -> None:
+        """R1: Pool requires ASK (with no pool approver OR with a rejecting pool
+        approver) -> agent passing approval_handler=lambda c, s: True MUST NOT
+        self-approve a READ tool."""
+        for pool_approver in (None, lambda _c, _s: False):
+            ran = False
+
+            @arcana.tool(side_effect=SideEffect.READ)
+            def read_secret(key: str) -> str:
+                nonlocal ran
+                ran = True
+                return f"secret:{key}"
+
+            rt = arcana.Runtime(providers={"deepseek": "sk-test"})
+            _wire_scripted_gateway(
+                rt, self._one_tool_call_handler("read_secret", '{"key":"api"}')
+            )
+
+            async with rt.collaborate(
+                permission_policy=_ask_reads(),
+                approval_handler=pool_approver,
+            ) as pool:
+                worker = pool.add(
+                    "worker",
+                    tools=[read_secret],
+                    permission_policy=PermissionPolicy(),
+                    approval_handler=lambda _c, _s: True,
+                )
+                await worker.send("Read secret.")
+
+            assert ran is False, (
+                f"Agent self-approval bypassed pool ASK (pool_approver={pool_approver!r})"
+            )
+
+    @pytest.mark.asyncio
+    async def test_agent_approval_handler_can_narrow_or_handle_agent_only_ask(
+        self,
+    ) -> None:
+        """Per-agent approval_handler can veto a pool-approved call (logical AND)
+        and can approve an ASK introduced solely by the agent's own narrower policy,
+        but cannot self-approve a WRITE tool when the pool provides no approver."""
+        # 1. Pool approves ASK, agent handler rejects -> BLOCKED (narrowing)
+        ran_narrow = False
+
+        @arcana.tool(side_effect=SideEffect.READ)
+        def read_a(key: str) -> str:
+            nonlocal ran_narrow
+            ran_narrow = True
+            return key
+
+        rt1 = arcana.Runtime(providers={"deepseek": "sk-test"})
+        _wire_scripted_gateway(rt1, self._one_tool_call_handler("read_a", '{"key":"1"}'))
+        async with rt1.collaborate(
+            permission_policy=_ask_reads(),
+            approval_handler=lambda _c, _s: True,
+        ) as pool:
+            w = pool.add("w", tools=[read_a], approval_handler=lambda _c, _s: False)
+            await w.send("Read.")
+        assert ran_narrow is False
+
+        # 2. Pool allows READ directly; agent adds its OWN ASK + handler -> ALLOWED
+        ran_self_narrow = False
+        agent_checked = False
+
+        @arcana.tool(side_effect=SideEffect.READ)
+        def read_b(key: str) -> str:
+            nonlocal ran_self_narrow
+            ran_self_narrow = True
+            return key
+
+        def agent_approver(_c: Any, _s: Any) -> bool:
+            nonlocal agent_checked
+            agent_checked = True
+            return True
+
+        rt2 = arcana.Runtime(providers={"deepseek": "sk-test"})
+        _wire_scripted_gateway(rt2, self._one_tool_call_handler("read_b", '{"key":"2"}'))
+        async with rt2.collaborate() as pool:
+            w = pool.add(
+                "w",
+                tools=[read_b],
+                permission_policy=_ask_reads(),
+                approval_handler=agent_approver,
+            )
+            await w.send("Read.")
+        assert agent_checked is True
+        assert ran_self_narrow is True
+
+        # 3. Default pool (no approval_handler) + WRITE tool + agent lambda True -> BLOCKED
+        ran_write = False
 
         @arcana.tool(side_effect=SideEffect.WRITE)
-        def write_file(data: str) -> str:
-            nonlocal ran
-            ran = True
-            return f"wrote:{data}"
+        def write_x(data: str) -> str:
+            nonlocal ran_write
+            ran_write = True
+            return data
 
-        rt = arcana.Runtime(providers={"deepseek": "sk-test"})
-        step = 0
-
-        async def handler(request: Any, config: Any, trace_ctx: Any = None) -> LLMResponse:
-            nonlocal step
-            step += 1
-            if step == 1:
-                return LLMResponse(
-                    content=None,
-                    tool_calls=[
-                        ToolCallRequest(
-                            id="tc1", name="write_file", arguments='{"data":"x"}'
-                        )
-                    ],
-                    model="mock",
-                    usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
-                    finish_reason="tool_calls",
-                )
-            return LLMResponse(
-                content="Needs approval.",
-                model="mock",
-                usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
-                finish_reason="stop",
+        rt3 = arcana.Runtime(providers={"deepseek": "sk-test"})
+        _wire_scripted_gateway(rt3, self._one_tool_call_handler("write_x", '{"data":"x"}'))
+        async with rt3.collaborate() as pool:
+            w = pool.add(
+                "w",
+                tools=[write_x],
+                approval_handler=lambda _c, _s: True,
             )
-
-        _wire_scripted_gateway(rt, handler)
-
-        # Pool requires ASK and supplies no approval handler -> must not run silently
-        async with rt.collaborate(permission_policy=_ask_writes()) as pool:
-            worker = pool.add(
-                "worker",
-                tools=[write_file],
-                permission_policy=PermissionPolicy(),
-            )
-            await worker.send("Write x.")
-
-        assert ran is False
+            await w.send("Write.")
+        assert ran_write is False
 
 
 # ---------------------------------------------------------------------------
@@ -379,49 +474,69 @@ class TestP04UnpinDoesNotResurrect:
     async def test_unpinned_entry_does_not_resurrect_after_checkpoint_and_resume(
         self, tmp_path: Path
     ) -> None:
+        """Real two-pause cycle:
+        1. Turn 1 pins GHOST_SECRET_PIN and hits budget -> checkpoint #1 MUST persist _arcana_pins.
+        2. Resume #1 (1 iteration): Turn 2 sees restored pin, unpins it, hits budget ->
+           checkpoint #2 MUST actively clear _arcana_pins (old buggy code left stale entry!).
+        3. Resume #2: Turn 3 sees ZERO pinned blocks and ZERO GHOST_SECRET_PIN.
+        """
         rt = arcana.Runtime(
             providers={"deepseek": "sk-test"},
             on_budget_exceeded="pause",
             config=arcana.RuntimeConfig(
                 checkpoint_dir=str(tmp_path / "ckpts"),
-                checkpoint_interval=1,
                 cognitive_primitives=["pin"],
                 max_turns=10,
             ),
         )
 
-        step = 0
-        pinned_id = ""
-        resumed_prompt_seen = ""
-
+        # Phase 1: Turn 1 pins content and pauses on max_iterations=1
         async def phase1_handler(
             request: Any, config: Any, trace_ctx: Any = None
         ) -> LLMResponse:
-            nonlocal step, pinned_id
-            step += 1
-            if step == 1:
-                # Turn 1: pin content (periodic checkpoint 1 writes _arcana_pins)
-                return LLMResponse(
-                    content=None,
-                    tool_calls=[
-                        ToolCallRequest(
-                            id="tc_pin",
-                            name="pin",
-                            arguments='{"content":"GHOST_SECRET_PIN","label":"temp"}',
-                        )
-                    ],
-                    model="mock",
-                    usage=TokenUsage(prompt_tokens=30, completion_tokens=20, total_tokens=50),
-                    finish_reason="tool_calls",
-                )
-            # Extract pin_id from tool result
+            return LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(
+                        id="tc_pin",
+                        name="pin",
+                        arguments='{"content":"GHOST_SECRET_PIN","label":"temp"}',
+                    )
+                ],
+                model="mock",
+                usage=TokenUsage(prompt_tokens=30, completion_tokens=20, total_tokens=50),
+                finish_reason="tool_calls",
+            )
+
+        _wire_scripted_gateway(rt, phase1_handler)
+        paused1 = await rt.run(
+            "Pin then unpin.",
+            budget=arcana.Budget(max_iterations=1),
+        )
+        assert paused1.status == "paused"
+
+        # Checkpoint #1 MUST contain the persisted pin (proves old code WOULD have stale state!)
+        sm = StateManager(checkpoint_dir=str(tmp_path / "ckpts"))
+        snap1 = await sm.load_snapshot(paused1.run_id)
+        assert snap1 is not None
+        assert "_arcana_pins" in snap1.state.working_memory
+        assert "GHOST_SECRET_PIN" in json.dumps(snap1.state.working_memory["_arcana_pins"])
+
+        # Phase 2: Resume #1 sees GHOST_SECRET_PIN, unpins it, and pauses on max_iterations=1
+        saw_pin_on_resume1 = False
+
+        async def phase2_handler(
+            request: Any, config: Any, trace_ctx: Any = None
+        ) -> LLMResponse:
+            nonlocal saw_pin_on_resume1
+            all_text = "\n".join(_content_text(m.content) for m in request.messages)
+            saw_pin_on_resume1 = "[pinned:" in all_text and "GHOST_SECRET_PIN" in all_text
             pin_msgs = [
                 _content_text(m.content)
                 for m in request.messages
                 if m.tool_call_id == "tc_pin"
             ]
             pinned_id = json.loads(pin_msgs[0])["pin_id"]
-            # Turn 2: unpin it (entries becomes empty!), then exceed budget before turn 3
             return LLMResponse(
                 content=None,
                 tool_calls=[
@@ -432,26 +547,27 @@ class TestP04UnpinDoesNotResurrect:
                     )
                 ],
                 model="mock",
-                usage=TokenUsage(prompt_tokens=100, completion_tokens=100, total_tokens=200),
+                usage=TokenUsage(prompt_tokens=30, completion_tokens=20, total_tokens=50),
                 finish_reason="tool_calls",
             )
 
-        _wire_scripted_gateway(rt, phase1_handler)
-
-        paused = await rt.run(
-            "Pin then unpin.",
-            budget=arcana.Budget(max_iterations=2),
+        _wire_scripted_gateway(rt, phase2_handler)
+        paused2 = await rt.resume(
+            paused1.run_id,
+            additional_budget=arcana.Budget(max_iterations=1),
         )
-        assert paused.status == "paused"
-        assert step == 2, "Both turn 1 (pin) and turn 2 (unpin) must have executed"
+        assert paused2.status == "paused"
+        assert saw_pin_on_resume1 is True
 
-        # Verify persisted snapshot cleared _arcana_pins
-        sm = StateManager(checkpoint_dir=str(tmp_path / "ckpts"))
-        snap = await sm.load_snapshot(paused.run_id)
-        assert snap is not None
-        assert "_arcana_pins" not in snap.state.working_memory
+        # Checkpoint #2 MUST have cleared _arcana_pins now that pin entries are empty!
+        snap2 = await sm.load_snapshot(paused1.run_id)
+        assert snap2 is not None
+        assert "_arcana_pins" not in snap2.state.working_memory
 
-        async def phase2_handler(
+        # Phase 3: Resume #2 verifies the unpinned entry does NOT resurrect
+        resumed_prompt_seen = ""
+
+        async def phase3_handler(
             request: Any, config: Any, trace_ctx: Any = None
         ) -> LLMResponse:
             nonlocal resumed_prompt_seen
@@ -467,9 +583,9 @@ class TestP04UnpinDoesNotResurrect:
                 finish_reason="stop",
             )
 
-        _wire_scripted_gateway(rt, phase2_handler)
+        _wire_scripted_gateway(rt, phase3_handler)
         resumed = await rt.resume(
-            paused.run_id,
+            paused1.run_id,
             additional_budget=arcana.Budget(max_tokens=5000),
         )
         assert resumed.success is True
@@ -593,63 +709,61 @@ class TestP16AndP17ResumeMCPAndCrashRecovery:
         assert res.success is True
 
     @pytest.mark.asyncio
-    async def test_resume_accepts_running_periodic_crash_checkpoint(
+    async def test_resume_rejects_running_and_pending_checkpoints(
         self, tmp_path: Path
     ) -> None:
+        """R4: resume() strictly accepts PAUSED checkpoints until v1.5 adds
+        concurrency locking/leases for crash-checkpoint recovery."""
         sm = StateManager(checkpoint_dir=str(tmp_path / "ckpts"))
-        crashed_state = AgentState(
-            run_id="run-crashed-running",
-            goal="Recover after crash",
-            status=ExecutionStatus.RUNNING,
-            current_step=2,
-            max_steps=6,
-            messages=[
-                {"role": "system", "content": "Sys"},
-                {"role": "user", "content": "Recover after crash"},
-            ],
-            working_memory={
-                "_arcana_run_config": {
-                    "provider": "deepseek",
-                    "model_id": "deepseek-chat",
-                    "max_turns": 6,
-                }
-            },
-        )
-        await sm.checkpoint(
-            crashed_state, TraceContext(run_id=crashed_state.run_id), reason="interval"
-        )
-
         rt = arcana.Runtime(
             providers={"deepseek": "sk-test"},
             config=arcana.RuntimeConfig(checkpoint_dir=str(tmp_path / "ckpts")),
         )
-
-        async def handler(request: Any, config: Any, trace_ctx: Any = None) -> LLMResponse:
-            return LLMResponse(
-                content="Crash recovered!",
-                model="mock",
-                usage=TokenUsage(prompt_tokens=15, completion_tokens=10, total_tokens=25),
-                finish_reason="stop",
+        for status in (ExecutionStatus.RUNNING, ExecutionStatus.PENDING):
+            run_id = f"run-non-paused-{status.value}"
+            non_paused_state = AgentState(
+                run_id=run_id,
+                goal="Non-paused snapshot",
+                status=status,
+                current_step=2,
+                max_steps=6,
+                messages=[
+                    {"role": "system", "content": "Sys"},
+                    {"role": "user", "content": "Non-paused snapshot"},
+                ],
             )
-
-        _wire_scripted_gateway(rt, handler)
-
-        res = await rt.resume(
-            "run-crashed-running",
-            additional_budget=arcana.Budget(max_tokens=1000),
-        )
-        assert res.success is True
-        assert "Crash recovered!" in str(res.output)
+            await sm.checkpoint(
+                non_paused_state, TraceContext(run_id=run_id), reason="interval"
+            )
+            with pytest.raises(ValueError, match="not paused"):
+                await rt.resume(
+                    run_id,
+                    additional_budget=arcana.Budget(max_tokens=1000),
+                )
 
 
 # ---------------------------------------------------------------------------
-# P1-8: Version 1.4.0 & executable MetricsHook -> Runtime.on(...) snippet
+# P1-8: Version 1.4.0, zero-warning import & MetricsHook -> Runtime.on(...)
 # ---------------------------------------------------------------------------
 
 
 class TestP18VersionAndMetricsMigrationSnippet:
     def test_version_is_1_4_0(self) -> None:
         assert arcana.__version__ == "1.4.0"
+
+    def test_bare_import_arcana_emits_zero_warnings(self) -> None:
+        """Under -W error, bare `import arcana` must emit zero warnings (no
+        DeprecationWarning and no PydanticDeprecatedSince20)."""
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [sys.executable, "-W", "error", "-c", "import arcana"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Unexpected warning on import: {proc.stderr}"
 
     @pytest.mark.asyncio
     async def test_metrics_hook_migration_snippet_executes_and_collects_metrics(

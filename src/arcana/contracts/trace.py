@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, Field, field_serializer, model_validator
 
 
 class StopReason(str, Enum):
@@ -271,9 +271,9 @@ class TraceEvent(BaseModel):
     # Additional context
     metadata: dict[str, Any] = Field(default_factory=dict)
 
-    model_config = ConfigDict(
-        json_encoders={datetime: lambda v: v.isoformat()}
-    )
+    @field_serializer("timestamp", when_used="json")
+    def _serialize_timestamp(self, value: datetime) -> str:
+        return value.isoformat()
 
     @model_validator(mode="after")
     def _warn_deprecated_non_system_role(self) -> TraceEvent:

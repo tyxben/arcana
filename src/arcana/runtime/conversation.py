@@ -1597,8 +1597,10 @@ class ConversationAgent:
                 and raw_output
                 and len(raw_output) > spill_chars
             ):
-                # Reserve headroom for recall()'s JSON envelope so a recalled
-                # capped payload never gets sliced mid-JSON by max_chars.
+                # Cap verbatim storage below max_chars with best-effort envelope
+                # headroom (note: JSON escaping of dense newlines/quotes can still
+                # push very large payloads near max_chars; exact serialized-size
+                # budgeting is tracked for v1.5 alongside default-on spill).
                 verbatim_max_chars = max(max_chars - 2048, 4096)
                 if len(raw_output) > verbatim_max_chars:
                     verbatim = (
