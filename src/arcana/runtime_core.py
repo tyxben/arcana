@@ -563,9 +563,9 @@ class Runtime:
             "paused" again, or "failed").
 
         Raises:
-            ValueError: No checkpoint for ``run_id``, the run is neither
-                "paused" nor "running" (already terminal), or the checkpoint's
-                original provider is not registered on this ``Runtime``.
+            ValueError: No checkpoint for ``run_id``, the run is not in
+                "paused" status, or the checkpoint's original provider is not
+                registered on this ``Runtime``.
             HashVerificationError: The checkpoint failed integrity
                 verification (tampered or corrupted).
         """
@@ -592,10 +592,10 @@ class Runtime:
             raise ValueError(f"No checkpoint found for run '{run_id}'.")
         state_manager.verify_snapshot(snapshot)  # raises HashVerificationError
         saved = snapshot.state
-        if saved.status not in {ExecutionStatus.PAUSED, ExecutionStatus.RUNNING}:
+        if saved.status != ExecutionStatus.PAUSED:
             raise ValueError(
-                f"Run '{run_id}' is not paused or running (status: {saved.status.value!r}); "
-                "only paused or interrupted running checkpoints can be resumed."
+                f"Run '{run_id}' is not paused (status: {saved.status.value!r}); "
+                "only paused runs can be resumed."
             )
 
         # Seed the new tracker: prior usage counts, limits are used + additional.
