@@ -2054,15 +2054,18 @@ class Runtime:
                 guardrails=list(self._tool_guardrails),
             )
 
+        from arcana.contracts.permission import narrow_permission_policy
+        from arcana.tool_gateway.gateway import _compose_confirmation_callbacks
+
         return ToolGateway(
             registry=registry,
             trace_writer=base_gateway.trace_writer,
             granted_capabilities=set(base_gateway.granted_capabilities),
-            permission_policy=base_gateway.permission_policy or permission_policy,
-            confirmation_callback=(
-                effective_confirm
-                if effective_confirm is not None
-                else base_gateway.confirmation_callback
+            permission_policy=narrow_permission_policy(
+                base_gateway.permission_policy, permission_policy
+            ),
+            confirmation_callback=_compose_confirmation_callbacks(
+                base_gateway.confirmation_callback, confirmation_handler
             ),
             guardrails=list(base_gateway.guardrails),
             backend=base_gateway.backend,

@@ -70,6 +70,36 @@ class ConfirmationRequired(Exception):
         )
 
 
+def _compose_confirmation_callbacks(
+    parent_cb: Callable[..., Any] | None,
+    child_cb: Callable[..., Any] | None,
+) -> Callable[..., Any] | None:
+    """Compose two confirmation callbacks with monotonic logical AND.
+
+    When only one callback is set (or both reference the same callable),
+    returns it directly. When both are set, ``parent_cb`` must approve first
+    before ``child_cb`` is consulted so a per-run/per-session handler can
+    narrow, but never bypass, a runtime-level confirmation handler.
+    """
+    if parent_cb is None:
+        return child_cb
+    if child_cb is None or child_cb is parent_cb:
+        return parent_cb
+
+    async def _combined(tool_call: ToolCall, spec: ToolSpec) -> bool:
+        first = parent_cb(tool_call, spec)
+        if inspect.isawaitable(first):
+            first = await first
+        if not first:
+            return False
+        second = child_cb(tool_call, spec)
+        if inspect.isawaitable(second):
+            second = await second
+        return bool(second)
+
+    return _combined
+
+
 class ToolGateway:
     """
     Central orchestrator for tool execution.

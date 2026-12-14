@@ -513,7 +513,10 @@ class ChatSession:
             base = self._runtime._tool_gateway
             if base is not None:
                 from arcana.contracts.permission import narrow_permission_policy
-                from arcana.tool_gateway.gateway import ToolGateway
+                from arcana.tool_gateway.gateway import (
+                    ToolGateway,
+                    _compose_confirmation_callbacks,
+                )
 
                 return ToolGateway(
                     registry=base.registry,
@@ -522,10 +525,8 @@ class ChatSession:
                     permission_policy=narrow_permission_policy(
                         base.permission_policy, self._permission_policy
                     ),
-                    confirmation_callback=(
-                        self._confirmation_callback
-                        if self._confirmation_callback is not None
-                        else base.confirmation_callback
+                    confirmation_callback=_compose_confirmation_callbacks(
+                        base.confirmation_callback, self._confirmation_callback
                     ),
                     guardrails=list(base.guardrails),
                     backend=base.backend,
