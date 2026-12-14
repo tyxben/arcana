@@ -7,7 +7,6 @@ Public callers should continue importing ``Session`` and ``RunResult`` from
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -102,8 +101,6 @@ class Session:
 
     async def run(self, goal: str) -> RunResult:
         """Run a task in this session."""
-        import json as _json
-
         # Merge tools: runtime tools + session extra tools + per-run confirmation handler
         tool_gateway = self._runtime._tool_gateway_for_run(
             self._extra_tools,
@@ -111,18 +108,15 @@ class Session:
         )
 
         if self._provider_override or self._model_override or self._temperature is not None:
-            resolved_provider = self._provider_override or self._runtime._config.default_provider
-            resolved_model_id = self._model_override or self._runtime._config.default_model
-            if not resolved_model_id:
-                p = self._runtime._gateway.get(resolved_provider)
-                if p and hasattr(p, "default_model") and isinstance(p.default_model, str):
-                    resolved_model_id = p.default_model
-                else:
-                    raise ValueError(f"No default model for provider '{resolved_provider}'")
-            model_config = self._runtime._build_model_config(
-                resolved_provider,
-                resolved_model_id,
+            from arcana._provider_setup import resolve_override_model_config
+
+            model_config = resolve_override_model_config(
+                config=self._runtime._config,
+                gateway=self._runtime._gateway,
+                provider=self._provider_override,
+                model=self._model_override,
                 temperature=self._temperature,
+                build_fn=self._runtime._build_model_config,
             )
         else:
             model_config = self._runtime._resolve_model_config()
@@ -220,80 +214,39 @@ class Session:
             )
             self.state = await v1_agent.run(goal)
 
+        from arcana.runtime._structured_output import (
+            clean_completion_markers,
+            validate_structured_output,
+        )
+
         raw_output = self.state.working_memory.get(
             "answer", self.state.working_memory.get("result", "")
         )
         # Strip completion markers that the LLM may include
-        clean_output = raw_output.replace("[DONE]", "").replace("[done]", "").strip() if isinstance(raw_output, str) else raw_output
+        clean_output: Any = clean_completion_markers(raw_output)
 
         # Parse and validate structured output when response_format is set
         # (only for completed runs — never overwrite a "paused" or "failed" run).
-        parsed_model = None
+        parsed_model: BaseModel | None = None
         if self._response_format is not None and self.state.status.value == "completed":
-            # Normalise: if raw_output is already a dict (e.g. provider
-            # pre-parsed), skip json.loads; otherwise parse the string.
-            if isinstance(clean_output, dict):
-                parsed_json = clean_output
-            elif isinstance(clean_output, str):
-                from arcana.utils.text import strip_code_fences
-
-                try:
-                    parsed_json = _json.loads(strip_code_fences(clean_output))
-                except _json.JSONDecodeError as parse_error:
-                    parsed_json = None
-                    _first_parse_error: Exception = parse_error
-                else:
-                    _first_parse_error = None  # type: ignore[assignment]
+            outcome = await validate_structured_output(
+                raw_output,
+                self._response_format,
+                on_parse_error=self._on_parse_error,
+            )
+            if outcome.ok:
+                parsed_model = outcome.model
+                # Backward compat: output holds the validated model too
+                clean_output = outcome.model
             else:
-                parsed_json = None
-                _first_parse_error = TypeError(
-                    f"Expected str or dict, got {type(clean_output).__name__}"
-                )
-
-            # Validate against response_format (always, whether from
-            # json.loads or from a pre-parsed dict).
-            if parsed_json is not None:
-                try:
-                    parsed_model = self._response_format.model_validate(parsed_json)
-                    # Backward compat: output holds the validated model too
-                    clean_output = parsed_model
-                except Exception as validate_error:
-                    parsed_json = None
-                    _first_parse_error = validate_error
-
-            # If we still don't have a parsed model, try the error callback
-            if parsed_model is None:
-                if self._on_parse_error is not None:
-                    try:
-                        if asyncio.iscoroutinefunction(self._on_parse_error):
-                            fixed = await self._on_parse_error(
-                                clean_output, _first_parse_error,
-                            )
-                        else:
-                            fixed = self._on_parse_error(
-                                clean_output, _first_parse_error,
-                            )
-                        # Ensure callback result is a model, not a raw dict
-                        if fixed is not None:
-                            if isinstance(fixed, dict):
-                                fixed = self._response_format.model_validate(fixed)
-                            elif not isinstance(fixed, BaseModel):
-                                fixed = self._response_format.model_validate(fixed)
-                            return RunResult(
-                                output=fixed,
-                                parsed=fixed,
-                                success=True,
-                                status=self.state.status.value,
-                                steps=self.state.current_step,
-                                tokens_used=self.state.tokens_used,
-                                cost_usd=self.state.cost_usd,
-                                run_id=self.state.run_id,
-                                context_report=self.state.last_context_report,
-                            )
-                    except Exception:
-                        logger.debug("on_parse_error callback failed", exc_info=True)
+                if outcome.error is not None:
+                    logger.debug(
+                        "Structured output validation failed for %s: %s",
+                        self._response_format.__name__,
+                        outcome.error,
+                    )
                 return RunResult(
-                    output=clean_output,
+                    output=outcome.cleaned_raw,
                     parsed=None,
                     success=False,
                     status="failed",

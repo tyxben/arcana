@@ -199,6 +199,8 @@ def test_facade_and_internal_session_modules_obey_layering() -> None:
         "_session.py",
         "_chat_session.py",
         "_agent_factory.py",
+        "_provider_setup.py",
+        "_orchestration.py",
         "_config.py",
         "_content.py",
     )
@@ -213,6 +215,8 @@ def test_facade_and_internal_session_modules_obey_layering() -> None:
         "_session.py",
         "_chat_session.py",
         "_agent_factory.py",
+        "_provider_setup.py",
+        "_orchestration.py",
         "_config.py",
         "_content.py",
     )

@@ -34,7 +34,6 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import logging
-import os
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
@@ -45,6 +44,7 @@ if TYPE_CHECKING:
     from arcana.graph.nodes.tool_node import ToolNode
     from arcana.graph.state_graph import StateGraph
     from arcana.multi_agent.agent_pool import AgentPool
+    from arcana.runtime._authority import _Authority
 
 from pydantic import BaseModel
 
@@ -55,11 +55,18 @@ from arcana._config import Budget as Budget
 from arcana._config import ChainResult as ChainResult
 from arcana._config import ChainStep as ChainStep
 from arcana._config import RuntimeConfig as RuntimeConfig
+from arcana._orchestration import BudgetScope as BudgetScope
+from arcana._orchestration import execute_batch, execute_chain, execute_resume
+from arcana._provider_setup import (
+    build_model_config,
+    resolve_model_config,
+    resolve_override_model_config,
+    setup_providers,
+)
 from arcana.contracts.guardrail import GuardrailEntry
 from arcana.contracts.lifecycle import RunEndStats
 from arcana.contracts.llm import ModelConfig
 from arcana.contracts.mcp import MCPServerConfig
-from arcana.contracts.state import ExecutionStatus
 from arcana.contracts.streaming import StreamEvent
 from arcana.utils.text import strip_code_fences as strip_code_fences
 
@@ -117,78 +124,6 @@ class _EventBus:
                     event_name,
                     exc_info=True,
                 )
-
-
-class BudgetScope:
-    """Scoped budget context — runs inside deduct from both scope and runtime.
-
-    Usage::
-
-        async with runtime.budget_scope(max_cost_usd=0.10) as scoped:
-            result = await scoped.run("Filter items", ...)
-            print(scoped.budget_used_usd)
-    """
-
-    def __init__(
-        self,
-        runtime: Runtime,
-        max_cost_usd: float | None = None,
-        max_tokens: int | None = None,
-    ) -> None:
-        self._runtime = runtime
-        self._max_cost_usd = max_cost_usd
-        self._max_tokens = max_tokens
-        self._cost_used: float = 0.0
-        self._tokens_used: int = 0
-
-    @property
-    def budget_used_usd(self) -> float:
-        return self._cost_used
-
-    @property
-    def budget_remaining_usd(self) -> float | None:
-        if self._max_cost_usd is None:
-            return None
-        return max(0.0, self._max_cost_usd - self._cost_used)
-
-    @property
-    def tokens_used(self) -> int:
-        return self._tokens_used
-
-    @property
-    def tokens_remaining(self) -> int | None:
-        if self._max_tokens is None:
-            return None
-        return max(0, self._max_tokens - self._tokens_used)
-
-    async def run(self, goal: str, **kwargs: Any) -> RunResult:
-        """Run with scoped budget enforcement."""
-        from arcana.gateway.base import BudgetExceededError
-
-        if self._max_cost_usd is not None and self._cost_used > self._max_cost_usd:
-            raise BudgetExceededError("Scoped budget exhausted (cost)", budget_type="cost")
-        if self._max_tokens is not None and self._tokens_used > self._max_tokens:
-            raise BudgetExceededError("Scoped token budget exhausted", budget_type="tokens")
-
-        scope_budget: Budget | None = None
-        if self._max_cost_usd is not None or self._max_tokens is not None:
-            remaining_cost = (self._max_cost_usd - self._cost_used if self._max_cost_usd is not None else 10.0)
-            remaining_tokens = (self._max_tokens - self._tokens_used if self._max_tokens is not None else 500_000)
-            scope_budget = Budget(max_cost_usd=remaining_cost, max_tokens=remaining_tokens)
-
-        user_budget: Budget | None = kwargs.pop("budget", None)
-        if user_budget and scope_budget:
-            scope_budget = Budget(
-                max_cost_usd=min(scope_budget.max_cost_usd, user_budget.max_cost_usd),
-                max_tokens=min(scope_budget.max_tokens, user_budget.max_tokens),
-            )
-        elif user_budget:
-            scope_budget = user_budget
-
-        result = await self._runtime.run(goal, budget=scope_budget, **kwargs)
-        self._cost_used += result.cost_usd
-        self._tokens_used += result.tokens_used
-        return result
 
 
 class Runtime:
@@ -255,6 +190,12 @@ class Runtime:
         self._tool_guardrails = list(guardrails or [])
         self._confirmation_handler = confirmation_handler
         self._permission_policy = permission_policy
+        from arcana.runtime._authority import _Authority
+
+        self._authority: _Authority = _Authority.root(
+            permission_policy=self._permission_policy,
+            approval_handler=self._confirmation_handler,
+        )
 
         # Parse context strategy
         from arcana.contracts.context import ContextStrategy
@@ -569,224 +510,7 @@ class Runtime:
             HashVerificationError: The checkpoint failed integrity
                 verification (tampered or corrupted).
         """
-        from arcana._agent_factory import (
-            CheckpointOptions,
-            RunOptions,
-            assemble_agent_for_runtime,
-        )
-        from arcana.gateway.budget import BudgetTracker
-        from arcana.runtime.state_manager import StateManager
-
-        # Auto-connect MCP on resume (same as run()/stream()) so MCP tools
-        # bound before pause or crash are available on a fresh Runtime.
-        if self._mcp_configs and not self._mcp_client:
-            await self.connect_mcp()
-
-        state_manager = StateManager(
-            trace_writer=self._trace_writer,
-            checkpoint_dir=self._config.checkpoint_dir,
-            storage=getattr(self, "_storage", None),
-        )
-        snapshot = await state_manager.load_snapshot(run_id)
-        if snapshot is None:
-            raise ValueError(f"No checkpoint found for run '{run_id}'.")
-        state_manager.verify_snapshot(snapshot)  # raises HashVerificationError
-        saved = snapshot.state
-        if saved.status != ExecutionStatus.PAUSED:
-            raise ValueError(
-                f"Run '{run_id}' is not paused (status: {saved.status.value!r}); "
-                "only paused runs can be resumed."
-            )
-
-        # Seed the new tracker: prior usage counts, limits are used + additional.
-        tracker = BudgetTracker(
-            max_cost_usd=(
-                saved.cost_usd + additional_budget.max_cost_usd
-                if additional_budget.max_cost_usd is not None
-                else None
-            ),
-            max_tokens=(
-                saved.tokens_used + additional_budget.max_tokens
-                if additional_budget.max_tokens is not None
-                else None
-            ),
-            max_time_ms=additional_budget.max_time_ms,
-            max_iterations=(
-                saved.current_step + additional_budget.max_iterations
-                if additional_budget.max_iterations is not None
-                else None
-            ),
-            tokens_used=saved.tokens_used,
-            cost_usd=saved.cost_usd,
-            iterations_used=saved.current_step,
-        )
-
-        saved_cfg = saved.working_memory.get("_arcana_run_config")
-        if not isinstance(saved_cfg, dict):
-            saved_cfg = {}
-
-        # Restore per-run model/provider/system/response_format config captured at pause.
-        saved_provider = saved_cfg.get("provider")
-        saved_model = saved_cfg.get("model_id")
-        if isinstance(saved_provider, str) and saved_provider:
-            if self._gateway.get(saved_provider) is None:
-                registered = self._gateway.list_providers()
-                raise ValueError(
-                    f"Cannot resume run '{run_id}': checkpoint requires provider "
-                    f"'{saved_provider}' (model '{saved_model or 'default'}'), which is "
-                    f"not registered on this Runtime (registered: {registered}). "
-                    f"Register '{saved_provider}' before calling resume()."
-                )
-            if isinstance(saved_model, str) and saved_model:
-                resumed_model_config = self._build_model_config(saved_provider, saved_model)
-            else:
-                resumed_model_config = self._resolve_model_config().model_copy(
-                    update={"provider": saved_provider}
-                )
-        else:
-            resumed_model_config = self._resolve_model_config()
-            if isinstance(saved_model, str) and saved_model:
-                resumed_model_config = resumed_model_config.model_copy(
-                    update={"model_id": saved_model}
-                )
-
-        cfg_overrides: dict[str, Any] = {}
-        if isinstance(saved_cfg.get("temperature"), (int, float)):
-            cfg_overrides["temperature"] = float(saved_cfg["temperature"])
-        if isinstance(saved_cfg.get("max_tokens"), int) and saved_cfg["max_tokens"] > 0:
-            cfg_overrides["max_tokens"] = saved_cfg["max_tokens"]
-        if isinstance(saved_cfg.get("timeout_ms"), int) and saved_cfg["timeout_ms"] > 0:
-            cfg_overrides["timeout_ms"] = saved_cfg["timeout_ms"]
-        if cfg_overrides:
-            resumed_model_config = resumed_model_config.model_copy(update=cfg_overrides)
-
-        saved_system = saved_cfg.get("system_prompt")
-        ctx_system = (
-            saved_system
-            if isinstance(saved_system, str) and saved_system
-            else None
-        )
-        saved_response_schema = saved_cfg.get("response_format_schema")
-        if not isinstance(saved_response_schema, dict):
-            saved_response_schema = None
-
-        saved_skills_raw = saved_cfg.get("skills")
-        saved_skills = (
-            [s for s in saved_skills_raw if isinstance(s, str)]
-            if isinstance(saved_skills_raw, list)
-            else None
-        )
-        saved_auto_route = saved_cfg.get("auto_route")
-        effective_auto_route = (
-            saved_auto_route if isinstance(saved_auto_route, bool) else True
-        )
-        saved_max_turns = saved_cfg.get("max_turns")
-        base_max_turns = (
-            saved_max_turns
-            if isinstance(saved_max_turns, int) and saved_max_turns > 0
-            else self._config.max_turns
-        )
-        effective_max_turns = base_max_turns
-        if additional_budget.max_iterations is not None:
-            effective_max_turns = max(
-                effective_max_turns,
-                saved.current_step + additional_budget.max_iterations,
-            )
-
-        resumed_tool_gateway = self._tool_gateway_for_run(None)
-        saved_tools_raw = saved_cfg.get("tools")
-        if isinstance(saved_tools_raw, list) and saved_tools_raw:
-            available_tools = (
-                set(resumed_tool_gateway.registry.list_tools())
-                if resumed_tool_gateway is not None
-                else set()
-            )
-            missing_tools = sorted(
-                t
-                for t in saved_tools_raw
-                if isinstance(t, str) and t not in available_tools
-            )
-            if missing_tools:
-                import warnings as _warnings
-
-                msg = (
-                    f"Resuming run '{run_id}' without tool(s) that were bound before "
-                    f"pause: {missing_tools}. Register them on Runtime(tools=...) "
-                    "if the resumed run still needs them."
-                )
-                logger.warning(msg)
-                _warnings.warn(msg, UserWarning, stacklevel=2)
-
-        saved_max_ctx: Any = (
-            saved_cfg["max_context_tokens"]
-            if "max_context_tokens" in saved_cfg
-            else _UNSET
-        )
-
-        agent = assemble_agent_for_runtime(
-            self,
-            model_config=resumed_model_config,
-            tool_gateway=resumed_tool_gateway,
-            budget_tracker=tracker,
-            checkpoint_options=CheckpointOptions(state_manager=state_manager),
-            run_options=RunOptions(
-                max_turns=effective_max_turns,
-                system_prompt=ctx_system,
-                auto_route=effective_auto_route,
-                response_format_schema=saved_response_schema,
-                on_budget_exceeded="pause",
-                explicit_skills=saved_skills,
-                max_context_tokens=saved_max_ctx,
-            ),
-        )
-
-        goal = saved.goal or ""
-        await self._events.emit("run_start", run_id=run_id, goal=goal)
-        try:
-            state = await agent.resume(run_id)
-        except Exception as exc:
-            await self._events.emit("error", run_id=run_id, error=exc)
-            raise
-
-        # Persist the terminal state so a later resume() sees this run is no
-        # longer paused (resume-of-completed is a clear error). A re-paused
-        # run already wrote its own "budget_paused" checkpoint.
-        if state.status != ExecutionStatus.PAUSED:
-            from arcana.contracts.trace import TraceContext
-
-            await state_manager.checkpoint(
-                state, TraceContext(run_id=run_id), reason="run_finished"
-            )
-
-        result = RunResult(
-            output=state.working_memory.get(
-                "answer", state.working_memory.get("result", "")
-            ),
-            success=state.status.value == "completed",
-            status=state.status.value,
-            steps=state.current_step,
-            tokens_used=state.tokens_used,
-            cost_usd=state.cost_usd,
-            run_id=state.run_id,
-            context_report=state.last_context_report,
-        )
-        # Accumulate only the post-resume delta: the paused run already
-        # accounted its own usage into the runtime totals.
-        async with self._totals_lock:
-            self._total_tokens_used += result.tokens_used - saved.tokens_used
-            self._total_cost_usd += result.cost_usd - saved.cost_usd
-
-        await self._events.emit(
-            "run_end",
-            run_id=run_id,
-            result=result,
-            stats=RunEndStats(
-                total_turns=result.steps,
-                total_tokens=result.tokens_used,
-                total_cost_usd=result.cost_usd,
-            ),
-        )
-        return result
+        return await execute_resume(self, run_id, additional_budget=additional_budget)
 
     async def stream(
         self,
@@ -849,16 +573,13 @@ class Runtime:
         from arcana.routing.classifier import RuleBasedClassifier
 
         if provider or model or temperature is not None:
-            resolved_provider = provider or self._config.default_provider
-            resolved_model = model or self._config.default_model
-            if not resolved_model:
-                p = self._gateway.get(resolved_provider)
-                if p and hasattr(p, "default_model") and isinstance(p.default_model, str):
-                    resolved_model = p.default_model
-                else:
-                    raise ValueError(f"No default model for provider '{resolved_provider}'")
-            model_config = self._build_model_config(
-                resolved_provider, resolved_model, temperature=temperature
+            model_config = resolve_override_model_config(
+                config=self._config,
+                gateway=self._gateway,
+                provider=provider,
+                model=model,
+                temperature=temperature,
+                build_fn=self._build_model_config,
             )
         else:
             model_config = self._resolve_model_config()
@@ -941,40 +662,20 @@ class Runtime:
         on_parse_error: Callable | None = None,  # type: ignore[type-arg]
     ) -> StreamEvent:
         """Validate ``RUN_COMPLETE.content`` against ``response_format`` (mirrors Session.run)."""
-        import json as _json
+        from arcana.runtime._structured_output import validate_structured_output
 
-        from pydantic import ValidationError as _ValidationError
-
-        raw = event.content or ""
-        clean = raw.replace("[DONE]", "").replace("[done]", "").strip()
-        parsed_model: BaseModel | None = None
-        parse_err: Exception | None = None
-
-        try:
-            parsed_json = _json.loads(strip_code_fences(clean))
-            parsed_model = response_format.model_validate(parsed_json)
-        except (_json.JSONDecodeError, _ValidationError, TypeError) as exc:
-            parse_err = exc
-
-        if parsed_model is None and on_parse_error is not None and parse_err is not None:
-            try:
-                recovered = on_parse_error(clean, parse_err)
-                if asyncio.iscoroutine(recovered):
-                    recovered = await recovered
-                if isinstance(recovered, response_format):
-                    parsed_model = recovered
-                elif isinstance(recovered, dict):
-                    parsed_model = response_format.model_validate(recovered)
-            except Exception as cb_exc:
-                parse_err = cb_exc
-
-        if parsed_model is not None:
+        outcome = await validate_structured_output(
+            event.content or "",
+            response_format,
+            on_parse_error=on_parse_error,
+        )
+        if outcome.model is not None:
             return event.model_copy(
                 update={
-                    "content": parsed_model.model_dump_json(),
+                    "content": outcome.model.model_dump_json(),
                     "metadata": {
                         **event.metadata,
-                        "structured_output": parsed_model.model_dump(mode="json"),
+                        "structured_output": outcome.model.model_dump(mode="json"),
                     },
                 }
             )
@@ -982,7 +683,11 @@ class Runtime:
         return event.model_copy(
             update={
                 "status": "failed",
-                "error": str(parse_err) if parse_err is not None else "Structured output validation failed",
+                "error": (
+                    str(outcome.error)
+                    if outcome.error is not None
+                    else "Structured output validation failed"
+                ),
             }
         )
 
@@ -1224,213 +929,7 @@ class Runtime:
         ``paused_step`` / ``paused_run_id`` for a manual relay via
         :meth:`resume`.
         """
-        step_outputs: dict[str, Any] = {}
-        total_tokens = 0
-        total_cost_usd = 0.0
-        current_context: str = input
-
-        def _chain_remaining_budget() -> Budget | None:
-            if budget is None:
-                return None
-            return Budget(
-                max_cost_usd=max(0.0, budget.max_cost_usd - total_cost_usd),
-                max_tokens=max(0, budget.max_tokens - total_tokens),
-                # Time/iteration limits are not divisible across steps;
-                # carry them through unchanged instead of dropping them.
-                max_time_ms=budget.max_time_ms,
-                max_iterations=budget.max_iterations,
-            )
-
-        def _min_opt(a: int | None, b: int | None) -> int | None:
-            """min() over optional limits, treating None as unbounded."""
-            if a is None:
-                return b
-            if b is None:
-                return a
-            return min(a, b)
-
-        def _effective_budget(step_budget: Budget | None) -> Budget | None:
-            """Compute effective budget: min(step_budget, chain_remaining)."""
-            if budget is None and step_budget is None:
-                return None
-            chain_remaining = _chain_remaining_budget()
-            if step_budget is not None and chain_remaining is not None:
-                return Budget(
-                    max_cost_usd=min(step_budget.max_cost_usd, chain_remaining.max_cost_usd),
-                    max_tokens=min(step_budget.max_tokens, chain_remaining.max_tokens),
-                    max_time_ms=_min_opt(step_budget.max_time_ms, chain_remaining.max_time_ms),
-                    max_iterations=_min_opt(step_budget.max_iterations, chain_remaining.max_iterations),
-                )
-            return step_budget if step_budget is not None else chain_remaining
-
-        def _parallel_budgets(parallel_steps: list[ChainStep]) -> list[Budget | None]:
-            """Allocate the remaining chain budget across parallel branches.
-
-            Parallel branches cannot each receive the full remaining chain
-            budget; otherwise their combined spend may exceed the chain cap.
-            When a chain budget exists, split the remaining budget evenly and
-            then apply each branch's own step budget as an additional cap.
-            """
-            if budget is None:
-                return [_effective_budget(s.budget) for s in parallel_steps]
-
-            remaining = _chain_remaining_budget()
-            if remaining is None:
-                return [_effective_budget(s.budget) for s in parallel_steps]
-
-            branch_count = len(parallel_steps)
-            if branch_count == 0:
-                return []
-            if remaining.max_cost_usd <= 0:
-                from arcana.gateway.base import BudgetExceededError
-
-                raise BudgetExceededError(
-                    "Chain cost budget exhausted before parallel group",
-                    budget_type="cost",
-                )
-            if remaining.max_tokens < branch_count:
-                from arcana.gateway.base import BudgetExceededError
-
-                raise BudgetExceededError(
-                    "Chain token budget too small for parallel group",
-                    budget_type="tokens",
-                )
-
-            cost_share = remaining.max_cost_usd / branch_count
-            token_base = remaining.max_tokens // branch_count
-            token_remainder = remaining.max_tokens % branch_count
-
-            allocated: list[Budget | None] = []
-            for index, step in enumerate(parallel_steps):
-                branch_budget = Budget(
-                    max_cost_usd=cost_share,
-                    max_tokens=token_base + (1 if index < token_remainder else 0),
-                    max_time_ms=remaining.max_time_ms,
-                    max_iterations=remaining.max_iterations,
-                )
-                if step.budget is not None:
-                    branch_budget = Budget(
-                        max_cost_usd=min(step.budget.max_cost_usd, branch_budget.max_cost_usd),
-                        max_tokens=min(step.budget.max_tokens, branch_budget.max_tokens),
-                        max_time_ms=_min_opt(step.budget.max_time_ms, branch_budget.max_time_ms),
-                        max_iterations=_min_opt(step.budget.max_iterations, branch_budget.max_iterations),
-                    )
-                allocated.append(branch_budget)
-            return allocated
-
-        for step_or_group in steps:
-            if isinstance(step_or_group, list):
-                # Parallel execution
-                parallel_steps = step_or_group
-                parallel_budgets = _parallel_budgets(parallel_steps)
-
-                async def _run_parallel(s: ChainStep, ctx: str, eff_budget: Budget | None) -> tuple[str, RunResult]:
-                    ctx_val: dict[str, Any] | str | None = ctx if ctx else None
-                    r = await self.run(
-                        s.goal, system=s.system, response_format=s.response_format,
-                        tools=s.tools, budget=eff_budget, context=ctx_val,
-                        provider=s.provider, model=s.model,
-                        on_parse_error=s.on_parse_error,
-                    )
-                    return s.name, r
-
-                results = await asyncio.gather(
-                    *[
-                        _run_parallel(s, current_context, eff_budget)
-                        for s, eff_budget in zip(parallel_steps, parallel_budgets, strict=True)
-                    ],
-                )
-
-                failed = False
-                paused: tuple[str, str] | None = None  # (branch name, run_id)
-                context_parts: list[str] = []
-                for name, result in results:
-                    step_outputs[name] = result.output
-                    total_tokens += result.tokens_used
-                    total_cost_usd += result.cost_usd
-                    if result.status == "paused" and paused is None:
-                        # Multiple branches may pause in the same group; the
-                        # first one (in branch order) carries the contract.
-                        paused = (name, result.run_id)
-                    elif not result.success:
-                        failed = True
-                    if result.output is not None:
-                        if isinstance(result.output, BaseModel):
-                            output_str = result.output.model_dump_json(indent=2)
-                        else:
-                            output_str = str(result.output)
-                        context_parts.append(f"[{name}]:\n{output_str}")
-
-                # A paused branch is recoverable and carries the resume
-                # handle, so it takes precedence over plain failures.
-                if paused is not None:
-                    return ChainResult(
-                        output=None, success=False, status="paused",
-                        paused_step=paused[0], paused_run_id=paused[1],
-                        steps=step_outputs,
-                        total_tokens=total_tokens, total_cost_usd=total_cost_usd,
-                    )
-                if failed:
-                    return ChainResult(
-                        output=None, success=False, status="failed", steps=step_outputs,
-                        total_tokens=total_tokens, total_cost_usd=total_cost_usd,
-                    )
-                current_context = "\n\n".join(context_parts)
-            else:
-                # Sequential execution
-                step = step_or_group
-                ctx: dict[str, Any] | str | None = current_context if current_context else None
-
-                result = await self.run(
-                    step.goal, system=step.system, response_format=step.response_format,
-                    tools=step.tools, budget=_effective_budget(step.budget), context=ctx,
-                    provider=step.provider, model=step.model,
-                    on_parse_error=step.on_parse_error,
-                )
-
-                step_outputs[step.name] = result.output
-                total_tokens += result.tokens_used
-                total_cost_usd += result.cost_usd
-
-                if result.status == "paused":
-                    # Stop the chain but keep the resume handle: the caller
-                    # can runtime.resume(paused_run_id, ...) and relay the
-                    # output into a fresh chain for the remaining steps.
-                    return ChainResult(
-                        output=result.output, success=False, status="paused",
-                        paused_step=step.name, paused_run_id=result.run_id,
-                        steps=step_outputs,
-                        total_tokens=total_tokens, total_cost_usd=total_cost_usd,
-                    )
-                if not result.success:
-                    return ChainResult(
-                        output=result.output, success=False, status="failed",
-                        steps=step_outputs,
-                        total_tokens=total_tokens, total_cost_usd=total_cost_usd,
-                    )
-
-                if result.output is not None:
-                    if isinstance(result.output, BaseModel):
-                        current_context = result.output.model_dump_json(indent=2)
-                    else:
-                        current_context = str(result.output)
-                else:
-                    current_context = ""
-
-        output: Any
-        if steps:
-            last = steps[-1]
-            if isinstance(last, list):
-                output = {s.name: step_outputs[s.name] for s in last}
-            else:
-                output = step_outputs.get(last.name)
-        else:
-            output = None
-
-        return ChainResult(
-            output=output, success=True, steps=step_outputs,
-            total_tokens=total_tokens, total_cost_usd=total_cost_usd,
-        )
+        return await execute_chain(self, steps, input=input, budget=budget)
 
     # ------------------------------------------------------------------
     # Batch execution
@@ -1459,45 +958,7 @@ class Runtime:
         Returns:
             BatchResult with all results preserving input order.
         """
-        if not tasks:
-            return BatchResult()
-
-        semaphore = asyncio.Semaphore(concurrency)
-
-        async def _guarded_run(task: dict[str, Any]) -> RunResult:
-            goal = task.pop("goal") if "goal" in task else task.get("goal", "")
-            # Rebuild task dict without 'goal' for kwargs
-            kwargs = {k: v for k, v in task.items() if k != "goal"}
-            async with semaphore:
-                try:
-                    return await self.run(goal, **kwargs)
-                except Exception as exc:
-                    logger.warning("Batch task failed: %s", exc)
-                    return RunResult(
-                        output=str(exc),
-                        success=False,
-                        status="failed",
-                    )
-
-        # Copy each task dict so pop doesn't mutate caller's data
-        results = await asyncio.gather(
-            *[_guarded_run(dict(t)) for t in tasks],
-        )
-
-        total_tokens = sum(r.tokens_used for r in results)
-        total_cost = sum(r.cost_usd for r in results)
-        succeeded = sum(1 for r in results if r.success)
-        failed = sum(1 for r in results if not r.success)
-        paused = sum(1 for r in results if r.status == "paused")
-
-        return BatchResult(
-            results=list(results),
-            total_tokens=total_tokens,
-            total_cost_usd=total_cost,
-            succeeded=succeeded,
-            failed=failed,
-            paused=paused,
-        )
+        return await execute_batch(self, tasks, concurrency=concurrency)
 
     # ------------------------------------------------------------------
     # Budget scoping
@@ -1797,172 +1258,12 @@ class Runtime:
     # ------------------------------------------------------------------
 
     def _setup_providers(self, providers: dict[str, str | dict[str, Any]]) -> Any:
-        """Setup provider registry from ``{name: api_key}`` or ``{name: {config...}}``.
-
-        Supported per-provider dict keys (honored uniformly for BOTH built-in
-        and custom providers — never silently ignored):
-        - ``api_key``: API key string (falls back to ``<NAME>_API_KEY`` env var)
-        - ``model``: default model override
-        - ``base_url``: custom API base URL override
-        - ``temperature``: optional provider-level default temperature
-        - ``max_retries``: SDK-level retry count (default ``0``)
-        - ``extra_headers``: optional dict of extra HTTP headers
-        - ``tool_calls``, ``json_schema``, ``json_mode``, ``streaming``,
-          ``stream_options``: capability profile overrides
-        """
-        from arcana.gateway.providers.openai_compatible import (
-            PROFILES,
-            OpenAICompatibleProvider,
-            ProviderProfile,
-            create_deepseek_provider,
-            create_gemini_provider,
-            create_glm_provider,
-            create_kimi_provider,
-            create_minimax_provider,
-            create_ollama_provider,
+        """Setup provider registry from ``{name: api_key}`` or ``{name: {config...}}``."""
+        return setup_providers(
+            providers,
+            default_provider=self._config.default_provider,
+            trace_writer=self._trace_writer,
         )
-        from arcana.gateway.registry import ModelGatewayRegistry
-
-        gateway = ModelGatewayRegistry()
-        tw = self._trace_writer
-
-        def _as_bool(v: Any, default: bool) -> bool:
-            if isinstance(v, bool):
-                return v
-            if isinstance(v, str):
-                s = v.strip().lower()
-                if s in {"true", "1", "yes", "on"}:
-                    return True
-                if s in {"false", "0", "no", "off", ""}:
-                    return False
-            return default
-
-        def _build_profile(name: str, cfg: dict[str, Any]) -> ProviderProfile:
-            if name in PROFILES:
-                base = ProviderProfile(**PROFILES[name].__dict__)
-            else:
-                base = ProviderProfile(json_schema=False, stream_options=False)
-            for flag in ("tool_calls", "json_schema", "json_mode", "streaming", "stream_options"):
-                if flag in cfg and cfg[flag] is not None:
-                    setattr(base, flag, _as_bool(cfg[flag], getattr(base, flag)))
-            return base
-
-        builtin_openai_compat: dict[str, Callable[..., Any]] = {
-            "deepseek": create_deepseek_provider,
-            "gemini": create_gemini_provider,
-            "kimi": create_kimi_provider,
-            "glm": create_glm_provider,
-            "minimax": create_minimax_provider,
-            "ollama": create_ollama_provider,
-        }
-
-        for name, config_value in providers.items():
-            cfg_dict: dict[str, Any] = config_value if isinstance(config_value, dict) else {}
-            api_key = str(cfg_dict.get("api_key", "")) if isinstance(config_value, dict) else str(config_value)
-            model_override = cfg_dict.get("model")
-            base_url_override = cfg_dict.get("base_url")
-            temp_override = cfg_dict.get("temperature")
-            if isinstance(temp_override, str) and temp_override.strip():
-                temp_override = float(temp_override)
-            elif not isinstance(temp_override, (int, float)):
-                temp_override = None
-            else:
-                temp_override = float(temp_override)
-
-            raw_retries = cfg_dict.get("max_retries", 0)
-            max_retries = int(raw_retries) if raw_retries is not None else 0
-            extra_headers = cfg_dict.get("extra_headers")
-            if not isinstance(extra_headers, dict):
-                extra_headers = None
-
-            # Resolve from env if empty
-            if not api_key and name != "ollama":
-                env_var = f"{name.upper()}_API_KEY"
-                api_key = os.environ.get(env_var, "")
-
-            if name == "anthropic":
-                from arcana.gateway.providers.anthropic import AnthropicProvider
-
-                provider_instance: Any = AnthropicProvider(
-                    api_key=api_key,
-                    trace_writer=tw,
-                    base_url=str(base_url_override) if base_url_override else None,
-                    default_model=str(model_override) if model_override else None,
-                    default_temperature=temp_override,
-                    max_retries=max_retries,
-                )
-                gateway.register(name, provider_instance)
-            elif name == "openai":
-                provider_instance = OpenAICompatibleProvider(
-                    provider_name="openai",
-                    api_key=api_key,
-                    base_url=str(base_url_override) if base_url_override else "https://api.openai.com/v1",
-                    default_model=str(model_override) if model_override else "gpt-4.1-mini",
-                    supported_models=["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "gpt-5", "o3", "o4-mini"],
-                    trace_writer=tw,
-                    extra_headers=extra_headers,
-                    profile=_build_profile("openai", cfg_dict),
-                    default_temperature=temp_override,
-                    max_retries=max_retries,
-                )
-                gateway.register(name, provider_instance)
-            elif name in builtin_openai_compat:
-                factory = builtin_openai_compat[name]
-                kw: dict[str, Any] = {
-                    "trace_writer": tw,
-                    "default_temperature": temp_override,
-                    "max_retries": max_retries,
-                    "extra_headers": extra_headers,
-                    "profile": _build_profile(name, cfg_dict),
-                }
-                if base_url_override:
-                    kw["base_url"] = str(base_url_override)
-                if model_override:
-                    kw["default_model"] = str(model_override)
-                if name == "ollama":
-                    provider_instance = factory(**kw)
-                else:
-                    provider_instance = factory(api_key, **kw)
-                gateway.register(name, provider_instance)
-            elif isinstance(config_value, dict) and base_url_override:
-                provider_instance = OpenAICompatibleProvider(
-                    provider_name=name,
-                    api_key=api_key,
-                    base_url=str(base_url_override),
-                    default_model=str(model_override) if model_override else None,
-                    trace_writer=tw,
-                    extra_headers=extra_headers,
-                    profile=_build_profile(name, cfg_dict),
-                    default_temperature=temp_override,
-                    max_retries=max_retries,
-                )
-                gateway.register(name, provider_instance)
-            else:
-                supported = [*builtin_openai_compat.keys(), "openai", "anthropic"]
-                raise ValueError(
-                    f"Unknown provider '{name}'. "
-                    f"Supported: {supported}. "
-                    f"For custom providers, pass a dict with 'base_url': "
-                    f"providers={{'{name}': {{'api_key': '...', 'base_url': '...', 'model': '...'}}}}"
-                )
-
-        if providers:
-            gateway.set_default(self._config.default_provider)
-
-            # Auto-build fallback chain: default provider falls back to the
-            # remaining registered providers in dict insertion order.
-            provider_names = list(providers.keys())
-            default = self._config.default_provider
-            fallbacks = [n for n in provider_names if n != default]
-            if fallbacks:
-                gateway.set_fallback_chain(default, fallbacks)
-                logger.info(
-                    "Provider fallback chain: %s -> %s",
-                    default,
-                    " -> ".join(fallbacks),
-                )
-
-        return gateway
 
     def _setup_tools(
         self, tools: list[Callable]  # type: ignore[type-arg]
@@ -2128,30 +1429,12 @@ class Runtime:
         )
 
     def _resolve_model_config(self) -> ModelConfig:
-        """Get default ModelConfig.
-
-        Resolution order:
-        1. RuntimeConfig.default_model (user-provided)
-        2. Provider's default_model attribute
-        3. Raise ValueError -- never guess a hardcoded model name
-        """
-        provider_name = self._config.default_provider
-        model_id = self._config.default_model
-        if not model_id:
-            provider = self._gateway.get(provider_name)
-            if (
-                provider
-                and hasattr(provider, "default_model")
-                and isinstance(provider.default_model, str)
-            ):
-                model_id = provider.default_model
-            else:
-                msg = (
-                    f"No default model configured for provider '{provider_name}'. "
-                    "Pass default_model in RuntimeConfig or register a provider with a default_model."
-                )
-                raise ValueError(msg)
-        return self._build_model_config(provider_name, model_id)
+        """Get default ModelConfig."""
+        return resolve_model_config(
+            config=self._config,
+            gateway=self._gateway,
+            build_fn=self._build_model_config,
+        )
 
     def _build_model_config(
         self,
@@ -2160,40 +1443,14 @@ class Runtime:
         *,
         temperature: float | None = None,
     ) -> ModelConfig:
-        """Build a ModelConfig, applying runtime-level LLM call defaults.
-
-        ``RuntimeConfig.default_temperature`` / ``default_timeout_ms`` /
-        ``default_max_tokens`` apply when set. Temperature precedence is:
-        explicit ``temperature`` > ``RuntimeConfig.default_temperature`` >
-        provider ``_default_temperature`` > ``None`` (omitted from API params).
-        When ``default_max_tokens`` is None, reasoning models identified via
-        :func:`arcana.utils.models.default_max_tokens_for` receive
-        ``DEFAULT_REASONING_MAX_TOKENS`` so thinking does not starve output.
-        """
-        from arcana.utils.models import default_max_tokens_for, default_timeout_ms_for
-
-        overrides: dict[str, Any] = {}
-        effective_temp = temperature
-        if effective_temp is None:
-            effective_temp = self._config.default_temperature
-        if effective_temp is None and getattr(self, "_gateway", None) is not None:
-            provider = self._gateway.get(provider_name)
-            prov_temp = getattr(provider, "_default_temperature", None)
-            if isinstance(prov_temp, (int, float)):
-                effective_temp = float(prov_temp)
-        if effective_temp is not None:
-            overrides["temperature"] = effective_temp
-
-        if self._config.default_timeout_ms is not None:
-            overrides["timeout_ms"] = self._config.default_timeout_ms
-        elif (reasoning_timeout := default_timeout_ms_for(model_id)) is not None:
-            overrides["timeout_ms"] = reasoning_timeout
-
-        if self._config.default_max_tokens is not None:
-            overrides["max_tokens"] = self._config.default_max_tokens
-        elif (reasoning_mt := default_max_tokens_for(model_id)) is not None:
-            overrides["max_tokens"] = reasoning_mt
-        return ModelConfig(provider=provider_name, model_id=model_id, **overrides)
+        """Build a ModelConfig, applying runtime-level LLM call defaults."""
+        return build_model_config(
+            provider_name,
+            model_id,
+            config=self._config,
+            gateway=getattr(self, "_gateway", None),
+            temperature=temperature,
+        )
 
 # Re-exported from internal modules for backward compatibility and stable surface.
 from arcana._chat_session import (  # noqa: E402
