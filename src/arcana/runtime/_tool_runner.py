@@ -443,6 +443,20 @@ def handle_cognitive_tool_call(
                 agent._context_builder.set_pin_state(
                     agent._cognitive_handler.pin_state,
                 )
+            if (
+                pin_result.pinned
+                and not pin_result.already_pinned
+                and pin_result.pin_id
+                and agent._run_log is not None
+            ):
+                pin_entry = agent._cognitive_handler.pin_state.find_by_id(
+                    pin_result.pin_id
+                )
+                if pin_entry is not None:
+                    agent._run_log.append_pin(
+                        pin_entry.model_dump(mode="json"),
+                        turn=agent._current_turn if agent._current_turn >= 1 else None,
+                    )
         elif tc.name == UNPIN_TOOL_NAME:
             unpin_req = UnpinRequest.model_validate(args)
             unpin_result = agent._cognitive_handler.handle_unpin(unpin_req)
@@ -451,6 +465,11 @@ def handle_cognitive_tool_call(
             if hasattr(agent._context_builder, "set_pin_state"):
                 agent._context_builder.set_pin_state(
                     agent._cognitive_handler.pin_state,
+                )
+            if unpin_result.unpinned and agent._run_log is not None:
+                agent._run_log.append_unpin(
+                    unpin_result.pin_id,
+                    turn=agent._current_turn if agent._current_turn >= 1 else None,
                 )
         else:  # pragma: no cover — defensive
             result_payload = {

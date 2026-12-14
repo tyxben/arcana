@@ -9,6 +9,14 @@ from arcana.contracts.llm import Message, MessageRole
 from arcana.contracts.state import AgentState, ExecutionStatus
 from arcana.contracts.trace import TraceContext
 from arcana.gateway.base import BudgetExceededError
+from arcana.runtime._run_log import (
+    _PRIVATE_MESSAGE_KEYS,
+    _RunLog,
+    _RunLogHeader,
+    compute_config_digest,
+    deserialize_single_message,
+    serialize_single_message,
+)
 
 if TYPE_CHECKING:
     from arcana.contracts.turn import TurnAssessment
@@ -16,71 +24,37 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Re-exported for internal consumers that inspect private message metadata keys.
+__all__ = [
+    "_PRIVATE_MESSAGE_KEYS",
+    "build_run_config_snapshot",
+    "build_run_log_header",
+    "ensure_run_log",
+    "pause_for_budget",
+    "restore_conversation_from_checkpoint",
+    "restore_messages",
+    "resume_conversation",
+    "serialize_messages",
+    "should_checkpoint",
+    "sync_checkpoint_working_memory",
+]
+
 
 def serialize_messages(messages: list[Message]) -> list[dict[str, Any]]:
     """Serialize conversation messages losslessly for checkpoint persistence.
 
     Preserves ``tool_calls``, ``tool_call_id``, ``name``, ``cache_control``,
-    multimodal ``ContentBlock`` lists, and private metadata (``_tool_success``)
-    so resumed runs remain valid under strict provider message-ordering rules
-    and retain structured pruning signals.
+    multimodal ``ContentBlock`` lists, and private metadata (``_tool_success``,
+    ``_turn``, ``_origin_index``, ``_verbatim_content``) so resumed runs remain
+    valid under strict provider message-ordering rules and retain structured
+    pruning/recall signals.
     """
-    out: list[dict[str, Any]] = []
-    for m in messages:
-        d = m.model_dump(mode="json", exclude_none=True)
-        if m._tool_success is not None:
-            d["_tool_success"] = m._tool_success
-        if m._turn is not None:
-            d["_turn"] = m._turn
-        if m._origin_index is not None:
-            d["_origin_index"] = m._origin_index
-        if m._verbatim_content is not None:
-            d["_verbatim_content"] = m._verbatim_content
-        out.append(d)
-    return out
-
-
-_PRIVATE_MESSAGE_KEYS = frozenset(
-    {"_tool_success", "_turn", "_origin_index", "_verbatim_content"}
-)
+    return [serialize_single_message(m) for m in messages]
 
 
 def restore_messages(raw_messages: list[dict[str, Any]]) -> list[Message]:
     """Restore ``Message`` objects losslessly from checkpoint snapshots."""
-    restored: list[Message] = []
-    for m in raw_messages:
-        if isinstance(m, Message):
-            restored.append(m)
-            continue
-        if isinstance(m, dict):
-            tool_success = m.get("_tool_success")
-            turn_num = m.get("_turn")
-            origin_idx = m.get("_origin_index")
-            verbatim = m.get("_verbatim_content")
-            payload = {k: v for k, v in m.items() if k not in _PRIVATE_MESSAGE_KEYS}
-            try:
-                msg = Message.model_validate(payload)
-            except ValueError:
-                role_str = str(payload.get("role", "user"))
-                content = payload.get("content", "")
-                role = (
-                    MessageRole(role_str)
-                    if role_str in MessageRole.__members__.values()
-                    else MessageRole.USER
-                )
-                msg = Message(role=role, content=content)
-            if isinstance(tool_success, bool):
-                msg._tool_success = tool_success
-            if isinstance(turn_num, int) and not isinstance(turn_num, bool):
-                msg._turn = turn_num
-            if isinstance(origin_idx, int) and not isinstance(origin_idx, bool):
-                msg._origin_index = origin_idx
-            if isinstance(verbatim, str):
-                msg._verbatim_content = verbatim
-            restored.append(msg)
-        else:
-            restored.append(Message(role=MessageRole.USER, content=str(m)))
-    return restored
+    return [deserialize_single_message(m) for m in raw_messages]
 
 
 def should_checkpoint(
@@ -109,6 +83,85 @@ def should_checkpoint(
                     return "budget"
 
     return None
+
+
+def _collect_loaded_skills(agent: ConversationAgent) -> tuple[str, ...]:
+    """Collect active/loaded skill names from ``agent._context_builder``."""
+    names: list[str] = []
+    cb = getattr(agent, "_context_builder", None)
+    if cb is not None:
+        explicit = getattr(cb, "_explicit_skills", None)
+        if isinstance(explicit, (list, tuple)):
+            names.extend(s for s in explicit if isinstance(s, str) and s)
+        selections = getattr(cb, "_last_skill_selections", None)
+        if not selections:
+            last_decision = getattr(cb, "last_decision", None)
+            selections = (
+                getattr(last_decision, "skill_selections", None)
+                if last_decision is not None
+                else None
+            )
+        if isinstance(selections, (list, tuple)):
+            for rec in selections:
+                rec_name = getattr(rec, "name", None)
+                if isinstance(rec_name, str) and rec_name:
+                    names.append(rec_name)
+        last_report = getattr(cb, "last_report", None)
+        if last_report is not None:
+            report_skills = getattr(last_report, "skills_loaded", None)
+            if isinstance(report_skills, (list, tuple)):
+                names.extend(s for s in report_skills if isinstance(s, str) and s)
+    return tuple(sorted(set(names)))
+
+
+def build_run_log_header(agent: ConversationAgent, run_id: str) -> _RunLogHeader:
+    """Build the immutable ``_RunLogHeader`` provenance record for a run."""
+    provider = ""
+    model_id = ""
+    try:
+        effective_cfg = agent._resolve_model_config()
+        provider = effective_cfg.provider
+        model_id = effective_cfg.model_id
+    except Exception:  # noqa: BLE001 — tolerate bare mock gateways in unit tests
+        if agent.model_config is not None:
+            provider = agent.model_config.provider
+            model_id = agent.model_config.model_id
+
+    tools_bound = (
+        tuple(sorted(agent.tool_gateway.registry.list_tools()))
+        if agent.tool_gateway is not None
+        else ()
+    )
+    skills_loaded = _collect_loaded_skills(agent)
+
+    strategy = getattr(agent._context_builder, "_strategy", None)
+    strategy_mode = str(getattr(strategy, "mode", "adaptive"))
+    cognitive_primitives = sorted(
+        p
+        for p in (getattr(agent._cognitive_handler, "enabled", set()) or set())
+        if isinstance(p, str)
+    )
+    config_digest = compute_config_digest(
+        system_prompt=agent.system_prompt or "",
+        strategy_mode=strategy_mode,
+        cognitive_primitives=cognitive_primitives,
+        response_format_schema=agent._response_format_schema,
+    )
+    return _RunLogHeader(
+        run_id=run_id,
+        provider=provider,
+        model_id=model_id,
+        tools_bound=tools_bound,
+        skills_loaded=skills_loaded,
+        config_digest=config_digest,
+    )
+
+
+def ensure_run_log(agent: ConversationAgent, run_id: str) -> _RunLog:
+    """Return ``agent._run_log``, initializing it lazily if absent or for another run."""
+    if agent._run_log is None or (run_id and agent._run_log.header.run_id != run_id):
+        agent._run_log = _RunLog(header=build_run_log_header(agent, run_id))
+    return agent._run_log
 
 
 def build_run_config_snapshot(agent: ConversationAgent) -> dict[str, Any]:
@@ -141,6 +194,126 @@ def build_run_config_snapshot(agent: ConversationAgent) -> dict[str, Any]:
     return snapshot
 
 
+def sync_checkpoint_working_memory(
+    agent: ConversationAgent,
+    working_memory: dict[str, Any],
+    *,
+    messages: list[Message] | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Canonical single-point sync of ``_RunLog`` and checkpoint ``working_memory``.
+
+    Used by both periodic/error/budget checkpoints (``conversation.py``) and
+    budget-pause checkpoints (``pause_for_budget``) so ``_arcana_run_log`` and
+    legacy compatibility keys (``_arcana_run_config``, ``_arcana_pins``,
+    ``_arcana_compactions``) stay 100% consistent without duplicated code.
+    """
+    resolved_run_id = run_id or (
+        agent._run_log.header.run_id
+        if agent._run_log is not None
+        else (agent._state.run_id if agent._state is not None else "")
+    )
+    run_log = ensure_run_log(agent, resolved_run_id)
+    turn = agent._current_turn if agent._current_turn >= 1 else None
+
+    # Record any active skills selected during context building onto the header.
+    run_log.with_skills_loaded(_collect_loaded_skills(agent))
+
+    # Reconcile messages, pins, and compactions idempotently into _RunLog.
+    if messages is not None:
+        run_log.sync_from_messages(messages)
+    run_log.sync_pin_state(agent._cognitive_handler.pin_state, turn=turn)
+
+    has_compactions_api = hasattr(agent._context_builder, "export_compactions")
+    if has_compactions_api:
+        comp_state = agent._context_builder.export_compactions()
+        if isinstance(comp_state, dict):
+            run_log.sync_compactions(comp_state, turn=turn)
+
+    updated_wm: dict[str, Any] = {
+        **working_memory,
+        "_arcana_run_log": run_log.to_checkpoint_dict(),
+        "_arcana_run_config": build_run_config_snapshot(agent),
+    }
+
+    projected_pins = run_log.project_pin_state()
+    if projected_pins.entries:
+        updated_wm["_arcana_pins"] = projected_pins.model_dump(mode="json")
+    else:
+        # Explicitly clear any stale pins from earlier checkpoints so unpinned
+        # entries cannot resurrect on resume.
+        updated_wm.pop("_arcana_pins", None)
+
+    projected_comp = run_log.project_compactions()
+    if isinstance(projected_comp, dict) and (
+        projected_comp.get("ops") or projected_comp.get("committed_prune_boundary")
+    ):
+        updated_wm["_arcana_compactions"] = projected_comp
+    elif has_compactions_api:
+        updated_wm.pop("_arcana_compactions", None)
+
+    return updated_wm
+
+
+def restore_conversation_from_checkpoint(
+    agent: ConversationAgent,
+    saved_state: AgentState,
+) -> list[Message]:
+    """Restore ``agent._run_log``, messages, recall log, compactions, and pins.
+
+    Restores from ``working_memory["_arcana_run_log"]`` when present and falls
+    back cleanly to ``_RunLog.from_legacy_state(saved_state)`` for v1.3/v1.4
+    checkpoints that predate ``_RunLog``.
+    """
+    goal = saved_state.goal or ""
+    raw_log = saved_state.working_memory.get("_arcana_run_log")
+    if isinstance(raw_log, dict) and isinstance(raw_log.get("entries"), list):
+        run_log = _RunLog.from_checkpoint_dict(raw_log)
+    else:
+        run_log = _RunLog.from_legacy_state(saved_state)
+
+    agent._run_log = run_log
+
+    messages = run_log.project_messages()
+    if not messages:
+        messages = restore_messages(saved_state.messages)
+        if messages:
+            run_log.sync_from_messages(messages)
+    if not messages:
+        messages = agent._build_initial_messages(goal)
+        run_log.sync_from_messages(messages)
+
+    # Rebuild CognitiveHandler._turn_log from _RunLog's pure projection (which
+    # substitutes _verbatim_content for spilled tool calls) so `recall` works
+    # for pre-pause turns even when `trace_include_prompt_snapshots=False`.
+    projected_turns = run_log.project_turn_log()
+    if projected_turns:
+        for t_num in sorted(projected_turns):
+            agent._cognitive_handler.record_turn(t_num, projected_turns[t_num])
+    else:
+        agent._cognitive_handler.rebuild_turn_log_from_messages(messages)
+
+    agent._context_builder.set_goal(goal)
+    agent._last_checkpoint_budget_ratio = 0.0
+
+    # Restore committed compaction projections & prune watermark so resumed
+    # runs keep the exact prefix projection active before pause.
+    restored_compactions = run_log.project_compactions()
+    if isinstance(restored_compactions, dict) and hasattr(
+        agent._context_builder, "restore_compactions"
+    ):
+        agent._context_builder.restore_compactions(restored_compactions)
+
+    # Restore persisted PinState by folding append-only pin/unpin facts so
+    # pinned content survives resume and unpinned entries can never resurrect.
+    restored_pins = run_log.project_pin_state()
+    agent._cognitive_handler.pin_state = restored_pins
+    if hasattr(agent._context_builder, "set_pin_state"):
+        agent._context_builder.set_pin_state(restored_pins)
+
+    return messages
+
+
 async def pause_for_budget(
     agent: ConversationAgent,
     state: AgentState,
@@ -161,27 +334,12 @@ async def pause_for_budget(
                 )
                 break
 
-    # Persist run-level config so Runtime.resume() restores the exact
-    # provider, model, system_prompt, response_format_schema, and per-run
-    # execution parameters used before pause.
-    updated_wm: dict[str, Any] = {
-        **state.working_memory,
-        "_arcana_run_config": build_run_config_snapshot(agent),
-    }
-    if agent._cognitive_handler.pin_state.entries:
-        updated_wm["_arcana_pins"] = agent._cognitive_handler.pin_state.model_dump(
-            mode="json"
-        )
-    else:
-        # Explicitly clear any stale pins from earlier checkpoints so unpinned
-        # entries cannot resurrect on resume.
-        updated_wm.pop("_arcana_pins", None)
-    if hasattr(agent._context_builder, "export_compactions"):
-        comp_state = agent._context_builder.export_compactions()
-        if comp_state.get("ops") or comp_state.get("committed_prune_boundary"):
-            updated_wm["_arcana_compactions"] = comp_state
-        else:
-            updated_wm.pop("_arcana_compactions", None)
+    updated_wm = sync_checkpoint_working_memory(
+        agent,
+        state.working_memory,
+        messages=messages,
+        run_id=state.run_id,
+    )
 
     state = state.model_copy(
         update={
@@ -236,36 +394,7 @@ async def resume_conversation(
         snapshot.checkpoint_reason,
     )
 
-    messages = restore_messages(saved_state.messages)
-    if not messages:
-        messages = agent._build_initial_messages(goal)
-
-    # Rebuild CognitiveHandler._turn_log grouped by _turn (M1) so `recall`
-    # continues working for pre-pause turns after resume even when
-    # `trace_include_prompt_snapshots=False` (the default).
-    agent._cognitive_handler.rebuild_turn_log_from_messages(messages)
-
-    agent._context_builder.set_goal(goal)
-    agent._last_checkpoint_budget_ratio = 0.0
-
-    # Restore committed compaction projections & prune watermark so resumed
-    # runs keep the exact prefix projection active before pause.
-    saved_compactions = saved_state.working_memory.get("_arcana_compactions")
-    if isinstance(saved_compactions, dict) and hasattr(
-        agent._context_builder, "restore_compactions"
-    ):
-        agent._context_builder.restore_compactions(saved_compactions)
-
-    # Restore persisted PinState (G5) so content the model pinned before pause
-    # stays protected after resume rather than silently disappearing.
-    saved_pins = saved_state.working_memory.get("_arcana_pins")
-    if isinstance(saved_pins, dict):
-        from arcana.contracts.cognitive import PinState
-
-        restored_pins = PinState.model_validate(saved_pins)
-        agent._cognitive_handler.pin_state = restored_pins
-        if hasattr(agent._context_builder, "set_pin_state"):
-            agent._context_builder.set_pin_state(restored_pins)
+    messages = restore_conversation_from_checkpoint(agent, saved_state)
 
     effective_max_turns = max_turns or agent.max_turns
     remaining = effective_max_turns - saved_state.current_step

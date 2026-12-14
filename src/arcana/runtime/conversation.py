@@ -48,11 +48,13 @@ from arcana.contracts.trace import TraceContext
 from arcana.contracts.turn import TurnAssessment, TurnFacts
 from arcana.gateway.base import BudgetExceededError
 from arcana.runtime._conversation_checkpoint import (
-    build_run_config_snapshot,
+    _collect_loaded_skills,
+    build_run_log_header,
     pause_for_budget,
     resume_conversation,
     serialize_messages,
     should_checkpoint,
+    sync_checkpoint_working_memory,
 )
 from arcana.runtime._conversation_trace import (
     digest_text,
@@ -67,6 +69,7 @@ from arcana.runtime._direct_answer import (
     should_direct_answer,
 )
 from arcana.runtime._event_dispatcher import _EventDispatcher
+from arcana.runtime._run_log import _RunLog
 from arcana.runtime._structured_output import try_parse_json_object
 from arcana.runtime._tool_runner import (
     _fit_recall_json_within_limit as _fit_recall_json_within_limit,
@@ -253,6 +256,7 @@ class ConversationAgent:
 
         self._state: AgentState | None = None
         self._current_turn: int = 0
+        self._run_log: _RunLog | None = None
 
     # ------------------------------------------------------------------
     # Properties & public API
@@ -303,6 +307,10 @@ class ConversationAgent:
         else:
             messages = self._build_initial_messages(goal)
         self._context_builder.set_goal(goal)
+        self._run_log = _RunLog(header=build_run_log_header(self, run_id))
+        self._run_log.sync_from_messages(messages)
+        if self._cognitive_handler.pin_state.entries:
+            self._run_log.sync_pin_state(self._cognitive_handler.pin_state)
 
         active_tools, tool_token_cost = prepare_initial_tools(self, goal)
         yield self._events.emit_run_start(run_id=run_id, goal=goal)
@@ -533,6 +541,18 @@ class ConversationAgent:
 
         if inject_memory:
             messages = curated[:]
+            if self._run_log is not None:
+                self._run_log = _RunLog(header=self._run_log.header)
+                self._run_log.sync_from_messages(messages)
+                if self._cognitive_handler.pin_state.entries:
+                    self._run_log.sync_pin_state(self._cognitive_handler.pin_state)
+
+        if self._run_log is not None:
+            self._run_log.with_skills_loaded(_collect_loaded_skills(self))
+            if hasattr(self._context_builder, "export_compactions"):
+                comp_state = self._context_builder.export_compactions()
+                if isinstance(comp_state, dict):
+                    self._run_log.sync_compactions(comp_state, turn=self._current_turn)
 
         ctx_event: StreamEvent | None = None
         if getattr(self._context_builder, "last_report", None):
@@ -874,6 +894,9 @@ class ConversationAgent:
             if messages[msg_idx]._origin_index is None:
                 messages[msg_idx]._origin_index = msg_idx
 
+        if self._run_log is not None:
+            self._run_log.sync_from_messages(messages)
+
         turn_messages: list[dict[str, Any]] = []
         for m in messages[turn_start_idx:]:
             d = m.model_dump()
@@ -894,18 +917,12 @@ class ConversationAgent:
         if not reason:
             return state
 
-        ckpt_wm = dict(state.working_memory)
-        ckpt_wm["_arcana_run_config"] = build_run_config_snapshot(self)
-        if self._cognitive_handler.pin_state.entries:
-            ckpt_wm["_arcana_pins"] = self._cognitive_handler.pin_state.model_dump(mode="json")
-        else:
-            ckpt_wm.pop("_arcana_pins", None)
-        if hasattr(self._context_builder, "export_compactions"):
-            comp_state = self._context_builder.export_compactions()
-            if comp_state.get("ops") or comp_state.get("committed_prune_boundary"):
-                ckpt_wm["_arcana_compactions"] = comp_state
-            else:
-                ckpt_wm.pop("_arcana_compactions", None)
+        ckpt_wm = sync_checkpoint_working_memory(
+            self,
+            state.working_memory,
+            messages=messages,
+            run_id=state.run_id,
+        )
 
         state = state.model_copy(
             update={"messages": serialize_messages(messages), "working_memory": ckpt_wm}
