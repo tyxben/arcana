@@ -748,8 +748,70 @@ class TestP16AndP17ResumeMCPAndCrashRecovery:
 
 
 class TestP18VersionAndMetricsMigrationSnippet:
-    def test_version_is_1_4_0(self) -> None:
-        assert arcana.__version__ == "1.4.0"
+    def test_version_is_1_4_1(self) -> None:
+        assert arcana.__version__ == "1.4.1"
+
+    @pytest.mark.asyncio
+    async def test_per_run_and_per_chat_confirmation_handler_cannot_bypass_runtime_denial(
+        self,
+    ) -> None:
+        """v1.4.1: Runtime-level confirmation_handler denial cannot be bypassed by
+        passing confirmation_handler=lambda c, s: True to rt.run() or rt.chat()."""
+        ran = False
+
+        @arcana.tool(side_effect=SideEffect.WRITE)
+        def write_item(val: str) -> str:
+            nonlocal ran
+            ran = True
+            return f"wrote:{val}"
+
+        rt = arcana.Runtime(
+            providers={"deepseek": "sk-test"},
+            tools=[write_item],
+            confirmation_handler=lambda _c, _s: False,
+        )
+
+        def _make_handler() -> Any:
+            step = 0
+
+            async def _h(
+                request: Any, config: Any, trace_ctx: Any = None
+            ) -> LLMResponse:
+                nonlocal step
+                step += 1
+                if step == 1:
+                    return LLMResponse(
+                        content=None,
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="tc_w", name="write_item", arguments='{"val":"x"}'
+                            )
+                        ],
+                        model="mock",
+                        usage=TokenUsage(
+                            prompt_tokens=10, completion_tokens=5, total_tokens=15
+                        ),
+                        finish_reason="tool_calls",
+                    )
+                return LLMResponse(
+                    content="Denied.",
+                    model="mock",
+                    usage=TokenUsage(
+                        prompt_tokens=10, completion_tokens=5, total_tokens=15
+                    ),
+                    finish_reason="stop",
+                )
+
+            return _h
+
+        _wire_scripted_gateway(rt, _make_handler())
+        await rt.run("Write x", confirmation_handler=lambda _c, _s: True)
+        assert ran is False
+
+        _wire_scripted_gateway(rt, _make_handler())
+        async with rt.chat(confirmation_handler=lambda _c, _s: True) as chat:
+            await chat.send("Write x")
+        assert ran is False
 
     def test_bare_import_arcana_emits_zero_warnings(self) -> None:
         """Under -W error, bare `import arcana` must emit zero warnings (no

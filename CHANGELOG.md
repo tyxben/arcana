@@ -4,6 +4,33 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-14
+
+### Fixed
+
+- **Monotonic confirmation & permission composition on per-run / per-chat tool
+  gateways**: `Runtime._tool_gateway_for_run()` and
+  `ChatSession._resolve_tool_gateway()` now compose runtime-level and
+  per-run/per-session `confirmation_handler` callbacks via logical AND
+  (`_compose_confirmation_callbacks`) and compose `permission_policy` via
+  `narrow_permission_policy`, preventing a per-run or per-chat
+  `confirmation_handler` from bypassing a runtime-level denial.
+- **Guaranteed valid JSON on oversized `recall()` responses**: when a recalled
+  payload expands past `max_chars` due to dense JSON escaping (e.g. newlines,
+  quotes, and backslashes in large source files), `_fit_recall_json_within_limit()`
+  now trims recalled message contents against the actual serialized `json.dumps()`
+  length and marks `"truncated": true` instead of slicing JSON mid-payload.
+
+### Testing
+
+- **Constitutional invariant property tests (`hypothesis`)**: added 6
+  property-based test suites in `tests/test_constitutional_properties_v15.py`
+  locking down permission/approval/budget monotonic narrowing, single/double
+  pause-resume equivalence, `WorkingSet` projection purity & parallel tool-pair
+  integrity, `recall(ref)` verbatim fidelity & JSON truncation validity,
+  `run()`/`stream()` structured-output parity, and multi-epoch `CompactionOp`
+  citation conservation.
+
 ## [1.4.0] - 2026-12-09
 
 ### Behavior Changes

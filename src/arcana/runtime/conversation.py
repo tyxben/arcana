@@ -73,6 +73,81 @@ _DIRECT_ANSWER_CONFIDENCE_THRESHOLD = 0.6
 _MIN_TOOL_RESULT_CHARS = 8000
 
 
+def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
+    """Trim a ``recall`` JSON payload so its serialized length stays ``<= max_chars``.
+
+    Unlike plain string slicing (which breaks JSON when dense newlines, quotes,
+    or backslashes expand under ``json.dumps``), this helper binary-searches
+    message content lengths against the actual serialized JSON length so the
+    returned tool message is always valid JSON within ``max_chars``.
+    """
+    if len(raw_output) <= max_chars:
+        return raw_output
+    try:
+        payload = json.loads(raw_output)
+    except (json.JSONDecodeError, TypeError):
+        return raw_output[:max_chars] + f"\n[truncated: {len(raw_output)} chars total]"
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+        return raw_output[:max_chars] + f"\n[truncated: {len(raw_output)} chars total]"
+
+    payload["truncated"] = True
+    msgs = payload["messages"]
+
+    def _serialized_len() -> int:
+        return len(json.dumps(payload, ensure_ascii=False))
+
+    while _serialized_len() > max_chars:
+        best_idx = -1
+        best_len = 0
+        for idx, m in enumerate(msgs):
+            if isinstance(m, dict) and isinstance(m.get("content"), str):
+                clen = len(m["content"])
+                if clen > best_len:
+                    best_len = clen
+                    best_idx = idx
+        if best_idx < 0 or best_len == 0:
+            break
+
+        orig = msgs[best_idx]["content"]
+        suffix = f"\n[truncated: {len(orig)} chars total]"
+        msgs[best_idx]["content"] = suffix
+        if _serialized_len() > max_chars:
+            msgs[best_idx]["content"] = "[truncated]"
+            if len(msgs[best_idx]["content"]) >= best_len:
+                break
+            continue
+
+        lo, hi = 0, len(orig)
+        best_prefix = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            msgs[best_idx]["content"] = orig[:mid] + suffix
+            if _serialized_len() <= max_chars:
+                best_prefix = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        msgs[best_idx]["content"] = orig[:best_prefix] + suffix
+        break
+
+    result = json.dumps(payload, ensure_ascii=False)
+    if len(result) <= max_chars:
+        return result
+
+    minimal = {
+        "turn": payload.get("turn"),
+        "found": payload.get("found", True),
+        "truncated": True,
+        "messages": [],
+        "note": (
+            f"Recalled payload ({len(raw_output)} chars) exceeded context limit "
+            f"({max_chars} chars)."
+        ),
+    }
+    return json.dumps(minimal, ensure_ascii=False)
+
+
 class ConversationAgent:
     """V2 agent using LLM-native conversation as the execution model.
 
@@ -1597,10 +1672,8 @@ class ConversationAgent:
                 and raw_output
                 and len(raw_output) > spill_chars
             ):
-                # Cap verbatim storage below max_chars with best-effort envelope
-                # headroom (note: JSON escaping of dense newlines/quotes can still
-                # push very large payloads near max_chars; exact serialized-size
-                # budgeting is tracked for v1.5 alongside default-on spill).
+                # Cap verbatim storage below max_chars; recall() itself enforces
+                # exact serialized JSON length via _fit_recall_json_within_limit().
                 verbatim_max_chars = max(max_chars - 2048, 4096)
                 if len(raw_output) > verbatim_max_chars:
                     verbatim = (
@@ -1640,10 +1713,13 @@ class ConversationAgent:
             else:
                 content = raw_output
                 if content and len(content) > max_chars:
-                    content = (
-                        content[:max_chars]
-                        + f"\n[truncated: {len(raw_output)} chars total]"
-                    )
+                    if result.name == "recall":
+                        content = _fit_recall_json_within_limit(content, max_chars)
+                    else:
+                        content = (
+                            content[:max_chars]
+                            + f"\n[truncated: {len(raw_output)} chars total]"
+                        )
             tool_msg = Message(
                 role=MessageRole.TOOL,
                 content=content,
