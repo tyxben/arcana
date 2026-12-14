@@ -7,7 +7,6 @@ The framework NEVER decides topology or turn order.
 
 from __future__ import annotations
 
-import inspect
 import logging
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -18,6 +17,7 @@ if TYPE_CHECKING:
     from arcana.gateway.budget import BudgetTracker
     from arcana.multi_agent.channel import Channel
     from arcana.multi_agent.shared_context import SharedContext
+    from arcana.runtime._authority import _Authority
     from arcana.runtime_core import ChatSession, Runtime
 
 logger = logging.getLogger(__name__)
@@ -72,8 +72,10 @@ class AgentPool:
         permission_policy: PermissionPolicy | None = None,
         approval_handler: Any = None,
     ) -> None:
+        from arcana.contracts.permission import narrow_permission_policy
         from arcana.multi_agent.channel import Channel
         from arcana.multi_agent.shared_context import SharedContext
+        from arcana.runtime._authority import _Authority
 
         self._runtime = runtime
         self._budget_tracker = budget_tracker
@@ -89,9 +91,21 @@ class AgentPool:
         # alongside ``source_agent``.
         self._bundle_id = bundle_id or f"bundle-{uuid4().hex[:16]}"
         # Pool-level default permission policy and approval callback; each
-        # agent may supply a narrower per-agent override.
+        # agent derives a monotonically narrower child _Authority via narrow().
         self._permission_policy = permission_policy
         self._approval_handler = approval_handler
+
+        rt_policy = getattr(runtime, "_permission_policy", None)
+        rt_handler = getattr(runtime, "_confirmation_handler", None)
+        parent_handlers = tuple(
+            h for h in (rt_handler, approval_handler) if h is not None
+        )
+        self._authority: _Authority = _Authority.root(
+            permission_policy=narrow_permission_policy(rt_policy, permission_policy),
+            approval_handlers=parent_handlers,
+            budget=budget_tracker,
+            trace_tags={"bundle_id": self._bundle_id},
+        )
 
     @property
     def bundle_id(self) -> str:
@@ -101,21 +115,11 @@ class AgentPool:
     def _resolve_budget_tracker(self, budget: Budget | None) -> Any:
         """Return a per-agent tracker linked to the pool tracker when ``budget`` is set.
 
-        Linking ``parent=self._budget_tracker`` guarantees monotonic budget
-        enforcement: a per-agent cap may further restrict spending, while
-        usage always rolls up into and remains bounded by the pool cap.
+        Delegates to ``self._authority.narrow(budget=budget)`` so a per-agent
+        cap may further restrict spending while usage always rolls up into and
+        remains bounded by the pool cap.
         """
-        if budget is not None:
-            from arcana.gateway.budget import BudgetTracker
-
-            return BudgetTracker(
-                max_cost_usd=budget.max_cost_usd,
-                max_tokens=budget.max_tokens,
-                max_time_ms=budget.max_time_ms,
-                max_iterations=budget.max_iterations,
-                parent=self._budget_tracker,
-            )
-        return self._budget_tracker
+        return self._authority.narrow(budget=budget).budget
 
     def _resolve_approval_handler(
         self,
@@ -125,91 +129,13 @@ class AgentPool:
     ) -> Any:
         """Compose approval callbacks monotonically (Runtime -> Pool -> Agent).
 
-        When ``allow_override=False`` (default for :meth:`add`):
-        - Every configured parent handler (runtime and/or pool) MUST approve
-          first; if any parent rejects, execution is denied without calling
-          the agent's handler.
-        - If a tool already requires confirmation at the parent level (via
-          runtime/pool ``permission_policy`` evaluating to ``ASK``/``DENY``, or
-          via ``SideEffect.WRITE`` / ``spec.requires_confirmation``) and NO
-          parent approval handler is configured, the parent fails closed — an
-          agent cannot self-approve by passing ``approval_handler=lambda c, s: True``.
-        - Only when the confirmation requirement was introduced solely by the
-          agent's own narrower ``permission_policy`` can an agent-only handler
-          approve execution.
+        Delegates to ``self._authority.narrow(approval_handler=agent_handler)``
+        so parent handlers always run first (logical AND) and an absent parent
+        handler fails closed on parent-mandated confirmations.
         """
-        runtime_handler = getattr(self._runtime, "_confirmation_handler", None)
-        pool_handler = self._approval_handler
-        parent_handlers = [h for h in (runtime_handler, pool_handler) if h is not None]
-
-        if allow_override:
-            if agent_handler is not None:
-                return agent_handler
-            if len(parent_handlers) == 1:
-                return parent_handlers[0]
-            if not parent_handlers:
-                return None
-
-        if agent_handler is None:
-            if not parent_handlers:
-                return None
-            if len(parent_handlers) == 1:
-                return parent_handlers[0]
-
-            async def _parent_chain(tool_call: Any, spec: Any) -> bool:
-                for handler in parent_handlers:
-                    res = handler(tool_call, spec)
-                    if inspect.isawaitable(res):
-                        res = await res
-                    if not res:
-                        return False
-                return True
-
-            return _parent_chain
-
-        from arcana.contracts.permission import (
-            PermissionAction,
-            PermissionRequest,
-            narrow_permission_policy,
-        )
-        from arcana.contracts.tool import SideEffect
-
-        runtime_policy = getattr(self._runtime, "_permission_policy", None)
-        parent_policy = narrow_permission_policy(
-            runtime_policy, self._permission_policy
-        )
-
-        async def _narrowed_approval(tool_call: Any, spec: Any) -> bool:
-            if parent_handlers:
-                for handler in parent_handlers:
-                    res = handler(tool_call, spec)
-                    if inspect.isawaitable(res):
-                        res = await res
-                    if not res:
-                        return False
-            else:
-                parent_requires_confirm = (
-                    getattr(spec, "side_effect", None) == SideEffect.WRITE
-                    or bool(getattr(spec, "requires_confirmation", False))
-                )
-                if not parent_requires_confirm and parent_policy is not None:
-                    parent_decision = parent_policy.evaluate(
-                        PermissionRequest.from_tool_spec(spec)
-                    )
-                    if parent_decision.action in (
-                        PermissionAction.ASK,
-                        PermissionAction.DENY,
-                    ):
-                        parent_requires_confirm = True
-                if parent_requires_confirm:
-                    return False
-
-            res = agent_handler(tool_call, spec)
-            if inspect.isawaitable(res):
-                res = await res
-            return bool(res)
-
-        return _narrowed_approval
+        if allow_override and agent_handler is not None:
+            return agent_handler
+        return self._authority.narrow(approval_handler=agent_handler).approval_callback
 
     def _create_isolated_session(
         self,
@@ -227,7 +153,7 @@ class AgentPool:
         extra_trace_metadata: dict[str, Any] | None = None,
         _allow_policy_override: bool = False,
     ) -> ChatSession:
-        """Create a ChatSession governed by pool/per-agent budget, policy, and trace tags.
+        """Create a ChatSession governed by a monotonically narrowed ``_Authority``.
 
         Shared substrate used by both :meth:`add` and ``SubagentService`` so
         authority narrowing, per-task budget caps, and ``source_agent`` /
@@ -236,43 +162,58 @@ class AgentPool:
         By default (``_allow_policy_override=False``), both ``permission_policy``
         (``DENY > ASK > ALLOW``) and ``approval_handler`` (logical AND with
         runtime/pool handlers, fail-closed when parent requires confirmation
-        without a parent handler) narrow monotonically so an agent can never
-        widen pool restrictions.
+        without a parent handler) narrow monotonically via ``self._authority``.
         """
-        from arcana.contracts.permission import narrow_permission_policy
+        from arcana.runtime._authority import _Authority
 
-        tracker = self._resolve_budget_tracker(budget)
-        if _allow_policy_override and permission_policy is not None:
-            effective_policy: PermissionPolicy | None = permission_policy
+        if _allow_policy_override and (
+            permission_policy is not None or approval_handler is not None
+        ):
+            # Legacy SubagentService opt-in override path (still linked to pool
+            # budget and pool bundle_id!).
+            narrowed_budget = self._authority.narrow(budget=budget).budget
+            merged_tags = dict(self._authority.trace_tags)
+            if extra_trace_metadata:
+                for k, v in extra_trace_metadata.items():
+                    if k != "bundle_id" or "bundle_id" not in merged_tags:
+                        merged_tags[k] = v
+            child_authority = _Authority.root(
+                permission_policy=(
+                    permission_policy
+                    if permission_policy is not None
+                    else self._authority.effective_policy
+                ),
+                approval_handler=(
+                    approval_handler
+                    if approval_handler is not None
+                    else self._authority.approval_callback
+                ),
+                budget=narrowed_budget,
+                trace_tags=merged_tags,
+            )
         else:
-            runtime_policy = getattr(self._runtime, "_permission_policy", None)
-            parent_policy = narrow_permission_policy(
-                runtime_policy, self._permission_policy
+            child_authority = self._authority.narrow(
+                permission_policy=permission_policy,
+                approval_handler=approval_handler,
+                budget=budget,
+                trace_tags=extra_trace_metadata,
             )
-            effective_policy = narrow_permission_policy(
-                parent_policy, permission_policy
-            )
-        effective_approval = self._resolve_approval_handler(
-            approval_handler,
-            allow_override=_allow_policy_override,
-        )
-        trace_meta: dict[str, Any] = {"bundle_id": self._bundle_id}
-        if extra_trace_metadata:
-            trace_meta.update(extra_trace_metadata)
 
-        return self._runtime._create_pool_session(
+        session = self._runtime._create_pool_session(
             name=name,
             system=system,
             tools=tools,
             provider=provider,
             model=model,
             max_history=max_history,
-            budget_tracker=tracker,
+            budget_tracker=child_authority.budget,
             cognitive_primitives=cognitive_primitives,
-            extra_trace_metadata=trace_meta,
-            permission_policy=effective_policy,
-            confirmation_callback=effective_approval,
+            extra_trace_metadata=dict(child_authority.trace_tags),
+            permission_policy=child_authority.effective_policy,
+            confirmation_callback=child_authority.approval_callback,
         )
+        session._authority = child_authority
+        return session
 
     def add(
         self,

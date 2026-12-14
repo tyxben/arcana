@@ -109,6 +109,7 @@ class ChatSession:
         _extra_trace_metadata: dict[str, Any] | None = None,  # Extra correlation keys stamped on trace events
         _permission_policy: Any = None,  # PermissionPolicy | None -- governs per-session tools
         _confirmation_callback: Callable | None = None,  # type: ignore[type-arg]  # Approval handler for ASK/write tools
+        _authority: Any = None,  # Internal _Authority envelope
     ) -> None:
         self._runtime = runtime
         self._system_prompt = system_prompt or "You are a helpful assistant."
@@ -126,18 +127,30 @@ class ChatSession:
         self._cognitive_primitives_override = _cognitive_primitives
         # Pool membership (None for non-pool sessions)
         self._pool_agent_name = _pool_agent_name
-        # Extra trace correlation metadata (empty for plain sessions; the
-        # experimental subagent service stamps bundle_id / delegated_by_run_id)
-        self._extra_trace_metadata = dict(_extra_trace_metadata or {})
+        # Internal unified _Authority envelope (when passed directly or attached by AgentPool)
+        self._authority: Any = _authority
+        if _authority is not None:
+            self._extra_trace_metadata = dict(_authority.trace_tags)
+            if _extra_trace_metadata:
+                for k, v in _extra_trace_metadata.items():
+                    self._extra_trace_metadata.setdefault(k, v)
+            self._permission_policy = _authority.effective_policy
+            self._confirmation_callback = _authority.approval_callback
+            if _budget_tracker is None and _authority.budget is not None:
+                _budget_tracker = _authority.budget
+        else:
+            # Extra trace correlation metadata (empty for plain sessions; the
+            # experimental subagent service stamps bundle_id / delegated_by_run_id)
+            self._extra_trace_metadata = dict(_extra_trace_metadata or {})
+            # Optional per-session permission policy + approval handler, applied to
+            # the per-session tool gateway (used by the experimental subagent
+            # service to narrow a subagent's authority and gate high-authority
+            # tools behind approval). None = no policy / legacy behavior.
+            self._permission_policy = _permission_policy
+            self._confirmation_callback = _confirmation_callback
         # run_id of the most recent send()/stream(); internal only -- read by
         # the experimental subagent service for delegation/trace correlation.
         self._last_run_id = ""
-        # Optional per-session permission policy + approval handler, applied to
-        # the per-session tool gateway (used by the experimental subagent
-        # service to narrow a subagent's authority and gate high-authority
-        # tools behind approval). None = no policy / legacy behavior.
-        self._permission_policy = _permission_policy
-        self._confirmation_callback = _confirmation_callback
 
         # Persistent state across send() calls
         from arcana.contracts.cognitive import PinState
@@ -489,6 +502,16 @@ class ChatSession:
         effective_tw = (
             trace_writer if trace_writer is not None else self._runtime._trace_writer
         )
+        effective_policy = (
+            self._authority.effective_policy
+            if self._authority is not None
+            else self._permission_policy
+        )
+        effective_confirm = (
+            self._authority.approval_callback
+            if self._authority is not None
+            else self._confirmation_callback
+        )
         if self._per_session_tools is not None:
             from arcana.tool_gateway.function_tool import _FunctionToolProvider
             from arcana.tool_gateway.gateway import ToolGateway
@@ -506,10 +529,10 @@ class ChatSession:
                 registry=registry,
                 trace_writer=effective_tw,
                 guardrails=list(self._runtime._tool_guardrails),
-                permission_policy=self._permission_policy,
-                confirmation_callback=self._confirmation_callback,
+                permission_policy=effective_policy,
+                confirmation_callback=effective_confirm,
             )
-        if self._confirmation_callback is not None or self._permission_policy is not None:
+        if effective_confirm is not None or effective_policy is not None:
             base = self._runtime._tool_gateway
             if base is not None:
                 from arcana.contracts.permission import narrow_permission_policy
@@ -518,16 +541,31 @@ class ChatSession:
                     _compose_confirmation_callbacks,
                 )
 
+                gw_policy = narrow_permission_policy(
+                    base.permission_policy, effective_policy
+                )
+                if self._authority is not None:
+                    base_cb = base.confirmation_callback
+                    gates = getattr(self._authority, "_approval_gates", ())
+                    if base_cb is not None and any(
+                        getattr(g, "handler", None) is base_cb for g in gates
+                    ):
+                        gw_confirm = effective_confirm
+                    else:
+                        gw_confirm = _compose_confirmation_callbacks(
+                            base_cb, effective_confirm
+                        )
+                else:
+                    gw_confirm = _compose_confirmation_callbacks(
+                        base.confirmation_callback, effective_confirm
+                    )
+
                 return ToolGateway(
                     registry=base.registry,
                     trace_writer=effective_tw,
                     granted_capabilities=set(base.granted_capabilities),
-                    permission_policy=narrow_permission_policy(
-                        base.permission_policy, self._permission_policy
-                    ),
-                    confirmation_callback=_compose_confirmation_callbacks(
-                        base.confirmation_callback, self._confirmation_callback
-                    ),
+                    permission_policy=gw_policy,
+                    confirmation_callback=gw_confirm,
                     guardrails=list(base.guardrails),
                     backend=base.backend,
                     idempotency_cache_limit=base._idempotency_cache_limit,
