@@ -36,9 +36,12 @@ Invariants covered:
   capability transport leaves PROTOCOL_DISCOVERY evidence that is distinct from
   per-tool CAPABILITY_ADMISSION decisions.
 
+- **Pinned context retains L0 fidelity** (Principles 2 + 9) — active pins
+  survive actual compression verbatim, with matching budget and decision evidence;
+  expiration and explicit unpin remove their rendered blocks.
+
 Future invariants (not yet pinned, tracked as work):
 
-- Pinned content survives ``WorkingSetBuilder`` compression at L0 fidelity.
 - Final-answer detection does not depend on forced-output markers.
 - Framework-authored context notes preserve provenance and never impersonate
   user intent, system policy, or assistant conclusions.
@@ -1515,3 +1518,140 @@ class TestWriteToolsNeverAutoRetryWithoutIdempotency:
         )
         assert res_idem.success is False
         assert attempts == 4  # 1 initial + 3 retries
+
+
+# ---------------------------------------------------------------------------
+# Principles 2 + 9: pinned context survives compression at L0 fidelity
+# ---------------------------------------------------------------------------
+
+
+class TestPinnedContextFidelity:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("compression_path", ["sync", "async_keyword", "async_llm"])
+    async def test_pins_preserve_exact_content_and_accounting_under_compression(
+        self, compression_path: str
+    ) -> None:
+        from arcana.context.builder import WorkingSetBuilder
+        from arcana.contracts.cognitive import PinRequest, UnpinRequest
+        from arcana.contracts.context import ContextStrategy, TokenBudget
+        from arcana.contracts.llm import LLMResponse, Message, MessageRole, TokenUsage
+        from arcana.runtime.cognitive import CognitiveHandler
+
+        budget = TokenBudget(total_window=1000, response_reserve=100)
+        tool_tokens = 17
+        handler = CognitiveHandler(enabled={"pin"}, total_token_window=budget.total_window)
+        requests = [
+            PinRequest(label="keep", content="  Keep exactly:\n\tcaf\u00e9  \n" + "payload " * 25),
+            PinRequest(label="remove", content="Remove only by explicit unpin.\n  "),
+            PinRequest(label="expiry", content="Keep through turn two.\n", until_turn=2),
+        ]
+        pins = [handler.handle_pin(req, current_turn=1) for req in requests]
+        assert all(pin.pinned and pin.pin_id for pin in pins)
+
+        gateway = None
+        if compression_path == "async_llm":
+            gateway = MagicMock()
+            gateway.default_provider = "anthropic"
+            gateway.list_providers.return_value = ["anthropic"]
+            gateway.get.return_value = MagicMock(default_model="mock-model")
+            gateway.generate = AsyncMock(
+                return_value=LLMResponse(
+                    content="Summary of old history.",
+                    usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                    model="mock-model",
+                    finish_reason="stop",
+                )
+            )
+
+        builder = WorkingSetBuilder(
+            identity="sys",
+            token_budget=budget,
+            strategy=ContextStrategy(tail_preserve_keep_recent=2, aggressive_keep_turns=1),
+            gateway=gateway,
+        )
+        builder.set_pin_state(handler.pin_state)
+        messages = [Message(role=MessageRole.SYSTEM, content="sys")]
+        for i in range(12):
+            messages.append(
+                Message(
+                    role=MessageRole.USER if i % 2 == 0 else MessageRole.ASSISTANT,
+                    content=f"Old history {i}: " + "filler " * 300,
+                )
+            )
+        messages.extend(
+            [
+                Message(role=MessageRole.USER, content="Recent question."),
+                Message(role=MessageRole.ASSISTANT, content="Recent answer."),
+            ]
+        )
+        original_tokens = sum(msg.token_count for msg in messages)
+        assert original_tokens > budget.total_window
+
+        for turn, active_count in [(2, 3), (3, 2), (4, 1)]:
+            if turn == 4:
+                pin_id = pins[1].pin_id
+                assert pin_id is not None
+                assert handler.handle_unpin(UnpinRequest(pin_id=pin_id)).unpinned
+
+            if compression_path == "sync":
+                curated = builder.build_conversation_context(
+                    messages, turn=turn, tool_token_estimate=tool_tokens
+                )
+            else:
+                curated = await builder.abuild_conversation_context(
+                    messages, turn=turn, tool_token_estimate=tool_tokens
+                )
+
+            decision = builder.last_decision
+            report = builder.last_report
+            assert decision is not None
+            assert report is not None
+            if turn == 2:
+                # A pin-only passthrough must not satisfy the compression invariant.
+                assert decision.history_compressed
+                assert decision.compressed_count > 0
+                assert report.compression_applied
+                assert sum(msg.token_count for msg in curated) < original_tokens
+                if gateway is not None:
+                    gateway.generate.assert_awaited_once()
+                    assert decision.strategy == "llm_summarize"
+
+            expected = [
+                f"[pinned: {req.label}]\n{req.content}" for req in requests[:active_count]
+            ]
+            rendered = [
+                msg for msg in curated
+                if isinstance(msg.content, str) and msg.content.startswith("[pinned: ")
+            ]
+            assert [msg.content for msg in rendered] == expected
+            assert all(msg.role == MessageRole.SYSTEM for msg in rendered)
+            assert all(
+                req.content not in str(msg.content)
+                for req in requests[active_count:]
+                for msg in curated
+            )
+
+            pin_tokens = [msg.token_count for msg in rendered]
+            pin_decisions = [d for d in decision.decisions if d.reason == "pinned"]
+            assert len(pin_decisions) == len(expected)
+            assert [
+                (d.outcome, d.fidelity, d.token_count_before, d.token_count_after)
+                for d in pin_decisions
+            ] == [("kept", "L0", tokens, tokens) for tokens in pin_tokens]
+
+            used = sum(msg.token_count for msg in curated)
+            assert decision.messages_out == len(curated)
+            assert decision.budget_total == (
+                budget.total_window - budget.response_reserve - tool_tokens - sum(pin_tokens)
+            )
+            assert decision.budget_used == used
+            assert report.total_tokens == used + tool_tokens
+            assert report.history_tokens == sum(msg.token_count for msg in curated[1:])
+            assert report.utilization == pytest.approx(report.total_tokens / budget.total_window)
+            assert report.total_tokens + budget.response_reserve <= budget.total_window
+
+        # Expiration removes the rendered block, not the trace-visible registry entry.
+        expired_id = pins[2].pin_id
+        assert expired_id is not None
+        assert handler.pin_state.find_by_id(expired_id) is not None
+        assert handler.pin_state.find_by_id(pins[1].pin_id or "") is None
