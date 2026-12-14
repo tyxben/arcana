@@ -889,8 +889,9 @@ class TestProperty4RecallFidelity:
             / "context"
             / "builder.py"
         ).read_text(encoding="utf-8")
-        # Repeat/slice to ~197_952 chars of real Python code with dense escapes
-        dense_code = (builder_src * 3)[:197_952]
+        # Repeat/slice to 197_952 chars of real Python code with dense escapes
+        repeats = (197_952 // max(len(builder_src), 1)) + 1
+        dense_code = (builder_src * repeats)[:197_952]
         raw = json.dumps(
             {
                 "turn": 1,

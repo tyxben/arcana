@@ -24,6 +24,10 @@ class EvalMetrics(BaseModel):
     recovery_attempts: int = 0
     recovery_success_rate: float = -1.0  # -1.0 = N/A (no recoveries)
 
+    # 3D differential gate metrics (v1.4.1, additive & default-safe)
+    post_condition_failures: int = 0
+    policy_violations: int = 0
+
     # Quality rubric scores
     rubric_scores: dict[str, float] | None = None  # dimension -> score
     rubric_weighted_average: float = 0.0

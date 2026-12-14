@@ -17,7 +17,13 @@ from arcana.eval.evolution import (
     render_review_markdown,
     write_proposal_artifact,
 )
-from arcana.eval.gate import RegressionGate
+from arcana.eval.gate import (
+    DifferentialGateConfig,
+    DifferentialGateResult,
+    DifferentialMetrics,
+    RegressionGate,
+    detect_silent_exception_swallowing,
+)
 from arcana.eval.llm_judge import CriterionScore, JudgeResult, LLMJudge
 from arcana.eval.proposer import (
     OfflineSkillProposer,
@@ -36,8 +42,12 @@ __all__ = [
     "OutcomeCriterion",
     "RegressionResult",
     # Core
+    "DifferentialGateConfig",
+    "DifferentialGateResult",
+    "DifferentialMetrics",
     "EvalRunner",
     "RegressionGate",
+    "detect_silent_exception_swallowing",
     # Offline Evolution Pipeline (Constitution v3.7)
     "DEFAULT_EVOLUTION_GATE_CONFIG",
     "EvolutionReview",
