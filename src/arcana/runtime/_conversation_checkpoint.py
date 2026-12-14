@@ -406,6 +406,7 @@ async def resume_conversation(
         update={
             "status": ExecutionStatus.RUNNING,
             "max_steps": effective_max_turns,
+            "last_error": None,
         }
     )
 

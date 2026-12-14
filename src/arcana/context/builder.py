@@ -647,10 +647,15 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
                 result_total = sum(m.token_count for m in result)
                 if result_total > prep.effective_budget:
                     return self._finalize_aggressive_truncate(prep, turn=turn)
+            effective_strategy_after_llm = (
+                self.last_decision.strategy
+                if self.last_decision is not None
+                else "llm_summarize"
+            )
             return self._finalize_report_and_inject(
                 prep,
                 curated=result,
-                strategy_name="llm_summarize",
+                strategy_name=effective_strategy_after_llm,
                 turn=turn,
             )
 

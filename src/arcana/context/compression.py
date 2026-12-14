@@ -915,6 +915,17 @@ def compress_with_relevance(
 # ------------------------------------------------------------------
 
 
+_LEADING_THINK_RE = re.compile(
+    r"^\s*<think\b[^>]*>.*?</think>\s*",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_leading_think(text: str) -> str:
+    """Remove leading ``<think>...</think>`` reasoning blocks if present."""
+    return _LEADING_THINK_RE.sub("", text).strip()
+
+
 def build_llm_compression_request(
     messages: list[Message],
     *,
@@ -934,7 +945,12 @@ def build_llm_compression_request(
 
     Returns ``(request, max_summary_tokens)``.
     """
-    max_summary_tokens = min(budget_tokens, 500)
+    target_summary_tokens = min(budget_tokens, 500)
+    # Give reasoning models (Kimi, MiniMax, Claude thinking, etc.) enough
+    # output token headroom to complete internal reasoning and still emit a
+    # concise summary; ``format_llm_summary`` enforces ``budget_tokens`` on
+    # the visible summary text afterwards.
+    api_max_summary_tokens = max(target_summary_tokens, 2048)
 
     goal_instruction = ""
     if goal:
@@ -977,13 +993,13 @@ def build_llm_compression_request(
             "Keep key facts, decisions, tool results, file paths, identifiers, and errors. "
             "Drop filler and repetition."
             f"{cite_instruction} "
-            f"Use at most {max_summary_tokens * 4} characters."
+            f"Use at most {target_summary_tokens * 4} characters."
             f"{goal_instruction}"
         )
         compaction_messages.append(
             Message(role=MessageRole.USER, content=tail_prompt)
         )
-        return LLMRequest(messages=compaction_messages), max_summary_tokens
+        return LLMRequest(messages=compaction_messages), api_max_summary_tokens
 
     conversation_lines: list[str] = []
     for msg in messages:
@@ -1002,7 +1018,7 @@ def build_llm_compression_request(
         "Keep key facts, decisions, tool results, and errors. "
         "Drop filler and repetition."
         f"{cite_instruction} "
-        f"Use at most {max_summary_tokens * 4} characters."
+        f"Use at most {target_summary_tokens * 4} characters."
         f"{goal_instruction}\n\n"
         f"---\n{conversation_text}\n---"
     )
@@ -1015,7 +1031,7 @@ def build_llm_compression_request(
             Message(role=MessageRole.USER, content=prompt),
         ],
     )
-    return request, max_summary_tokens
+    return request, api_max_summary_tokens
 
 
 def resolve_compression_model_config(
@@ -1171,8 +1187,15 @@ async def compress_with_llm(
             ),
         )
 
+    cleaned_summary = _strip_leading_think((response.content or "").strip())
+    if not cleaned_summary:
+        raise ValueError(
+            "LLM summarization returned empty content "
+            f"(finish_reason={response.finish_reason!r})"
+        )
+
     formatted_summary, invalid_refs = format_llm_summary(
-        response.content or "",
+        cleaned_summary,
         budget_tokens=budget_tokens,
         valid_turns=valid_turns,
         recall_enabled=recall_enabled,

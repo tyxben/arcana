@@ -20,6 +20,7 @@ Design notes:
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -195,6 +196,32 @@ COGNITIVE_TOOL_SPECS: dict[str, ToolSpec] = {
 COGNITIVE_TOOL_NAMES: frozenset[str] = frozenset(
     {RECALL_TOOL_NAME, PIN_TOOL_NAME, UNPIN_TOOL_NAME}
 )
+
+
+_STORED_TRUNCATION_RE = re.compile(
+    r"\n\[truncated:\s*(\d+)\s+chars total\]\s*$"
+)
+
+
+def _stored_truncation_note(messages: list[dict[str, Any]]) -> str | None:
+    """Return an explicit note when any recalled message was truncated at storage time."""
+    notes: list[str] = []
+    for m in messages:
+        content = m.get("content")
+        if not isinstance(content, str):
+            continue
+        match = _STORED_TRUNCATION_RE.search(content)
+        if match:
+            orig_chars = int(match.group(1))
+            stored_chars = match.start()
+            notes.append(
+                f"Stored verbatim content was truncated to {stored_chars} of "
+                f"{orig_chars} original chars due to storage cap; trailing "
+                "content was not retained."
+            )
+    if not notes:
+        return None
+    return " ".join(notes)
 
 
 def is_cognitive_tool(name: str) -> bool:
@@ -393,10 +420,20 @@ class CognitiveHandler:
                             sub_out.append({**m, "tool_calls": matching})
                             break
             sub_out.append(selected_tool_msg)
-            return RecallResult(turn=target_turn, found=True, messages=sub_out)
+            return RecallResult(
+                turn=target_turn,
+                found=True,
+                messages=sub_out,
+                note=_stored_truncation_note(sub_out),
+            )
 
         filtered = self._filter_messages(messages, req.include)
-        return RecallResult(turn=target_turn, found=True, messages=filtered)
+        return RecallResult(
+            turn=target_turn,
+            found=True,
+            messages=filtered,
+            note=_stored_truncation_note(filtered),
+        )
 
     def _recall_from_trace(self, turn: int) -> list[dict[str, Any]]:
         """Pull messages for ``turn`` from the prompt-snapshot trace event.

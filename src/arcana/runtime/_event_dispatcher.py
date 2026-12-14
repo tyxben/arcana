@@ -541,6 +541,16 @@ class _EventDispatcher:
         """Record a ``COGNITIVE_PRIMITIVE`` trace event, redacting recall bodies by default."""
         if self.trace_writer is None:
             return
+        traced_args: dict[str, Any] = args
+        if (
+            primitive == "pin"
+            and not self.trace_include_turn_content
+            and isinstance(args.get("content"), str)
+        ):
+            traced_args = {k: v for k, v in args.items() if k != "content"}
+            traced_args["content_chars"] = len(args["content"])
+            traced_args["content_redacted"] = True
+
         traced_result: dict[str, Any] = result
         if (
             primitive == "recall"
@@ -565,7 +575,7 @@ class _EventDispatcher:
                 event_type=EventType.COGNITIVE_PRIMITIVE,
                 metadata={
                     "primitive": primitive,
-                    "args": args,
+                    "args": traced_args,
                     "result": traced_result,
                 },
             )

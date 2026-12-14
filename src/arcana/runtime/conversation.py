@@ -791,6 +791,7 @@ class ConversationAgent:
                 update={
                     "status": ExecutionStatus.COMPLETED,
                     "working_memory": {**state.working_memory, "answer": answer},
+                    "last_error": None,
                 }
             )
         elif assessment.failed:

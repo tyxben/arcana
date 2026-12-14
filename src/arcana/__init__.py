@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
-__version__ = "1.4.1"
+__version__ = "1.4.2"
 
 from arcana.contracts.context import ContextReport as ContextReport
 from arcana.contracts.context import ContextStrategy as ContextStrategy

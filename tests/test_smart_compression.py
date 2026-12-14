@@ -256,7 +256,7 @@ class TestGatewayFailureFallback:
 
     @pytest.mark.asyncio
     async def test_gateway_returns_empty_falls_back(self):
-        """When the gateway returns empty content, the compression still works."""
+        """When the gateway returns empty content, reject empty summary and fall back to keyword compression."""
         gateway = _make_mock_gateway("")  # Empty summary
 
         builder = WorkingSetBuilder(
@@ -267,10 +267,13 @@ class TestGatewayFailureFallback:
         msgs = _make_large_messages()
         result = await builder.abuild_conversation_context(msgs, turn=5)
 
-        # Should still produce a valid result (empty summary is still valid)
-        assert len(result) < len(msgs)
+        # Empty summary must NOT be committed; fall back to keyword compression
+        assert len(result) <= len(msgs)
+        assert any("[arcana:compressed" in (m.content or "") for m in result)
+        assert builder.export_compactions()["ops"] == []
         assert builder.last_decision is not None
         assert builder.last_decision.history_compressed
+        assert "LLM" not in builder.last_decision.explanation
 
 
 # ---- Test: threshold check ----
