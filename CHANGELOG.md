@@ -4,6 +4,50 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-14
+
+> **Bugfix patch release** — fixes 2 P0 blockers and 4 High/Medium runtime
+> defects uncovered during external PyPI dogfooding (`anthropic==2.20.0`,
+> Kimi Code, and MiniMax-M2.5). Zero changes to the stable public API surface.
+
+### Fixed
+
+- **Anthropic multi-system message preservation (`pin` no longer dropped on
+  wire)**: `to_anthropic_request()` in
+  `arcana.gateway.providers.anthropic` now concatenates all `role="system"`
+  messages in order (instead of keeping only the first one), ensuring
+  `WorkingSetBuilder` pinned facts and injected system blocks actually reach
+  Anthropic and Anthropic-compatible backends.
+- **Anthropic Python SDK v2+ (`anthropic>=2.x`) compatibility**: dynamically
+  detect whether the installed `anthropic` SDK accepts top-level `temperature`
+  on `AsyncMessages.create` / `AsyncMessages.stream` (removed in
+  `anthropic==2.20.0`) and filter unsupported top-level kwargs before calling
+  the SDK, preventing `TypeError` failures during LLM context summarization
+  and explicit-temperature requests.
+- **Anthropic `extra_headers` forwarding**: `_provider_setup.setup_providers()`
+  now forwards `providers["anthropic"]["extra_headers"]` to
+  `AnthropicProvider(..., extra_headers=...)` (`AsyncAnthropic(default_headers=...)`),
+  matching the OpenAI-compatible provider setup.
+- **Reject empty / thinking-only LLM compression summaries**:
+  `compress_with_llm()` now strips leading `<think>...</think>` blocks and
+  rejects empty summaries (triggering clean keyword fallback without committing
+  a blank `CompactionOp` or falsely reporting `strategy="llm_summarize"`), and
+  `build_llm_compression_request()` grants reasoning-safe output headroom
+  (`api_max_summary_tokens >= 2048`) while keeping the concise summary prompt
+  and post-truncation cap unchanged.
+- **Honest truncation disclosure on `recall()`**: `CognitiveHandler.handle_recall()`
+  now inspects recalled messages for storage-time truncation markers and
+  populates `RecallResult.note` with the retained vs. original character count
+  whenever stored verbatim content was capped.
+- **Trace privacy consistency for `pin`**: `_EventDispatcher.emit_cognitive_primitive_event()`
+  now redacts `args["content"]` on `pin` events (recording `content_chars` and
+  `content_redacted: true`) when `trace_include_turn_content=False`, matching
+  `recall` redaction defaults.
+- **Clear stale pause-time `last_error` on resume & completion**:
+  `resume_conversation()` and `ConversationAgent` now clear `state.last_error`
+  when resuming to `RUNNING` and when transitioning to `COMPLETED`, preventing
+  an earlier pause reason from remaining on a completed checkpoint.
+
 ## [1.4.1] - 2026-12-14
 
 > **Internal kernel convergence & bugfix release** — zero changes to the stable

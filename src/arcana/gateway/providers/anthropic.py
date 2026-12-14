@@ -11,6 +11,7 @@ network calls.
 
 from __future__ import annotations
 
+import inspect
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -59,6 +60,60 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 
+def _anthropic_method_accepts_param(method: Any, param_name: str) -> bool:
+    """Return True if ``method`` accepts ``param_name`` as a keyword argument."""
+    try:
+        sig = inspect.signature(method)
+    except (TypeError, ValueError):
+        return True
+    if param_name in sig.parameters:
+        return True
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in sig.parameters.values()
+    )
+
+
+def _anthropic_sdk_supports_temperature() -> bool:
+    """Return True if the installed ``anthropic`` SDK accepts ``temperature`` on ``messages.create``.
+
+    Anthropic Python SDK v2+ (e.g. ``anthropic==2.20.0``) removed top-level
+    ``temperature`` from ``AsyncMessages.create`` / ``AsyncMessages.stream``,
+    raising ``TypeError`` if passed. Detecting support dynamically keeps
+    Arcana compatible across both ``0.x`` and ``2.x`` SDK installs.
+    """
+    if not ANTHROPIC_AVAILABLE or anthropic is None:
+        return True
+    try:
+        create_fn = anthropic.resources.messages.AsyncMessages.create
+    except AttributeError:
+        return True
+    return _anthropic_method_accepts_param(create_fn, "temperature")
+
+
+def _filter_unsupported_sdk_params(
+    method: Any, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Drop top-level params rejected by the bound SDK method's signature.
+
+    Preserves all params when ``method`` accepts ``**kwargs`` (e.g. mocks) or
+    its signature cannot be inspected.
+    """
+    try:
+        sig = inspect.signature(method)
+    except (TypeError, ValueError):
+        return params
+    if any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in sig.parameters.values()
+    ):
+        return params
+    accepted = set(sig.parameters.keys())
+    if all(k in accepted for k in params):
+        return params
+    return {k: v for k, v in params.items() if k in accepted}
+
+
 def to_anthropic_request(request: LLMRequest, config: ModelConfig) -> dict[str, Any]:
     """Convert an ``LLMRequest`` + ``ModelConfig`` into Anthropic API params.
 
@@ -67,29 +122,37 @@ def to_anthropic_request(request: LLMRequest, config: ModelConfig) -> dict[str, 
     """
 
     # -- system message extraction ------------------------------------------
-    system_text: str | None = None
-
-    # Prefer the explicit Anthropic extension field
+    # Preserve ALL system messages in order (identity prompt, pinned facts,
+    # memory / skill injections, etc.) instead of dropping 2nd+ system
+    # messages. When ``request.anthropic.system`` is explicitly provided, it
+    # comes first and subsequent distinct system messages are appended so
+    # runtime injections (such as ``pin`` blocks) are never silently lost.
+    system_parts: list[str] = []
+    explicit_system: str | None = None
     if request.anthropic and request.anthropic.system:
-        system_text = request.anthropic.system
+        explicit_system = request.anthropic.system
+        system_parts.append(explicit_system)
 
-    # Separate non-system messages and extract system from the list
+    # Separate non-system messages and extract all system messages from the list
     api_messages: list[dict[str, Any]] = []
     for msg in request.messages:
         role = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
 
         if role == "system":
-            # Use the first system message if no explicit one was set
-            if system_text is None:
-                if isinstance(msg.content, str):
-                    system_text = msg.content
-                elif isinstance(msg.content, list):
-                    # Concatenate text blocks from content list
-                    parts = []
-                    for block in msg.content:
-                        if hasattr(block, "text") and block.text:
-                            parts.append(block.text)
-                    system_text = "\n".join(parts)
+            text = ""
+            if isinstance(msg.content, str):
+                text = msg.content
+            elif isinstance(msg.content, list):
+                parts = [
+                    block.text
+                    for block in msg.content
+                    if hasattr(block, "text") and block.text
+                ]
+                text = "\n".join(parts)
+            if text:
+                if explicit_system is not None and text == explicit_system:
+                    continue
+                system_parts.append(text)
             continue
 
         converted = _convert_message(msg, role)
@@ -109,6 +172,8 @@ def to_anthropic_request(request: LLMRequest, config: ModelConfig) -> dict[str, 
             ]
         else:
             api_messages.append(converted)
+
+    system_text: str | None = "\n\n".join(system_parts) if system_parts else None
 
     # -- structured output (response_format) --------------------------------
     # Anthropic has no native response_format param.  Inject the schema into
@@ -175,7 +240,11 @@ def to_anthropic_request(request: LLMRequest, config: ModelConfig) -> dict[str, 
         and request.anthropic.thinking.enabled
     )
 
-    if not thinking_enabled and config.temperature is not None:
+    if (
+        not thinking_enabled
+        and config.temperature is not None
+        and _anthropic_sdk_supports_temperature()
+    ):
         params["temperature"] = config.temperature
 
     # Extended thinking
@@ -707,6 +776,7 @@ class AnthropicProvider:
         default_model: str | None = None,
         default_temperature: float | None = None,
         max_retries: int = 0,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         if not ANTHROPIC_AVAILABLE:
             raise ImportError(
@@ -719,6 +789,8 @@ class AnthropicProvider:
         }
         if base_url:
             client_kwargs["base_url"] = base_url
+        if extra_headers:
+            client_kwargs["default_headers"] = dict(extra_headers)
         self._client = anthropic.AsyncAnthropic(**client_kwargs)
         self._trace_writer = trace_writer
         self._default_model = default_model or "claude-sonnet-4-20250514"
@@ -791,9 +863,12 @@ class AnthropicProvider:
                 "temperature": params.get("temperature"),
             }
         )
+        call_params = _filter_unsupported_sdk_params(
+            self._client.messages.create, params
+        )
         try:
             raw = await self._client.messages.create(
-                **params, timeout=config.timeout_ms / 1000,
+                **call_params, timeout=config.timeout_ms / 1000,
             )
         except Exception as exc:
             raise _map_anthropic_error(exc) from exc
@@ -854,9 +929,12 @@ class AnthropicProvider:
         text_parts: list[str] = []
         stream_model = config.model_id
 
+        call_params = _filter_unsupported_sdk_params(
+            self._client.messages.stream, params
+        )
         try:
             async with self._client.messages.stream(
-                **params, timeout=config.timeout_ms / 1000,
+                **call_params, timeout=config.timeout_ms / 1000,
             ) as stream:
                 async for event in stream:
                     event_type = getattr(event, "type", None)

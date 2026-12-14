@@ -126,6 +126,7 @@ def setup_providers(
                 default_model=str(model_override) if model_override else None,
                 default_temperature=temp_override,
                 max_retries=max_retries,
+                extra_headers=extra_headers,
             )
             gateway.register(name, provider_instance)
         elif name == "openai":

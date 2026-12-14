@@ -376,7 +376,7 @@ class TestPinInterceptionInAgent:
         assert len(agent._cognitive_handler.pin_state.entries) == 0
 
     def test_cognitive_primitive_trace_event_emitted(self) -> None:
-        """Pin invocation must emit a COGNITIVE_PRIMITIVE trace event."""
+        """Pin invocation emits COGNITIVE_PRIMITIVE and redacts raw content by default."""
         from arcana.contracts.trace import EventType
 
         trace = MagicMock()
@@ -393,5 +393,16 @@ class TestPinInterceptionInAgent:
         call_args = trace.write.call_args[0][0]
         assert call_args.event_type == EventType.COGNITIVE_PRIMITIVE
         assert call_args.metadata["primitive"] == PIN_TOOL_NAME
-        assert call_args.metadata["args"]["content"] == "trace me"
+        assert "content" not in call_args.metadata["args"]
+        assert call_args.metadata["args"]["content_redacted"] is True
+        assert call_args.metadata["args"]["content_chars"] == len("trace me")
         assert call_args.metadata["result"]["pinned"] is True
+
+        # When trace_include_turn_content=True, raw pin content is preserved.
+        trace_full = MagicMock()
+        agent_full = _make_agent(cognitive_primitives=["pin"])
+        agent_full.trace_writer = trace_full
+        agent_full._trace_include_turn_content = True
+        agent_full._handle_cognitive_tool_call(tc, run_id="r2")
+        full_args = trace_full.write.call_args[0][0]
+        assert full_args.metadata["args"]["content"] == "trace me"
