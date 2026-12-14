@@ -6,6 +6,11 @@ All notable changes to Arcana will be documented in this file.
 
 ## [1.4.1] - 2026-12-14
 
+> **Internal kernel convergence & bugfix release** — zero changes to the stable
+> public `arcana` / `Runtime` / `ChatSession` / `AgentPool` / `RuntimeConfig`
+> API surface (opt-in 3D eval gate helpers are scoped to `arcana.eval`) and
+> 100% backward compatible with `v1.3`/`v1.4` checkpoints and user code.
+
 ### Fixed
 
 - **Monotonic confirmation & permission composition on per-run / per-chat tool
@@ -20,16 +25,55 @@ All notable changes to Arcana will be documented in this file.
   quotes, and backslashes in large source files), `_fit_recall_json_within_limit()`
   now trims recalled message contents against the actual serialized `json.dumps()`
   length and marks `"truncated": true` instead of slicing JSON mid-payload.
+- **Error-signature repetition guard**: `_ToolCallTracker` now detects
+  consecutive identical `(tool_name, error_category, error_code)` failures even
+  when the LLM mutates arguments between retries, injecting a structured
+  `[Runtime observation]` diagnostic note at 3 consecutive failures and
+  resetting cleanly on success.
+- **Duplicate/case-colliding skill conflict warning**: active skill selection
+  emits a structured warning when two loaded skills collide in name.
+
+### Changed (Internal Kernel Refactoring)
+
+- **Internal `_Authority` envelope (`arcana.runtime._authority`)**: unified
+  permission policies, monotonic approval gates (with fail-closed parent
+  barriers), tool allowlists, hierarchical `BudgetTracker` links, and immutable
+  `trace_tags` (`bundle_id` anchor) inside `Runtime`, `AgentPool`, and
+  `ChatSession`.
+- **Internal `_RunLog` fact ledger (`arcana.runtime._run_log`)**: append-only
+  run log with immutable `_RunLogHeader` (`provider`, `model_id`,
+  `tools_bound`, `skills_loaded`, `config_digest`) and pure projections
+  (`project_messages`, `project_pin_state`, `project_turn_log`,
+  `project_compactions`), unifying periodic and pause checkpoint writes into a
+  single `sync_checkpoint_working_memory()` path while retaining 100% fallback
+  compatibility for legacy `v1.3`/`v1.4` checkpoints.
+- **Single structured-output validator & unified event dispatcher**: collapsed
+  three duplicated structured-output parsers across `_session.py`,
+  `runtime_core.py`, and `conversation.py` into
+  `arcana.runtime._structured_output`, and consolidated trace / lifecycle /
+  stream fan-out into `arcana.runtime._event_dispatcher`.
+- **Three giant files decomposed**:
+  - `src/arcana/context/builder.py`: 2,245 → 847 lines (-62.3%; extracted
+    `context/compression.py` and `context/skill_injection.py`)
+  - `src/arcana/runtime/conversation.py`: 2,206 → 1,100 lines (-50.1%;
+    `_run_turn_loop` 694 → 149 lines, -78.5%; extracted `_event_dispatcher.py`,
+    `_tool_runner.py`, `_direct_answer.py`)
+  - `src/arcana/runtime_core.py`: 2,210 → 1,470 lines (-33.5%; extracted
+    `_provider_setup.py` and `_orchestration.py`, locked into AST boundary
+    guards)
+- **3D differential eval gate (`arcana.eval.gate`)**: added opt-in 3D
+  differential gating (`DifferentialGateConfig` / `check_3d` / `compare_3d`)
+  evaluating outcome/post-conditions, zero silent policy violations, and
+  token/step/cost amplification ratios, plus static AST
+  `detect_silent_exception_swallowing()`.
 
 ### Testing
 
 - **Constitutional invariant property tests (`hypothesis`)**: added 6
   property-based test suites in `tests/test_constitutional_properties_v15.py`
-  locking down permission/approval/budget monotonic narrowing, single/double
-  pause-resume equivalence, `WorkingSet` projection purity & parallel tool-pair
-  integrity, `recall(ref)` verbatim fidelity & JSON truncation validity,
-  `run()`/`stream()` structured-output parity, and multi-epoch `CompactionOp`
-  citation conservation.
+  plus dedicated internal invariant suites for `_Authority` (3-level nesting),
+  `_RunLog` (75-example projection & checkpoint round-trip), context/runtime
+  decomposition, error-signature circuit breaker, and 3D eval gating.
 
 ## [1.4.0] - 2026-12-09
 
