@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from arcana.contracts.llm import Budget, TokenUsage
 from arcana.contracts.trace import BudgetSnapshot
 from arcana.gateway.base import BudgetExceededError
+from arcana.utils.models import estimate_preflight_cost
 
 
 @dataclass
@@ -30,6 +31,7 @@ class BudgetTracker:
     cost_usd: float = field(default=0.0)
     start_time_ms: int = field(default_factory=lambda: int(time.time() * 1000))
     iterations_used: int = field(default=0)
+    has_estimated_fallback_cost: bool = field(default=False)
 
     # Optional parent tracker for hierarchical enforcement (e.g., AgentPool
     # shared cap governing per-agent sub-budgets so an agent cannot exceed the
@@ -159,6 +161,67 @@ class BudgetTracker:
         if self.parent is not None:
             self.parent.check_cost_budget()
 
+    def check_preflight(
+        self,
+        estimated_input_tokens: int,
+        *,
+        reserved_output_tokens: int = 0,
+        model_id: str | None = None,
+    ) -> None:
+        """Fail fast before dispatching an LLM call if projected usage exceeds budget.
+
+        Checks token, cost, and time ceilings on this tracker and recursively on
+        any linked parent tracker so a single large request cannot blow past the
+        configured cap.
+
+        Raises:
+            BudgetExceededError: If projected tokens, projected cost, or elapsed
+                time exceeds the configured limit.
+        """
+        projected_tokens = max(0, estimated_input_tokens) + max(0, reserved_output_tokens)
+        projected_cost, _ = estimate_preflight_cost(
+            estimated_input_tokens=estimated_input_tokens,
+            reserved_output_tokens=reserved_output_tokens,
+            model_id=model_id,
+        )
+
+        with self._lock:
+            if (
+                self.max_tokens is not None
+                and (self.tokens_used + projected_tokens) > self.max_tokens
+            ):
+                raise BudgetExceededError(
+                    f"Pre-flight token budget exceeded: used {self.tokens_used:,} + "
+                    f"projected {projected_tokens:,} = {self.tokens_used + projected_tokens:,} "
+                    f"> limit {self.max_tokens:,} tokens.",
+                    budget_type="tokens",
+                )
+
+            if (
+                self.max_cost_usd is not None
+                and (self.cost_usd + projected_cost) > self.max_cost_usd
+            ):
+                raise BudgetExceededError(
+                    f"Pre-flight cost budget exceeded: spent ${self.cost_usd:.4f} + "
+                    f"projected ${projected_cost:.4f} = ${self.cost_usd + projected_cost:.4f} "
+                    f"> limit ${self.max_cost_usd:.4f}.",
+                    budget_type="cost",
+                )
+
+            if self.max_time_ms is not None and self.elapsed_ms > self.max_time_ms:
+                raise BudgetExceededError(
+                    f"Pre-flight time budget exceeded: elapsed {self.elapsed_ms:,}ms "
+                    f"> limit {self.max_time_ms:,}ms.",
+                    budget_type="time",
+                )
+
+        if self.parent is not None:
+            self.parent.check_preflight(
+                estimated_input_tokens,
+                reserved_output_tokens=reserved_output_tokens,
+                model_id=model_id,
+            )
+
     def consume_iteration(self) -> None:
         """
         Consume one iteration from the budget. Thread-safe.
@@ -171,19 +234,57 @@ class BudgetTracker:
         if self.parent is not None:
             self.parent.consume_iteration()
 
-    def add_usage(self, usage: TokenUsage, cost: float | None = None) -> None:
+    def _record_resolved_usage(
+        self,
+        *,
+        tokens: int,
+        resolved_cost: float,
+        used_fallback: bool,
+    ) -> None:
+        """Atomically record pre-resolved usage/cost and propagate up the parent chain."""
+        with self._lock:
+            self.tokens_used += tokens
+            self.cost_usd += resolved_cost
+            if used_fallback:
+                self.has_estimated_fallback_cost = True
+        if self.parent is not None:
+            self.parent._record_resolved_usage(
+                tokens=tokens,
+                resolved_cost=resolved_cost,
+                used_fallback=used_fallback,
+            )
+
+    def add_usage(
+        self,
+        usage: TokenUsage,
+        cost: float | None = None,
+        *,
+        model_id: str | None = None,
+    ) -> None:
         """
         Add token usage and optionally cost. Propagates to parent tracker.
 
         Args:
             usage: Token usage from LLM response
-            cost: Optional explicit cost (uses estimate if not provided)
+            cost: Optional explicit cost (takes precedence when provided)
+            model_id: Optional model identifier used for model- and cache-aware
+                cost estimation when ``cost`` is not explicitly provided
         """
-        with self._lock:
-            self.tokens_used += usage.total_tokens
-            self.cost_usd += cost if cost is not None else usage.cost_estimate
-        if self.parent is not None:
-            self.parent.add_usage(usage, cost=cost)
+        used_fallback = False
+        if cost is not None:
+            resolved_cost = cost
+        elif model_id:
+            resolved_cost, is_model_priced = usage.cost_breakdown(model_id)
+            used_fallback = not is_model_priced
+        else:
+            resolved_cost = usage.cost_estimate
+            used_fallback = True
+
+        self._record_resolved_usage(
+            tokens=usage.total_tokens,
+            resolved_cost=resolved_cost,
+            used_fallback=used_fallback,
+        )
 
     def can_afford(
         self,
@@ -236,3 +337,4 @@ class BudgetTracker:
             self.cost_usd = 0.0
             self.start_time_ms = int(time.time() * 1000)
             self.iterations_used = 0
+            self.has_estimated_fallback_cost = False

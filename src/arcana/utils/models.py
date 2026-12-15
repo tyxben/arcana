@@ -23,6 +23,12 @@ DEFAULT_REASONING_MAX_TOKENS = 16384
 DEFAULT_REASONING_TIMEOUT_MS = 120_000
 
 
+#: Default fallback pricing (USD per 1M tokens) when a model has no explicit
+#: pricing configured in :data:`MODEL_CAPABILITIES`.
+DEFAULT_FALLBACK_INPUT_COST_PER_1M = 0.15
+DEFAULT_FALLBACK_OUTPUT_COST_PER_1M = 0.60
+
+
 @dataclass(frozen=True)
 class ModelCapabilities:
     """Declared capabilities and constraints for a model family or ID."""
@@ -37,6 +43,11 @@ class ModelCapabilities:
     # OpenAI gpt-5 / o1 / o3 / o4 reject `max_tokens` with HTTP 400 and require
     # `max_completion_tokens` instead.
     use_max_completion_tokens: bool = False
+    # Reference pricing in USD per 1M tokens (None = unpriced / fallback estimate)
+    input_cost_per_1m: float | None = None
+    output_cost_per_1m: float | None = None
+    cache_read_cost_per_1m: float | None = None
+    cache_write_cost_per_1m: float | None = None
 
 
 # Prefix-ordered table (matched longest-prefix first against lowercased base model name).
@@ -52,6 +63,21 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_json_schema=True,
         context_window=256_000,
         use_max_completion_tokens=True,
+        input_cost_per_1m=1.25,
+        output_cost_per_1m=10.00,
+        cache_read_cost_per_1m=0.125,
+    ),
+    "gpt-5-mini": ModelCapabilities(
+        is_reasoning=True,
+        default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
+        supports_temperature=False,
+        fixed_temperature=1.0,
+        supports_json_schema=True,
+        context_window=256_000,
+        use_max_completion_tokens=True,
+        input_cost_per_1m=0.25,
+        output_cost_per_1m=2.00,
+        cache_read_cost_per_1m=0.025,
     ),
     "o1": ModelCapabilities(
         is_reasoning=True,
@@ -61,6 +87,21 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_json_schema=True,
         context_window=200_000,
         use_max_completion_tokens=True,
+        input_cost_per_1m=15.00,
+        output_cost_per_1m=60.00,
+        cache_read_cost_per_1m=7.50,
+    ),
+    "o1-mini": ModelCapabilities(
+        is_reasoning=True,
+        default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
+        supports_temperature=False,
+        fixed_temperature=1.0,
+        supports_json_schema=True,
+        context_window=128_000,
+        use_max_completion_tokens=True,
+        input_cost_per_1m=1.10,
+        output_cost_per_1m=4.40,
+        cache_read_cost_per_1m=0.55,
     ),
     "o3": ModelCapabilities(
         is_reasoning=True,
@@ -70,6 +111,21 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_json_schema=True,
         context_window=200_000,
         use_max_completion_tokens=True,
+        input_cost_per_1m=2.00,
+        output_cost_per_1m=8.00,
+        cache_read_cost_per_1m=0.50,
+    ),
+    "o3-mini": ModelCapabilities(
+        is_reasoning=True,
+        default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
+        supports_temperature=False,
+        fixed_temperature=1.0,
+        supports_json_schema=True,
+        context_window=200_000,
+        use_max_completion_tokens=True,
+        input_cost_per_1m=1.10,
+        output_cost_per_1m=4.40,
+        cache_read_cost_per_1m=0.55,
     ),
     "o4": ModelCapabilities(
         is_reasoning=True,
@@ -79,18 +135,45 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_json_schema=True,
         context_window=200_000,
         use_max_completion_tokens=True,
+        input_cost_per_1m=1.10,
+        output_cost_per_1m=4.40,
+        cache_read_cost_per_1m=0.275,
     ),
     "gpt-4.1": ModelCapabilities(
         is_reasoning=False,
         supports_temperature=True,
         supports_json_schema=True,
         context_window=1_000_000,
+        input_cost_per_1m=2.00,
+        output_cost_per_1m=8.00,
+        cache_read_cost_per_1m=0.50,
+    ),
+    "gpt-4.1-mini": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        supports_json_schema=True,
+        context_window=1_000_000,
+        input_cost_per_1m=0.40,
+        output_cost_per_1m=1.60,
+        cache_read_cost_per_1m=0.10,
     ),
     "gpt-4o": ModelCapabilities(
         is_reasoning=False,
         supports_temperature=True,
         supports_json_schema=True,
         context_window=128_000,
+        input_cost_per_1m=2.50,
+        output_cost_per_1m=10.00,
+        cache_read_cost_per_1m=1.25,
+    ),
+    "gpt-4o-mini": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        supports_json_schema=True,
+        context_window=128_000,
+        input_cost_per_1m=0.15,
+        output_cost_per_1m=0.60,
+        cache_read_cost_per_1m=0.075,
     ),
     # Kimi / Moonshot
     "kimi-for-coding": ModelCapabilities(
@@ -100,6 +183,10 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         fixed_temperature=1.0,
         supports_json_schema=False,
         context_window=256_000,
+        input_cost_per_1m=0.60,
+        output_cost_per_1m=2.50,
+        cache_read_cost_per_1m=0.06,
+        cache_write_cost_per_1m=0.75,
     ),
     "kimi-k2-thinking": ModelCapabilities(
         is_reasoning=True,
@@ -107,6 +194,10 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_temperature=True,
         supports_json_schema=False,
         context_window=256_000,
+        input_cost_per_1m=0.60,
+        output_cost_per_1m=2.50,
+        cache_read_cost_per_1m=0.06,
+        cache_write_cost_per_1m=0.75,
     ),
     "kimi-k2.5": ModelCapabilities(
         is_reasoning=True,
@@ -115,12 +206,32 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         fixed_temperature=1.0,
         supports_json_schema=False,
         context_window=256_000,
+        input_cost_per_1m=0.60,
+        output_cost_per_1m=3.00,
+        cache_read_cost_per_1m=0.06,
+        cache_write_cost_per_1m=0.75,
     ),
     "kimi-k2": ModelCapabilities(
         is_reasoning=False,
         supports_temperature=True,
         supports_json_schema=False,
         context_window=128_000,
+        input_cost_per_1m=0.60,
+        output_cost_per_1m=2.50,
+        cache_read_cost_per_1m=0.06,
+        cache_write_cost_per_1m=0.75,
+    ),
+    # MiniMax
+    "minimax-m2": ModelCapabilities(
+        is_reasoning=True,
+        default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
+        supports_temperature=True,
+        supports_json_schema=False,
+        context_window=200_000,
+        input_cost_per_1m=0.30,
+        output_cost_per_1m=1.20,
+        cache_read_cost_per_1m=0.03,
+        cache_write_cost_per_1m=0.375,
     ),
     # DeepSeek
     "deepseek-reasoner": ModelCapabilities(
@@ -129,6 +240,9 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_temperature=False,
         supports_json_schema=False,
         context_window=128_000,
+        input_cost_per_1m=0.55,
+        output_cost_per_1m=2.19,
+        cache_read_cost_per_1m=0.14,
     ),
     "deepseek-r1": ModelCapabilities(
         is_reasoning=True,
@@ -136,12 +250,18 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_temperature=False,
         supports_json_schema=False,
         context_window=128_000,
+        input_cost_per_1m=0.55,
+        output_cost_per_1m=2.19,
+        cache_read_cost_per_1m=0.14,
     ),
     "deepseek-chat": ModelCapabilities(
         is_reasoning=False,
         supports_temperature=True,
         supports_json_schema=False,
         context_window=128_000,
+        input_cost_per_1m=0.28,
+        output_cost_per_1m=0.42,
+        cache_read_cost_per_1m=0.07,
     ),
     # Google Gemini 2.5 & 3.x
     "gemini-3": ModelCapabilities(
@@ -150,6 +270,9 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_temperature=True,
         supports_json_schema=True,
         context_window=1_000_000,
+        input_cost_per_1m=2.00,
+        output_cost_per_1m=12.00,
+        cache_read_cost_per_1m=0.50,
     ),
     "gemini-2.5-pro": ModelCapabilities(
         is_reasoning=True,
@@ -157,6 +280,9 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_temperature=True,
         supports_json_schema=True,
         context_window=1_000_000,
+        input_cost_per_1m=1.25,
+        output_cost_per_1m=10.00,
+        cache_read_cost_per_1m=0.3125,
     ),
     "gemini-2.5-flash": ModelCapabilities(
         is_reasoning=True,
@@ -164,26 +290,92 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_temperature=True,
         supports_json_schema=True,
         context_window=1_000_000,
+        input_cost_per_1m=0.30,
+        output_cost_per_1m=2.50,
+        cache_read_cost_per_1m=0.075,
     ),
     # Qwen QwQ / GLM-Z1
     "qwq": ModelCapabilities(
         is_reasoning=True,
         default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
         supports_temperature=True,
+        input_cost_per_1m=0.20,
+        output_cost_per_1m=0.60,
+        cache_read_cost_per_1m=0.10,
     ),
     "glm-z1": ModelCapabilities(
         is_reasoning=True,
         default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
         supports_temperature=True,
         supports_json_schema=False,
+        input_cost_per_1m=0.50,
+        output_cost_per_1m=2.00,
+        cache_read_cost_per_1m=0.125,
     ),
     "glm-4.5": ModelCapabilities(
         is_reasoning=False,
         supports_temperature=True,
         supports_json_schema=False,
         context_window=128_000,
+        input_cost_per_1m=0.60,
+        output_cost_per_1m=2.20,
+        cache_read_cost_per_1m=0.15,
     ),
     # Anthropic Claude
+    "claude-opus-4": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=15.00,
+        output_cost_per_1m=75.00,
+        cache_read_cost_per_1m=1.50,
+        cache_write_cost_per_1m=18.75,
+    ),
+    "claude-sonnet-4": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=3.00,
+        output_cost_per_1m=15.00,
+        cache_read_cost_per_1m=0.30,
+        cache_write_cost_per_1m=3.75,
+    ),
+    "claude-haiku-4": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=1.00,
+        output_cost_per_1m=5.00,
+        cache_read_cost_per_1m=0.10,
+        cache_write_cost_per_1m=1.25,
+    ),
+    "claude-3-7-sonnet": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=3.00,
+        output_cost_per_1m=15.00,
+        cache_read_cost_per_1m=0.30,
+        cache_write_cost_per_1m=3.75,
+    ),
+    "claude-3-5-sonnet": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=3.00,
+        output_cost_per_1m=15.00,
+        cache_read_cost_per_1m=0.30,
+        cache_write_cost_per_1m=3.75,
+    ),
+    "claude-3-5-haiku": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=0.80,
+        output_cost_per_1m=4.00,
+        cache_read_cost_per_1m=0.08,
+        cache_write_cost_per_1m=1.00,
+    ),
     "claude-": ModelCapabilities(
         is_reasoning=False,
         supports_temperature=True,
@@ -257,3 +449,78 @@ def default_timeout_ms_for(model_id: str) -> int | None:
     if caps.is_reasoning:
         return DEFAULT_REASONING_TIMEOUT_MS
     return None
+
+
+def estimate_usage_cost(
+    *,
+    prompt_tokens: int,
+    completion_tokens: int,
+    model_id: str | None = None,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+) -> tuple[float, bool]:
+    """Estimate USD cost for a single LLM call and report whether model pricing was used.
+
+    Arcana normalizes ``prompt_tokens`` across OpenAI and Anthropic as the
+    **total** prompt tokens inclusive of cache reads and cache writes. Cached
+    counts are clamped to ``prompt_tokens`` so malformed provider payloads
+    never produce negative uncached input counts.
+
+    Returns:
+        ``(cost_usd, is_model_priced)``. When ``model_id`` is ``None`` or has
+        no pricing configured in :data:`MODEL_CAPABILITIES`, falls back to
+        ``DEFAULT_FALLBACK_INPUT_COST_PER_1M`` /
+        ``DEFAULT_FALLBACK_OUTPUT_COST_PER_1M`` and returns ``is_model_priced=False``.
+    """
+    safe_prompt = max(0, prompt_tokens)
+    safe_completion = max(0, completion_tokens)
+
+    caps = get_model_capabilities(model_id) if model_id else _DEFAULT_CAPABILITIES
+    in_rate = caps.input_cost_per_1m
+    out_rate = caps.output_cost_per_1m
+
+    if in_rate is not None and out_rate is not None:
+        cr_rate = (
+            caps.cache_read_cost_per_1m
+            if caps.cache_read_cost_per_1m is not None
+            else in_rate
+        )
+        cw_rate = (
+            caps.cache_write_cost_per_1m
+            if caps.cache_write_cost_per_1m is not None
+            else in_rate
+        )
+        cr = max(0, min(cache_read_tokens, safe_prompt))
+        cw = max(0, min(cache_write_tokens, safe_prompt - cr))
+        uncached_input = max(0, safe_prompt - cr - cw)
+        cost = (
+            uncached_input * in_rate
+            + cr * cr_rate
+            + cw * cw_rate
+            + safe_completion * out_rate
+        ) / 1_000_000
+        return (cost, True)
+
+    cost = (
+        safe_prompt * DEFAULT_FALLBACK_INPUT_COST_PER_1M
+        + safe_completion * DEFAULT_FALLBACK_OUTPUT_COST_PER_1M
+    ) / 1_000_000
+    return (cost, False)
+
+
+def estimate_preflight_cost(
+    *,
+    estimated_input_tokens: int,
+    reserved_output_tokens: int = 0,
+    model_id: str | None = None,
+) -> tuple[float, bool]:
+    """Conservative pre-flight USD cost estimate prior to dispatching an LLM call.
+
+    Assumes zero cache hits (worst-case uncached input billing) plus
+    ``reserved_output_tokens`` billed at the model's output rate.
+    """
+    return estimate_usage_cost(
+        prompt_tokens=max(0, estimated_input_tokens),
+        completion_tokens=max(0, reserved_output_tokens),
+        model_id=model_id,
+    )

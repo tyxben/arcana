@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
+from arcana.utils.models import estimate_usage_cost
+
 # ---------------------------------------------------------------------------
 # Core enums and base types
 # ---------------------------------------------------------------------------
@@ -143,6 +145,23 @@ class TokenUsage(BaseModel):
         middle ground across providers (actual costs vary by provider/model).
         """
         return (self.prompt_tokens * 0.15 + self.completion_tokens * 0.60) / 1_000_000
+
+    def cost_for_model(self, model_id: str | None = None) -> float:
+        """Estimate USD cost using model-specific pricing and cache discounts when known."""
+        cost, _ = self.cost_breakdown(model_id)
+        return cost
+
+    def cost_breakdown(self, model_id: str | None = None) -> tuple[float, bool]:
+        """Return ``(cost_usd, is_model_priced)`` accounting for cache read/write discounts."""
+        cache_read = self.cache_read_input_tokens or self.cached_tokens or 0
+        cache_write = self.cache_creation_input_tokens or 0
+        return estimate_usage_cost(
+            prompt_tokens=self.prompt_tokens,
+            completion_tokens=self.completion_tokens,
+            model_id=model_id,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+        )
 
 
 class Budget(BaseModel):

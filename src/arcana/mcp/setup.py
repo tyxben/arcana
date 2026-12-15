@@ -6,7 +6,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from arcana.contracts.mcp import MCPServerConfig, MCPToolSpec
-from arcana.contracts.tool import ToolSpec
+from arcana.contracts.tool import SideEffect, ToolSpec
 from arcana.contracts.trace import (
     EventType,
     ProtocolDiscoveryRecord,
@@ -53,6 +53,8 @@ def register_mcp_tools(
     capability_prefix: str | None = None,
     trace_writer: TraceWriter | None = None,
     trace_ctx: TraceContext | None = None,
+    read_only_tools: set[str] | None = None,
+    continue_on_error: bool = False,
 ) -> list[str]:
     """Admit and register one server's MCP tools into ``registry``.
 
@@ -63,6 +65,12 @@ def register_mcp_tools(
     provenance integrity (``_admit``), and the decision is written to trace as
     labeled evidence before the tool can reach the LLM.
 
+    An optional ``read_only_tools`` operator allowlist (raw MCP tool names or
+    qualified ``<server>.<tool>`` names) may downgrade conservatively inferred
+    WRITE tools to READ without confirmation (logged with
+    ``side_effect_basis="operator_allowlist"``), while never overriding a
+    server's explicit ``destructiveHint=True`` or ``readOnlyHint=False``.
+
     Returns the qualified names of the tools that were admitted. It is
     re-invoked on ``tools/list_changed`` by ``setup_mcp_tools``' dynamic
     discovery bridge: calling it again re-classifies, re-authorizes, and
@@ -70,51 +78,80 @@ def register_mcp_tools(
     """
     admitted: list[str] = []
     for mcp_tool in mcp_tools:
-        arcana_spec = mcp_tool_to_arcana_spec(
-            mcp_tool,
-            server_name=server_name,
-            capability_prefix=capability_prefix,
-        )
-        _side_effect, _confirm, basis = resolve_side_effect(mcp_tool)
-        ok, reason = _admit(arcana_spec)
-
-        if not ok:
-            logger.warning(
-                "Refused MCP tool '%s' from server '%s': %s",
-                arcana_spec.name,
-                server_name,
-                reason,
+        try:
+            arcana_spec = mcp_tool_to_arcana_spec(
+                mcp_tool,
+                server_name=server_name,
+                capability_prefix=capability_prefix,
             )
+            _side_effect, _confirm, basis = resolve_side_effect(mcp_tool)
+            if read_only_tools is not None:
+                ann = mcp_tool.annotations or {}
+                destructive = ann.get("destructiveHint")
+                read_only_hint = ann.get("readOnlyHint")
+                if (
+                    destructive is not True
+                    and read_only_hint is not False
+                    and (
+                        mcp_tool.name in read_only_tools
+                        or arcana_spec.name in read_only_tools
+                    )
+                    and basis != "declared_read"
+                ):
+                    arcana_spec.side_effect = SideEffect.READ
+                    arcana_spec.requires_confirmation = False
+                    basis = "operator_allowlist"
+
+            ok, reason = _admit(arcana_spec)
+
+            if not ok:
+                logger.warning(
+                    "Refused MCP tool '%s' from server '%s': %s",
+                    arcana_spec.name,
+                    server_name,
+                    reason,
+                )
+                _trace_admission(
+                    trace_writer,
+                    trace_ctx,
+                    tool_name=arcana_spec.name,
+                    server_name=server_name,
+                    decision="refused",
+                    basis=basis,
+                    spec=arcana_spec,
+                    reason=reason,
+                )
+                continue
+
+            provider = MCPToolProvider(
+                client=client,
+                server_name=server_name,
+                mcp_tool_name=mcp_tool.name,
+                arcana_spec=arcana_spec,
+            )
+            registry.register(provider)
+            admitted.append(arcana_spec.name)
             _trace_admission(
                 trace_writer,
                 trace_ctx,
                 tool_name=arcana_spec.name,
                 server_name=server_name,
-                decision="refused",
+                decision="downgraded" if basis == "inferred" else "admitted",
                 basis=basis,
                 spec=arcana_spec,
                 reason=reason,
             )
-            continue
-
-        provider = MCPToolProvider(
-            client=client,
-            server_name=server_name,
-            mcp_tool_name=mcp_tool.name,
-            arcana_spec=arcana_spec,
-        )
-        registry.register(provider)
-        admitted.append(arcana_spec.name)
-        _trace_admission(
-            trace_writer,
-            trace_ctx,
-            tool_name=arcana_spec.name,
-            server_name=server_name,
-            decision="downgraded" if basis == "inferred" else "admitted",
-            basis=basis,
-            spec=arcana_spec,
-            reason=reason,
-        )
+        except Exception as exc:
+            if not continue_on_error:
+                raise
+            tool_label = getattr(mcp_tool, "name", repr(mcp_tool))
+            logger.warning(
+                "Skipping malformed MCP tool '%s' from server '%s': %s",
+                tool_label,
+                server_name,
+                exc,
+                exc_info=True,
+            )
 
     return admitted
 
@@ -230,6 +267,9 @@ async def setup_mcp_tools(
     configs: list[MCPServerConfig],
     registry: ToolRegistry,
     trace_writer: TraceWriter | None = None,
+    *,
+    continue_on_error: bool = False,
+    read_only_tools: dict[str, set[str]] | None = None,
 ) -> MCPClient:
     """
     Connect to MCP servers and register their tools in ToolRegistry.
@@ -243,10 +283,26 @@ async def setup_mcp_tools(
     stale providers for that MCP server and re-registering the latest list
     through the same gate.
 
+    Parameters
+    ----------
+    continue_on_error:
+        When ``True``, connection failures for individual servers and malformed
+        per-tool specs are logged and skipped instead of aborting the batch.
+    read_only_tools:
+        Optional per-server operator allowlist mapping ``server_name`` to a set
+        of raw or qualified tool names that may be downgraded from inferred
+        WRITE to confirmation-free READ (never overriding explicit
+        ``destructiveHint=True`` or ``readOnlyHint=False``).
+
     Returns the MCPClient (caller should keep it alive).
     """
     trace_ctx = trace_writer.create_context() if trace_writer is not None else None
     configs_by_name = {config.name: config for config in configs}
+    read_only_by_server: dict[str, set[str]] = (
+        {name: set(names) for name, names in read_only_tools.items()}
+        if read_only_tools is not None
+        else {}
+    )
 
     client: MCPClient
 
@@ -284,6 +340,8 @@ async def setup_mcp_tools(
             capability_prefix=config.capability_prefix,
             trace_writer=trace_writer,
             trace_ctx=trace_ctx,
+            read_only_tools=read_only_by_server.get(server_name),
+            continue_on_error=continue_on_error,
         )
         logger.info(
             "Refreshed MCP tools for server '%s': removed=%d admitted=%d",
@@ -318,6 +376,13 @@ async def setup_mcp_tools(
                 decision="failed",
                 reason=str(exc),
             )
+            if continue_on_error:
+                logger.warning(
+                    "Failed to connect to MCP server '%s'; continuing with remaining servers: %s",
+                    config.name,
+                    exc,
+                )
+                continue
             raise
 
         admitted = register_mcp_tools(
@@ -328,6 +393,8 @@ async def setup_mcp_tools(
             capability_prefix=config.capability_prefix,
             trace_writer=trace_writer,
             trace_ctx=trace_ctx,
+            read_only_tools=read_only_by_server.get(config.name),
+            continue_on_error=continue_on_error,
         )
         _trace_protocol_discovery(
             trace_writer,

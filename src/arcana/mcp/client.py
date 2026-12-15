@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -12,6 +13,16 @@ from arcana.mcp.protocol import is_notification, make_request
 from arcana.mcp.transport.base import MCPTransport
 
 logger = logging.getLogger(__name__)
+
+_FALLBACK_CLIENT_VERSION = "1.5.0"
+
+
+def _arcana_client_version() -> str:
+    """Return the installed ``arcana-agent`` version without importing top-level ``arcana``."""
+    try:
+        return importlib.metadata.version("arcana-agent")
+    except importlib.metadata.PackageNotFoundError:
+        return _FALLBACK_CLIENT_VERSION
 
 
 class MCPClient:
@@ -48,18 +59,37 @@ class MCPClient:
                 self._make_tools_changed_handler(config.name)
             )
 
+        connected = False
         try:
-            await connection.connect()
-        except Exception as exc:
-            cmd_str = f"{config.command} {' '.join(config.args)}" if config.command else "(no command)"
-            raise ConnectionError(
-                f"Failed to connect to MCP server '{config.name}' (command: {cmd_str}). "
-                f"Error: {exc}. "
-                f"Check that '{config.command}' is installed and available on PATH."
-            ) from exc
+            try:
+                await connection.connect()
+            except Exception as exc:
+                cmd_str = (
+                    f"{config.command} {' '.join(config.args)}"
+                    if config.command
+                    else "(no command)"
+                )
+                raise ConnectionError(
+                    f"Failed to connect to MCP server '{config.name}' (command: {cmd_str}). "
+                    f"Error: {exc}. "
+                    f"Check that '{config.command}' is installed and available on PATH."
+                ) from exc
+            connected = True
 
-        # Discover tools
-        tools = await connection.list_tools()
+            # Discover tools
+            tools = await connection.list_tools()
+        except BaseException:
+            if connected:
+                try:
+                    await connection.disconnect()
+                except Exception:
+                    logger.debug(
+                        "MCP disconnect failed during connect cleanup for '%s'",
+                        config.name,
+                        exc_info=True,
+                    )
+            raise
+
         self._update_tools_for_server(config.name, tools)
 
         self._connections[config.name] = connection
@@ -167,16 +197,28 @@ class MCPConnection:
 
     async def connect(self) -> None:
         """Connect and initialize."""
-        await self._transport.connect()
-        # MCP handshake: initialize
-        await self._send_request(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "arcana", "version": "0.1.0"},
-            },
-        )
+        try:
+            await self._transport.connect()
+            # MCP handshake: initialize
+            await self._send_request(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "arcana", "version": _arcana_client_version()},
+                },
+            )
+        except BaseException:
+            self._connected = False
+            try:
+                await self._transport.close()
+            except Exception:
+                logger.debug(
+                    "MCP transport close failed during connect cleanup for '%s'",
+                    self._config.name,
+                    exc_info=True,
+                )
+            raise
         self._connected = True
 
     async def disconnect(self) -> None:
@@ -280,13 +322,21 @@ class MCPConnection:
                         {
                             "protocolVersion": "2024-11-05",
                             "capabilities": {},
-                            "clientInfo": {"name": "arcana", "version": "0.1.0"},
+                            "clientInfo": {"name": "arcana", "version": _arcana_client_version()},
                         },
                     )
                     self._connected = True
                     logger.info("Reconnected to MCP server '%s'", self._config.name)
                     return
                 except Exception:
+                    try:
+                        await self._transport.close()
+                    except Exception:
+                        logger.debug(
+                            "MCP transport close failed during reconnect cleanup for '%s'",
+                            self._config.name,
+                            exc_info=True,
+                        )
                     delay = self._config.reconnect_delay_ms * (2**attempt) / 1000
                     logger.warning(
                         "Reconnect attempt %d/%d for '%s' failed, retrying in %.1fs",
@@ -294,6 +344,16 @@ class MCPConnection:
                         self._config.name, delay,
                     )
                     await asyncio.sleep(delay)
+                except BaseException:
+                    try:
+                        await self._transport.close()
+                    except Exception:
+                        logger.debug(
+                            "MCP transport close failed during cancelled reconnect cleanup for '%s'",
+                            self._config.name,
+                            exc_info=True,
+                        )
+                    raise
             cmd_str = f"{self._config.command} {' '.join(self._config.args)}" if self._config.command else "(no command)"
             raise ConnectionError(
                 f"Failed to reconnect to MCP server '{self._config.name}' "

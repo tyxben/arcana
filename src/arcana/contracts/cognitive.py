@@ -45,6 +45,8 @@ class RecallRequest(BaseModel):
     turn: int | None = None
     ref: str | None = None
     include: Literal["all", "assistant_only", "tool_calls"] = "all"
+    offset: int = Field(default=0, ge=0)
+    limit: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _validate_turn_and_ref(self) -> RecallRequest:
@@ -109,6 +111,11 @@ class RecallResult(BaseModel):
     found: bool
     messages: list[dict[str, Any]] = Field(default_factory=list)
     note: str | None = None
+    total_chars: int | None = None
+    stored_chars: int | None = None
+    returned_range: tuple[int, int] | None = None
+    truncated: bool = False
+    next_offset: int | None = None
 
 
 # ---------------------------------------------------------------------------

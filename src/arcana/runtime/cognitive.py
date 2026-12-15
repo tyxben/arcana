@@ -57,7 +57,8 @@ RECALL_SPEC = ToolSpec(
     description=(
         "Retrieve the full original content of a past turn, bypassing any "
         "working-set compression. Use when you need exact wording of an "
-        "earlier message that may have been compressed or summarized."
+        "earlier message that may have been compressed or summarized. "
+        "Supports chunked paging via `offset` and `limit` for large payloads."
     ),
     input_schema={
         "type": "object",
@@ -81,19 +82,40 @@ RECALL_SPEC = ToolSpec(
                     "Default 'all'."
                 ),
             },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": (
+                    "0-indexed character offset for chunked recall (default 0). "
+                    "When a recall result returns `truncated=true` and a non-null "
+                    "`next_offset`, call `recall(ref=..., offset=next_offset)` to "
+                    "read the next chunk."
+                ),
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "description": (
+                    "Optional maximum characters to return in this page. "
+                    "Omit to use the default context-window-aware page size."
+                ),
+            },
         },
         "required": [],
     },
     when_to_use=(
         "When you need the exact wording of an earlier message that may "
-        "have been compressed or dropped from the working set. Useful "
-        "for verifying specific details of a plan, assumption, or "
-        "conclusion stated earlier."
+        "have been compressed or dropped from the working set, or to page "
+        "through a large spilled tool result. Useful for verifying specific "
+        "details of a plan, assumption, or conclusion stated earlier."
     ),
     what_to_expect=(
         "A structured result with `found`, `turn`, `messages` (list of "
-        "role/content dicts), and optional `note`. When `found` is false, "
-        "`note` explains why (e.g. turn out of range)."
+        "role/content dicts), pagination metadata (`total_chars`, `stored_chars`, "
+        "`returned_range`, `truncated`, `next_offset`), and optional `note`. "
+        "When `truncated` is true and `next_offset` is non-null, call "
+        "`recall(ref=..., offset=next_offset)` to read subsequent chunks. "
+        "When `found` is false, `note` explains why (e.g. turn out of range)."
     ),
     failure_meaning=(
         "Turn is out of range, invalid, or the trace is unavailable. "
@@ -203,6 +225,23 @@ _STORED_TRUNCATION_RE = re.compile(
 )
 
 
+def _split_stored_truncation(content: str) -> tuple[str, int, int]:
+    """Split an optional trailing storage-cap marker from stored verbatim text.
+
+    Returns ``(body, stored_chars, total_chars)`` where ``body`` is the raw
+    sliceable verbatim payload with any trailing
+    ``\\n[truncated: <N> chars total]`` storage-cap marker removed.
+    """
+    match = _STORED_TRUNCATION_RE.search(content)
+    if match:
+        stored_chars = match.start()
+        orig_chars = int(match.group(1))
+        if orig_chars > stored_chars:
+            return content[:stored_chars], stored_chars, orig_chars
+    length = len(content)
+    return content, length, length
+
+
 def _stored_truncation_note(messages: list[dict[str, Any]]) -> str | None:
     """Return an explicit note when any recalled message was truncated at storage time."""
     notes: list[str] = []
@@ -210,10 +249,8 @@ def _stored_truncation_note(messages: list[dict[str, Any]]) -> str | None:
         content = m.get("content")
         if not isinstance(content, str):
             continue
-        match = _STORED_TRUNCATION_RE.search(content)
-        if match:
-            orig_chars = int(match.group(1))
-            stored_chars = match.start()
+        _body, stored_chars, orig_chars = _split_stored_truncation(content)
+        if stored_chars < orig_chars:
             notes.append(
                 f"Stored verbatim content was truncated to {stored_chars} of "
                 f"{orig_chars} original chars due to storage cap; trailing "
@@ -222,6 +259,150 @@ def _stored_truncation_note(messages: list[dict[str, Any]]) -> str | None:
     if not notes:
         return None
     return " ".join(notes)
+
+
+def _copy_message_dict(m: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of a message dict (also copying tool_calls dicts)."""
+    out = dict(m)
+    tool_calls = out.get("tool_calls")
+    if isinstance(tool_calls, list):
+        out["tool_calls"] = [
+            dict(tc) if isinstance(tc, dict) else tc for tc in tool_calls
+        ]
+    return out
+
+
+def _paginate_recalled_messages(
+    messages: list[dict[str, Any]],
+    *,
+    offset: int,
+    limit: int,
+    target_index: int | None = None,
+) -> tuple[
+    list[dict[str, Any]],
+    int,
+    int,
+    tuple[int, int],
+    bool,
+    int | None,
+    str | None,
+]:
+    """Paginate recalled messages without mutating stored turn-log dicts.
+
+    Returns ``(messages, total_chars, stored_chars, returned_range, truncated,
+    next_offset, note)``.
+    """
+    copied = [_copy_message_dict(m) for m in messages]
+
+    idx: int | None = None
+    if target_index is not None and 0 <= target_index < len(copied):
+        idx = target_index
+    else:
+        best_key: tuple[int, int, int] | None = None
+        for i, m in enumerate(copied):
+            c = m.get("content")
+            if isinstance(c, str):
+                _b, _s, tot = _split_stored_truncation(c)
+                is_tool = 1 if m.get("role") == "tool" else 0
+                key = (tot, is_tool, i)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    idx = i
+
+    if idx is None or not isinstance(copied[idx].get("content"), str):
+        empty_note = (
+            f"offset={offset} is at or beyond stored length (0 chars)."
+            if offset > 0
+            else None
+        )
+        return copied, 0, 0, (0, 0), False, None, empty_note
+
+    raw_content: str = copied[idx]["content"]
+    body, stored_chars, total_chars = _split_stored_truncation(raw_content)
+
+    start = min(offset, stored_chars)
+    end = min(start + limit, stored_chars)
+    sliced = body[start:end]
+
+    has_more_stored = end < stored_chars
+    storage_truncated = stored_chars < total_chars
+    truncated = has_more_stored or storage_truncated
+    next_offset: int | None = end if has_more_stored else None
+    returned_range = (start, end)
+
+    copied[idx]["content"] = sliced
+
+    # Surface storage truncation on any other messages in a turn-level recall.
+    other_truncation_notes: list[str] = []
+    for j, m in enumerate(copied):
+        if j == idx:
+            continue
+        other_content = m.get("content")
+        if isinstance(other_content, str):
+            other_body, other_stored, other_total = _split_stored_truncation(
+                other_content
+            )
+            if other_stored < other_total:
+                m["content"] = other_body
+                truncated = True
+                other_truncation_notes.append(
+                    f"Stored verbatim content was truncated to {other_stored} of "
+                    f"{other_total} original chars due to storage cap; trailing "
+                    "content was not retained."
+                )
+
+    note_parts: list[str] = []
+    out_of_range = (offset >= stored_chars and stored_chars > 0) or (
+        stored_chars == 0 and offset > 0
+    )
+    if out_of_range:
+        note_parts.append(
+            f"offset={offset} is at or beyond stored length ({stored_chars} chars)."
+        )
+        if storage_truncated:
+            note_parts.append(
+                f"Stored verbatim content was truncated to {stored_chars} of "
+                f"{total_chars} original chars due to storage cap; trailing "
+                "content was not retained."
+            )
+    elif storage_truncated:
+        if has_more_stored:
+            note_parts.append(
+                f"Returned chars [{start}:{end}) of {total_chars} "
+                f"({stored_chars} stored); call recall with offset={next_offset} "
+                "to continue."
+            )
+        elif start > 0:
+            note_parts.append(
+                f"Returned final stored chars [{start}:{end}) of {total_chars}."
+            )
+        note_parts.append(
+            f"Stored verbatim content was truncated to {stored_chars} of "
+            f"{total_chars} original chars due to storage cap; trailing "
+            "content was not retained."
+        )
+    elif has_more_stored:
+        note_parts.append(
+            f"Returned chars [{start}:{end}) of {total_chars}; "
+            f"call recall with offset={next_offset} to continue."
+        )
+    elif start > 0:
+        note_parts.append(
+            f"Returned final chars [{start}:{end}) of {total_chars}."
+        )
+
+    note_parts.extend(other_truncation_notes)
+    note = " ".join(note_parts) if note_parts else None
+
+    return (
+        copied,
+        total_chars,
+        stored_chars,
+        returned_range,
+        truncated,
+        next_offset,
+        note,
+    )
 
 
 def is_cognitive_tool(name: str) -> bool:
@@ -392,6 +573,9 @@ class CognitiveHandler:
                 note=f"no messages recorded for turn {target_turn}",
             )
 
+        default_limit = max(4_000, int(self.total_token_window))
+        page_limit = req.limit if req.limit is not None else default_limit
+
         if call_index is not None:
             # Sub-turn ref t<N>#c<M>: extract the M-th (1-indexed) tool result
             # (and its matching tool_call metadata if present).
@@ -420,19 +604,56 @@ class CognitiveHandler:
                             sub_out.append({**m, "tool_calls": matching})
                             break
             sub_out.append(selected_tool_msg)
+            (
+                paged_sub,
+                total_chars,
+                stored_chars,
+                returned_range,
+                truncated,
+                next_offset,
+                note,
+            ) = _paginate_recalled_messages(
+                sub_out,
+                offset=req.offset,
+                limit=page_limit,
+                target_index=len(sub_out) - 1,
+            )
             return RecallResult(
                 turn=target_turn,
                 found=True,
-                messages=sub_out,
-                note=_stored_truncation_note(sub_out),
+                messages=paged_sub,
+                note=note,
+                total_chars=total_chars,
+                stored_chars=stored_chars,
+                returned_range=returned_range,
+                truncated=truncated,
+                next_offset=next_offset,
             )
 
         filtered = self._filter_messages(messages, req.include)
+        (
+            paged_filtered,
+            total_chars,
+            stored_chars,
+            returned_range,
+            truncated,
+            next_offset,
+            note,
+        ) = _paginate_recalled_messages(
+            filtered,
+            offset=req.offset,
+            limit=page_limit,
+        )
         return RecallResult(
             turn=target_turn,
             found=True,
-            messages=filtered,
-            note=_stored_truncation_note(filtered),
+            messages=paged_filtered,
+            note=note,
+            total_chars=total_chars,
+            stored_chars=stored_chars,
+            returned_range=returned_range,
+            truncated=truncated,
+            next_offset=next_offset,
         )
 
     def _recall_from_trace(self, turn: int) -> list[dict[str, Any]]:

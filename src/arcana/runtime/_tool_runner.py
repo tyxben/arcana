@@ -52,6 +52,10 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
     or backslashes expand under ``json.dumps``), this helper binary-searches
     message content lengths against the actual serialized JSON length so the
     returned tool message is always valid JSON within ``max_chars``.
+
+    When the payload comes from chunked ``handle_recall()``, ``returned_range``,
+    ``next_offset``, and ``note`` are updated to match the trimmed prefix so a
+    subsequent ``recall(offset=next_offset)`` resumes without skipping bytes.
     """
     if len(raw_output) <= max_chars:
         return raw_output
@@ -66,8 +70,59 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
     payload["truncated"] = True
     msgs = payload["messages"]
 
+    raw_range = payload.get("returned_range")
+    stored_val = payload.get("stored_chars")
+    total_val = payload.get("total_chars")
+    stored_chars: int | None = (
+        stored_val
+        if isinstance(stored_val, int) and not isinstance(stored_val, bool)
+        else None
+    )
+    total_chars: int | None = (
+        total_val
+        if isinstance(total_val, int) and not isinstance(total_val, bool)
+        else None
+    )
+    chunk_range: tuple[int, int] | None = None
+    if (
+        isinstance(raw_range, list)
+        and len(raw_range) == 2
+        and isinstance(raw_range[0], int)
+        and not isinstance(raw_range[0], bool)
+        and isinstance(raw_range[1], int)
+        and not isinstance(raw_range[1], bool)
+    ):
+        chunk_range = (raw_range[0], raw_range[1])
+
     def _serialized_len() -> int:
         return len(json.dumps(payload, ensure_ascii=False))
+
+    def _apply_slice(
+        idx: int,
+        orig_text: str,
+        prefix_len: int,
+        suffix_text: str,
+        *,
+        sync_chunk: bool,
+        start_off: int,
+        eff_stored: int,
+        rep_total: int,
+        stor_note: str,
+        prev_note: Any,
+    ) -> None:
+        msgs[idx]["content"] = orig_text[:prefix_len] + suffix_text
+        if sync_chunk:
+            new_end = start_off + prefix_len
+            payload["returned_range"] = [start_off, new_end]
+            if new_end < eff_stored:
+                payload["next_offset"] = new_end
+                payload["note"] = (
+                    f"Returned chars [{start_off}:{new_end}) of {rep_total}; "
+                    f"call recall with offset={new_end} to continue.{stor_note}"
+                )
+            else:
+                payload["next_offset"] = None
+                payload["note"] = prev_note
 
     while _serialized_len() > max_chars:
         best_idx = -1
@@ -81,10 +136,50 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
         if best_idx < 0 or best_len == 0:
             break
 
-        orig = msgs[best_idx]["content"]
-        suffix = f"\n[truncated: {len(orig)} chars total]"
-        msgs[best_idx]["content"] = suffix
+        orig: str = msgs[best_idx]["content"]
+        reported_total = (
+            total_chars
+            if total_chars is not None and total_chars > len(orig)
+            else len(orig)
+        )
+        suffix = f"\n[truncated: {reported_total} chars total]"
+        matches_chunk_slice = (
+            chunk_range is not None and (chunk_range[1] - chunk_range[0]) == len(orig)
+        )
+        start_offset = chunk_range[0] if chunk_range is not None else 0
+        orig_note = payload.get("note")
+        effective_stored = (
+            stored_chars if stored_chars is not None else reported_total
+        )
+        storage_note = (
+            f" Stored verbatim content was truncated to {stored_chars} of "
+            f"{total_chars} original chars due to storage cap; trailing "
+            "content was not retained."
+            if stored_chars is not None
+            and total_chars is not None
+            and stored_chars < total_chars
+            else ""
+        )
+
+        _apply_slice(
+            best_idx,
+            orig,
+            0,
+            suffix,
+            sync_chunk=matches_chunk_slice,
+            start_off=start_offset,
+            eff_stored=effective_stored,
+            rep_total=reported_total,
+            stor_note=storage_note,
+            prev_note=orig_note,
+        )
         if _serialized_len() > max_chars:
+            if matches_chunk_slice:
+                payload["returned_range"] = [start_offset, start_offset]
+                if start_offset < effective_stored:
+                    payload["next_offset"] = start_offset
+                payload["note"] = orig_note
+                chunk_range = None
             msgs[best_idx]["content"] = "[truncated]"
             if len(msgs[best_idx]["content"]) >= best_len:
                 break
@@ -94,13 +189,35 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
         best_prefix = 0
         while lo <= hi:
             mid = (lo + hi) // 2
-            msgs[best_idx]["content"] = orig[:mid] + suffix
+            _apply_slice(
+                best_idx,
+                orig,
+                mid,
+                suffix,
+                sync_chunk=matches_chunk_slice,
+                start_off=start_offset,
+                eff_stored=effective_stored,
+                rep_total=reported_total,
+                stor_note=storage_note,
+                prev_note=orig_note,
+            )
             if _serialized_len() <= max_chars:
                 best_prefix = mid
                 lo = mid + 1
             else:
                 hi = mid - 1
-        msgs[best_idx]["content"] = orig[:best_prefix] + suffix
+        _apply_slice(
+            best_idx,
+            orig,
+            best_prefix,
+            suffix,
+            sync_chunk=matches_chunk_slice,
+            start_off=start_offset,
+            eff_stored=effective_stored,
+            rep_total=reported_total,
+            stor_note=storage_note,
+            prev_note=orig_note,
+        )
         break
 
     result = json.dumps(payload, ensure_ascii=False)
@@ -549,7 +666,7 @@ def add_tool_messages(
             and raw_output
             and len(raw_output) > spill_chars
         ):
-            verbatim_max_chars = max(max_chars - 2048, 4096)
+            verbatim_max_chars = max(max_chars - 2048, 200_000)
             if len(raw_output) > verbatim_max_chars:
                 verbatim = (
                     raw_output[:verbatim_max_chars]
