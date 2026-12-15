@@ -34,6 +34,8 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import logging
+import re
+import threading
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
@@ -235,8 +237,11 @@ class Runtime:
         # Setup skill registry (optional, default off)
         self._skill_registry = self._setup_skills(self._config.skill_paths)
 
-        # Cumulative budget tracking across runs (lock protects concurrent run() calls)
+        # Cumulative budget tracking across runs, chats, streams, and resumes.
+        # ``_totals_sync_lock`` (threading.Lock) guards both async callers and
+        # synchronous ``reset_budget()`` / property reads without race windows.
         self._totals_lock = asyncio.Lock()
+        self._totals_sync_lock = threading.Lock()
         self._total_tokens_used: int = 0
         self._total_cost_usd: float = 0.0
 
@@ -442,14 +447,10 @@ class Runtime:
             # Always accumulate whatever budget was used, even on cancellation.
             # Session's budget tracker has the authoritative partial usage.
             if result is not None:
-                async with self._totals_lock:
-                    self._total_tokens_used += result.tokens_used
-                    self._total_cost_usd += result.cost_usd
+                self._record_usage(result.tokens_used, result.cost_usd)
             elif session.state is not None:
                 # Cancelled before RunResult was built -- pull from AgentState
-                async with self._totals_lock:
-                    self._total_tokens_used += session.state.tokens_used
-                    self._total_cost_usd += session.state.cost_usd
+                self._record_usage(session.state.tokens_used, session.state.cost_usd)
 
         # Memory: store result facts
         if self._memory_store and result.success:
@@ -665,9 +666,7 @@ class Runtime:
         finally:
             state = getattr(agent, "_state", None)
             if state is not None:
-                async with self._totals_lock:
-                    self._total_tokens_used += state.tokens_used
-                    self._total_cost_usd += state.cost_usd
+                self._record_usage(state.tokens_used, state.cost_usd)
 
     @staticmethod
     async def _validate_stream_structured_output(
@@ -1204,22 +1203,48 @@ class Runtime:
             _confirmation_callback=confirmation_callback,
         )
 
+    def _get_totals_sync_lock(self) -> threading.Lock:
+        """Return the thread lock for cumulative totals (lazy-safe for __new__ doubles)."""
+        lock = getattr(self, "_totals_sync_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._totals_sync_lock = lock
+        return lock
+
+    def _record_usage(self, tokens: int, cost_usd: float) -> None:
+        """Thread-safely roll up token and USD usage into cumulative Runtime totals."""
+        safe_tokens = (
+            tokens if isinstance(tokens, int) and not isinstance(tokens, bool) else 0
+        )
+        safe_cost = (
+            float(cost_usd)
+            if isinstance(cost_usd, (int, float)) and not isinstance(cost_usd, bool)
+            else 0.0
+        )
+        if safe_tokens == 0 and safe_cost == 0.0:
+            return
+        with self._get_totals_sync_lock():
+            self._total_tokens_used += safe_tokens
+            self._total_cost_usd += safe_cost
+
     def reset_budget(self) -> None:
-        """Reset cumulative runtime spend counters to zero.
+        """Reset cumulative runtime spend reporting counters to zero.
 
-        Resets cumulative cost and token usage so ``budget_used_usd``,
-        ``tokens_used``, ``budget_remaining_usd``, and ``tokens_remaining``
-        start fresh against the configured :class:`Budget` policy. Designed
-        for long-running daemons performing periodic (e.g. midnight daily)
-        budget rollover without recreating the ``Runtime``.
+        Resets the Runtime's cumulative reporting counters (``budget_used_usd``,
+        ``tokens_used``, ``budget_remaining_usd``, ``tokens_remaining``) under a
+        thread lock. Note: these counters are reporting-only (each new ``run()``
+        creates a fresh per-run :class:`BudgetTracker` from the Runtime's
+        :class:`Budget` policy), and resetting them does not reset already-open
+        :class:`ChatSession` or :class:`BudgetScope` instances.
 
-        Synchronous by design so sync helpers can call ``rt.reset_budget()``
-        directly without ``await``.
+        Synchronous and thread-safe by design so sync helpers or background
+        schedulers can call ``rt.reset_budget()`` directly without ``await``.
         """
-        self._total_cost_usd = 0.0
-        self._total_tokens_used = 0
+        with self._get_totals_sync_lock():
+            self._total_cost_usd = 0.0
+            self._total_tokens_used = 0
 
-    def register_tool(self, tool: Any) -> str:
+    def register_tool(self, tool: Any, *, replace: bool = False) -> str:
         """Register a tool on this live Runtime and return its canonical name.
 
         Lazily initializes the runtime's ``ToolRegistry`` and ``ToolGateway``
@@ -1232,9 +1257,26 @@ class Runtime:
                ``.execute``), e.g. ``MCPToolProvider`` or a custom provider.
             2. An :class:`arcana.Tool` wrapper instance.
             3. An ``@arcana.tool``-decorated function or plain Python callable.
+               Note: plain callables default to ``SideEffect.READ`` with
+               ``requires_confirmation=False``; decorate write/destructive
+               functions with ``@arcana.tool(side_effect=..., requires_confirmation=True)``.
+
+        Args:
+            tool: The tool provider, wrapper, decorated function, or callable.
+            replace: If ``False`` (default), raises ``ValueError`` when a tool
+                with the same name is already registered so existing confirmation
+                gates or side-effect declarations cannot be silently downgraded.
+                Pass ``replace=True`` to intentionally overwrite an existing tool.
 
         Returns:
             The canonical registered tool name (``str``).
+
+        Raises:
+            TypeError: If ``tool`` is not a supported tool type.
+            ValueError: If the tool name is invalid (e.g. ``<lambda>`` or
+                provider-incompatible characters), collides with a built-in
+                reserved tool name (``ask_user``, ``recall``, ``pin``, ``unpin``),
+                or already exists when ``replace=False``.
         """
         provider = self._coerce_tool_provider(tool, allow_plain_callable=True)
         if provider is None:
@@ -1242,6 +1284,24 @@ class Runtime:
                 f"Unsupported tool object of type {type(tool).__name__!r}. "
                 "Expected a ToolProvider, arcana.Tool, @arcana.tool function, "
                 "or callable."
+            )
+
+        name = str(provider.spec.name)
+        if (
+            not name
+            or len(name) > 64
+            or name.startswith(".")
+            or name.endswith(".")
+            or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", name)
+        ):
+            raise ValueError(
+                f"Invalid tool name {name!r}. Tool names must be 1-64 characters "
+                "matching [a-zA-Z0-9_.-] (pass a named function or @arcana.tool(name=...) "
+                "instead of a lambda)."
+            )
+        if name in {"ask_user", "recall", "pin", "unpin"}:
+            raise ValueError(
+                f"Tool name {name!r} is reserved for Arcana built-in tools."
             )
 
         if self._tool_gateway is None:
@@ -1260,10 +1320,33 @@ class Runtime:
         elif self._tool_registry is None:
             self._tool_registry = self._tool_gateway.registry
 
+        existing = self._tool_gateway.registry.get(name)
+        if existing is not None:
+            if not replace:
+                raise ValueError(
+                    f"Tool {name!r} is already registered. "
+                    "Pass replace=True to overwrite it."
+                )
+            old_spec = existing.spec
+            new_spec = provider.spec
+            if (old_spec.requires_confirmation and not new_spec.requires_confirmation) or (
+                old_spec.side_effect != new_spec.side_effect
+                and str(new_spec.side_effect).lower().endswith("read")
+            ):
+                logger.warning(
+                    "Replacing tool '%s' lowers safety declaration "
+                    "(side_effect=%s -> %s, requires_confirmation=%s -> %s).",
+                    name,
+                    old_spec.side_effect,
+                    new_spec.side_effect,
+                    old_spec.requires_confirmation,
+                    new_spec.requires_confirmation,
+                )
+
         self._tool_gateway.registry.register(provider)
         if self._tool_registry is not self._tool_gateway.registry:
             self._tool_registry.register(provider)
-        return str(provider.spec.name)
+        return name
 
     # ------------------------------------------------------------------
     # Properties
@@ -1274,24 +1357,30 @@ class Runtime:
         """Remaining USD budget, or None if no budget limit is set."""
         if self._budget_policy.max_cost_usd is None:
             return None
-        return max(0.0, self._budget_policy.max_cost_usd - self._total_cost_usd)
+        with self._get_totals_sync_lock():
+            used = self._total_cost_usd
+        return max(0.0, self._budget_policy.max_cost_usd - used)
 
     @property
     def budget_used_usd(self) -> float:
-        """Total USD spent across all runs."""
-        return self._total_cost_usd
+        """Total USD spent across all runs, chats, streams, and resumes."""
+        with self._get_totals_sync_lock():
+            return self._total_cost_usd
 
     @property
     def tokens_remaining(self) -> int | None:
         """Remaining token budget, or None if no token limit is set."""
         if self._budget_policy.max_tokens is None:
             return None
-        return max(0, self._budget_policy.max_tokens - self._total_tokens_used)
+        with self._get_totals_sync_lock():
+            used = self._total_tokens_used
+        return max(0, self._budget_policy.max_tokens - used)
 
     @property
     def tokens_used(self) -> int:
-        """Total tokens used across all runs."""
-        return self._total_tokens_used
+        """Total tokens used across all runs, chats, streams, and resumes."""
+        with self._get_totals_sync_lock():
+            return self._total_tokens_used
 
     @property
     def providers(self) -> list[str]:

@@ -6,10 +6,12 @@ All notable changes to Arcana will be documented in this file.
 
 ## [1.5.0] - 2026-12-15
 
-> **Evidence-driven minor release** — addresses the four contract-level and
+> **Evidence-driven minor release** — addresses the contract-level and
 > production-runtime gaps surfaced by external PyPI dogfooding (`v1.4.1`) and
-> production deployments (`roboot` / `messageinfra`). All public additions are
-> strictly backward-compatible SemVer minor changes.
+> production deployments (`roboot` / `messageinfra`). All public API additions
+> are SemVer-minor backward-compatible; runtime cost accounting, pre-flight
+> budget enforcement, and several defaults changed (see **Behavior Changes &
+> Migration Notes** below).
 
 ### Added
 
@@ -18,34 +20,44 @@ All notable changes to Arcana will be documented in this file.
   - Extended `ModelCapabilities` with optional per-1M USD rate fields
     (`input_cost_per_1m`, `output_cost_per_1m`, `cache_read_cost_per_1m`,
     `cache_write_cost_per_1m`) and populated reference rates for major model
-    families (Claude, GPT, o-series, DeepSeek, Gemini, Kimi, MiniMax).
+    families (Claude 3/4/4.5, GPT-4o/4.1/5 incl. `-mini`/`-nano`/`-pro`,
+    o1/o3/o4 incl. `-pro`, DeepSeek, Gemini 2.0/2.5/3, Kimi, MiniMax).
   - Added `estimate_usage_cost()`, `estimate_preflight_cost()`, and
     `TokenUsage.cost_for_model()` / `TokenUsage.cost_breakdown()`, billing
     Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens` and
     OpenAI `cached_tokens` at their discounted/cache rates instead of full
-    uncached input price.
-  - Added `BudgetTracker.has_estimated_fallback_cost` to flag when an unknown
-    model fell back to generic pricing, and `BudgetTracker.check_preflight()`
-    (recursively checked across hierarchical parent budgets).
+    uncached input price. Unpriced models log a one-time warning and set
+    `BudgetTracker.has_estimated_fallback_cost`.
+  - Added `BudgetTracker.check_preflight()` (recursively checked across
+    hierarchical parent budgets).
 - **Pre-flight budget & hard context window enforcement** (`arcana.runtime.conversation`,
   `arcana.runtime._direct_answer`, `arcana.context.compression`,
   `arcana.context.builder`):
   - Main turns, direct answers, and LLM compression calls now perform
-    pre-flight budget checks before invoking the provider (integrating cleanly
-    with `on_budget_exceeded="pause"` and falling back to zero-token keyword
-    compression when remaining budget cannot afford summarization) and clamp
-    per-call `max_tokens` when remaining token headroom is tight.
+    pre-flight budget checks (reserving minimum output headroom, counting
+    `tool_calls.arguments` and per-message framing, and self-calibrating
+    against observed provider `prompt_tokens`) before invoking the provider,
+    clamping per-call `max_tokens` against context window, token budget, and
+    USD cost budget.
+  - Failed/empty LLM compression responses now charge their actual spent tokens
+    and USD cost unconditionally before falling back to zero-token keyword
+    compression.
   - Added `enforce_hard_window_ceiling()` so post-compression working sets
-    respect `max_context_tokens` without breaking atomic `tool_use`/`tool_result`
-    pairs or dropping pinned system messages.
-- **MCP production hardening** (`arcana.mcp.client`, `arcana.mcp.setup`):
-  - Wrapped `MCPConnection.connect()` and `MCPClient.connect()` (including
-    `list_tools()`) in `BaseException` cleanup so handshake failures, timeouts,
-    or `asyncio.CancelledError` always close the spawned transport/subprocess
-    without leaking orphan processes; replaced hardcoded `clientInfo.version`
-    `"0.1.0"` with dynamic package version lookup.
+    respect `max_context_tokens` (and `history_budget`, never widening past
+    remaining window) without breaking atomic `tool_use`/`tool_result` pairs or
+    dropping pinned system messages.
+- **MCP production hardening** (`arcana.contracts.mcp`, `arcana.mcp.client`,
+  `arcana.mcp.setup`, `arcana.mcp.transport.stdio`):
+  - Added `alias="inputSchema"` (`populate_by_name=True`) on `MCPToolSpec` so
+    real MCP servers' camelCase `tools/list` parameter schemas are preserved.
+  - Wrapped `MCPConnection.connect()`, `MCPClient.connect()` (including
+    `list_tools()`), `setup_mcp_tools(..., continue_on_error=False)` multi-server
+    rollback, and `StdioTransport.close()` in `BaseException` cleanup so
+    failures, timeouts, or cancellation never leak orphan subprocesses; replaced
+    hardcoded `clientInfo.version` `"0.1.0"` with dynamic package version lookup.
   - Added `setup_mcp_tools(..., continue_on_error: bool = False, read_only_tools: dict[str, set[str]] | None = None)`
-    for per-server graceful degradation and explicit operator read-only
+    for per-server graceful degradation, per-tool malformed-schema isolation,
+    safe `tools/list_changed` refresh handling, and explicit operator read-only
     allowlists (which never override `destructiveHint=True` or
     `readOnlyHint=False`).
 - **Chunked / offset `recall(ref, offset, limit)` & decoupled verbatim storage**
@@ -53,7 +65,9 @@ All notable changes to Arcana will be documented in this file.
   `arcana.runtime._tool_runner`):
   - Added `offset` / `limit` to `RecallRequest` and `total_chars`,
     `stored_chars`, `returned_range`, `truncated`, `next_offset` to
-    `RecallResult`, with schema guidance for paging through large tool outputs.
+    `RecallResult`, with schema guidance, sibling-output ref compaction in
+    turn-level recalls, and strict forward-progress pagination guarantees
+    (`next_offset is None or next_offset > offset`).
   - Decoupled spill verbatim storage cap (`max(max_chars - 2048, 200_000)`)
     from small `max_context_tokens` windows so large source files remain fully
     recoverable page-by-page even inside a 12k context window.
@@ -61,14 +75,41 @@ All notable changes to Arcana will be documented in this file.
   (`arcana.runtime_core`, `arcana._orchestration`, `arcana._chat_session`,
   `arcana.tool_gateway.gateway`, `docs/guide/stability.md`):
   - Added `Runtime.resume(..., response_format=..., on_parse_error=...)` to
-    re-bind Pydantic structured output validation across process restarts.
+    re-bind Pydantic structured output validation across process restarts
+    (failing fast with `ValueError` if a conflicting schema is passed).
   - Added `ChatSession.send(..., response_format=..., on_parse_error=...)` and
     additive `ChatResponse` fields (`run_id`, `parsed`, `stop_reason`,
-    `rejected_tools`), with consistent `CONFIRMATION_REJECTED` error codes in
-    `ToolGateway` and trace metadata.
-  - Added synchronous `Runtime.reset_budget()`, read-only `Runtime.tool_names`,
-    and dynamic `Runtime.register_tool(...)` for long-running daemons and hot
-    tool registration.
+    `rejected_tools`), rolled `ChatSession.send()` / `stream()` usage up into
+    `Runtime.tokens_used` / `Runtime.budget_used_usd`, and standardized
+    `CONFIRMATION_REJECTED` error codes in `ToolGateway` and trace metadata.
+  - Added synchronous thread-safe `Runtime.reset_budget()` (reporting counters),
+    read-only `Runtime.tool_names`, and dynamic `Runtime.register_tool(..., replace: bool = False)`
+    with tool-name/reserved-name validation and overwrite protection.
+
+### Changed & Migration Notes
+
+- **Real model pricing increases recorded `cost_usd` on frontier models**:
+  `v1.4.x` billed all models at the flat `$0.15/M` input / `$0.60/M` output
+  fallback. In `v1.5.0`, recorded costs reflect real model rates (e.g. ~20×
+  higher for `claude-sonnet-4`, ~100× for `claude-opus-4`, ~16× for `gpt-4o`,
+  with cache-read discounts applied). Review tight `Budget(max_cost_usd=...)`
+  limits and downstream billing alerts before upgrading.
+- **Pre-flight enforcement & output clamping**: Requests whose estimated input
+  plus minimum 256-token output headroom exceed remaining token or USD budget
+  now fail fast (or pause under `on_budget_exceeded="pause"`) before hitting
+  the provider, and per-call `max_tokens` is clamped to remaining window,
+  token, and USD headroom.
+- **`minimax-m2*` capability defaults**: Added explicit `minimax-m2` capability
+  entry (`is_reasoning=True`, `default_max_tokens=16384`, `default_timeout_ms=120000`,
+  `supports_json_schema=False`).
+- **Guardrail approval rejection error code**: Tool calls rejected by a
+  guardrail approval handler now report error code `CONFIRMATION_REJECTED`
+  (previously `GUARDRAIL_APPROVAL_REJECTED`), matching spec confirmation and
+  `PermissionAction.ASK` denials.
+- **Spill verbatim storage floor**: When `tool_result_spill_chars` is enabled,
+  off-window verbatim retention uses `max(max_chars - 2048, 200_000)` chars,
+  which increases checkpoint payload size proportionally to large spilled tool
+  outputs.
 
 ## [1.4.2] - 2026-12-14
 

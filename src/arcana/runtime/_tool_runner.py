@@ -124,28 +124,42 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
                 payload["next_offset"] = None
                 payload["note"] = prev_note
 
-    while _serialized_len() > max_chars:
-        best_idx = -1
-        best_len = 0
+    # Identify the paginated target message index (if chunk_range is present)
+    # so sibling messages are compacted FIRST and the paginated target ALWAYS
+    # makes strictly forward progress (never producing next_offset == offset).
+    chunk_idx: int | None = None
+    if chunk_range is not None:
+        expected_chunk_len = chunk_range[1] - chunk_range[0]
+        best_chunk_key: tuple[int, int] | None = None
         for idx, m in enumerate(msgs):
-            if isinstance(m, dict) and isinstance(m.get("content"), str):
-                clen = len(m["content"])
-                if clen > best_len:
-                    best_len = clen
-                    best_idx = idx
-        if best_idx < 0 or best_len == 0:
-            break
+            if (
+                isinstance(m, dict)
+                and isinstance(m.get("content"), str)
+                and len(m["content"]) == expected_chunk_len
+            ):
+                is_tool = 1 if m.get("role") == "tool" else 0
+                cand_key = (is_tool, idx)
+                if best_chunk_key is None or cand_key > best_chunk_key:
+                    best_chunk_key = cand_key
+                    chunk_idx = idx
 
-        orig: str = msgs[best_idx]["content"]
+    def _fit_single_message_binary(
+        idx: int,
+        orig: str,
+        *,
+        sync_chunk: bool,
+        min_prefix: int,
+    ) -> int | None:
+        """Binary-search largest prefix in ``[min_prefix, len(orig)]`` that fits ``max_chars``.
+
+        Returns the chosen prefix length, or ``None`` if even ``min_prefix`` cannot fit.
+        """
         reported_total = (
             total_chars
-            if total_chars is not None and total_chars > len(orig)
+            if sync_chunk and total_chars is not None and total_chars > len(orig)
             else len(orig)
         )
         suffix = f"\n[truncated: {reported_total} chars total]"
-        matches_chunk_slice = (
-            chunk_range is not None and (chunk_range[1] - chunk_range[0]) == len(orig)
-        )
         start_offset = chunk_range[0] if chunk_range is not None else 0
         orig_note = payload.get("note")
         effective_stored = (
@@ -161,12 +175,13 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
             else ""
         )
 
+        # Verify lower bound fits before binary search
         _apply_slice(
-            best_idx,
+            idx,
             orig,
-            0,
+            min_prefix,
             suffix,
-            sync_chunk=matches_chunk_slice,
+            sync_chunk=sync_chunk,
             start_off=start_offset,
             eff_stored=effective_stored,
             rep_total=reported_total,
@@ -174,27 +189,22 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
             prev_note=orig_note,
         )
         if _serialized_len() > max_chars:
-            if matches_chunk_slice:
-                payload["returned_range"] = [start_offset, start_offset]
-                if start_offset < effective_stored:
-                    payload["next_offset"] = start_offset
+            # Restore original before returning failure so caller can decide
+            msgs[idx]["content"] = orig
+            if sync_chunk:
                 payload["note"] = orig_note
-                chunk_range = None
-            msgs[best_idx]["content"] = "[truncated]"
-            if len(msgs[best_idx]["content"]) >= best_len:
-                break
-            continue
+            return None
 
-        lo, hi = 0, len(orig)
-        best_prefix = 0
+        lo, hi = min_prefix, len(orig)
+        best_prefix = min_prefix
         while lo <= hi:
             mid = (lo + hi) // 2
             _apply_slice(
-                best_idx,
+                idx,
                 orig,
                 mid,
                 suffix,
-                sync_chunk=matches_chunk_slice,
+                sync_chunk=sync_chunk,
                 start_off=start_offset,
                 eff_stored=effective_stored,
                 rep_total=reported_total,
@@ -207,18 +217,101 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
             else:
                 hi = mid - 1
         _apply_slice(
-            best_idx,
+            idx,
             orig,
             best_prefix,
             suffix,
-            sync_chunk=matches_chunk_slice,
+            sync_chunk=sync_chunk,
             start_off=start_offset,
             eff_stored=effective_stored,
             rep_total=reported_total,
             stor_note=storage_note,
             prev_note=orig_note,
         )
-        break
+        return best_prefix
+
+    # Phase 1: Compact non-target messages FIRST so sibling payloads cannot
+    # starve the paginated target chunk into zero-progress stalls.
+    while _serialized_len() > max_chars:
+        best_idx = -1
+        best_len = 0
+        for idx, m in enumerate(msgs):
+            if idx == chunk_idx:
+                continue
+            if isinstance(m, dict) and isinstance(m.get("content"), str):
+                clen = len(m["content"])
+                if clen > best_len and m["content"] != "[truncated]":
+                    best_len = clen
+                    best_idx = idx
+        if best_idx < 0 or best_len == 0:
+            break
+
+        orig_sibling: str = msgs[best_idx]["content"]
+        fitted = _fit_single_message_binary(
+            best_idx,
+            orig_sibling,
+            sync_chunk=False,
+            min_prefix=0,
+        )
+        if fitted is not None:
+            break
+        msgs[best_idx]["content"] = "[truncated]"
+        if len(msgs[best_idx]["content"]) >= best_len:
+            break
+
+    # Phase 2: If still over max_chars and we have a paginated target chunk,
+    # shrink the target chunk while guaranteeing strictly forward progress
+    # (prefix >= 1 whenever orig is non-empty).
+    if _serialized_len() > max_chars and chunk_idx is not None and chunk_range is not None:
+        start_offset = chunk_range[0]
+        orig_chunk: str = msgs[chunk_idx]["content"]
+        min_needed = 1 if len(orig_chunk) > 0 else 0
+        fitted = _fit_single_message_binary(
+            chunk_idx,
+            orig_chunk,
+            sync_chunk=True,
+            min_prefix=min_needed,
+        )
+        if fitted is None and len(msgs) > 1:
+            # Sibling stubs themselves crowded out even 1 char of the target chunk;
+            # retain ONLY the target chunk and mention omitted siblings in note.
+            turn_val = payload.get("turn")
+            omitted_count = len(msgs) - 1
+            target_msg = msgs[chunk_idx]
+            payload["messages"] = [target_msg]
+            msgs = payload["messages"]
+            chunk_idx = 0
+            sibling_hint = (
+                f" Omitted {omitted_count} other message(s) from turn {turn_val} to fit "
+                f"context limit ({max_chars} chars); use recall(ref='t{turn_val}#cM') "
+                "for individual tool outputs."
+                if isinstance(turn_val, int)
+                else f" Omitted {omitted_count} other message(s) to fit context limit."
+            )
+            prev_n = payload.get("note")
+            payload["note"] = f"{prev_n}{sibling_hint}" if prev_n else sibling_hint.strip()
+            fitted = _fit_single_message_binary(
+                0,
+                orig_chunk,
+                sync_chunk=True,
+                min_prefix=min_needed,
+            )
+        if fitted is None:
+            # Pathologically tiny max_chars: NEVER emit next_offset == start_offset
+            # (which would cause an infinite pagination loop).
+            payload["returned_range"] = [start_offset, start_offset]
+            payload["next_offset"] = None
+            payload["note"] = (
+                f"Recalled chunk at offset={start_offset} could not fit within "
+                f"max_chars={max_chars}; pagination stopped to avoid a zero-progress loop."
+            )
+            msgs[chunk_idx]["content"] = "[truncated]"
+
+    # Safety invariant: never return next_offset <= start_offset when paginated.
+    if chunk_range is not None:
+        nxt = payload.get("next_offset")
+        if isinstance(nxt, int) and not isinstance(nxt, bool) and nxt <= chunk_range[0]:
+            payload["next_offset"] = None
 
     result = json.dumps(payload, ensure_ascii=False)
     if len(result) <= max_chars:
@@ -229,6 +322,7 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
         "found": payload.get("found", True),
         "truncated": True,
         "messages": [],
+        "next_offset": None,
         "note": (
             f"Recalled payload ({len(raw_output)} chars) exceeded context limit "
             f"({max_chars} chars)."

@@ -278,6 +278,7 @@ def _paginate_recalled_messages(
     offset: int,
     limit: int,
     target_index: int | None = None,
+    turn: int | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     int,
@@ -332,8 +333,21 @@ def _paginate_recalled_messages(
 
     copied[idx]["content"] = sliced
 
-    # Surface storage truncation on any other messages in a turn-level recall.
+    # Map tool messages to their 1-indexed sub-turn ref (t<N>#c<M>) so compacted
+    # sibling messages in turn-level recall always give an addressable pointer.
+    tool_ref_by_index: dict[int, str] = {}
+    if turn is not None:
+        tool_ordinal = 0
+        for j, m in enumerate(copied):
+            if m.get("role") == "tool":
+                tool_ordinal += 1
+                tool_ref_by_index[j] = f"t{turn}#c{tool_ordinal}"
+
+    # Surface storage truncation on any other messages in a turn-level recall
+    # and enforce ``limit`` across sibling messages so multi-result turns cannot
+    # repeat megabytes of unpaginated sibling payloads on every page.
     other_truncation_notes: list[str] = []
+    other_bodies: dict[int, tuple[str, int, int]] = {}
     for j, m in enumerate(copied):
         if j == idx:
             continue
@@ -342,6 +356,7 @@ def _paginate_recalled_messages(
             other_body, other_stored, other_total = _split_stored_truncation(
                 other_content
             )
+            other_bodies[j] = (other_body, other_stored, other_total)
             if other_stored < other_total:
                 m["content"] = other_body
                 truncated = True
@@ -351,7 +366,44 @@ def _paginate_recalled_messages(
                     "content was not retained."
                 )
 
+    omitted_sibling_refs: list[str] = []
+    if target_index is None and other_bodies:
+        total_other_chars = sum(len(v[0]) for v in other_bodies.values())
+        sibling_budget = max(512, limit - len(sliced))
+        if total_other_chars > sibling_budget:
+            large_indices = [
+                j for j, (ob, _, _) in other_bodies.items() if len(ob) > 256
+            ]
+            if large_indices:
+                per_msg_preview = max(
+                    80,
+                    min(200, sibling_budget // max(len(large_indices), 1)),
+                )
+                for j in large_indices:
+                    ob, _os, ot = other_bodies[j]
+                    item_ref = tool_ref_by_index.get(j)
+                    omitted_chars = max(0, ot - per_msg_preview)
+                    if item_ref is not None:
+                        copied[j]["content"] = (
+                            f"{ob[:per_msg_preview]}\n"
+                            f"[omitted {omitted_chars} chars of {ot}; "
+                            f"use recall(ref='{item_ref}', offset=0, limit={limit}) to inspect]"
+                        )
+                        omitted_sibling_refs.append(item_ref)
+                    else:
+                        copied[j]["content"] = (
+                            f"{ob[:per_msg_preview]}\n"
+                            f"[omitted {omitted_chars} chars of {ot} to fit recall limit={limit}]"
+                        )
+                    truncated = True
+
     note_parts: list[str] = []
+    if omitted_sibling_refs:
+        note_parts.append(
+            "Other large tool outputs in this turn were summarized to stay within "
+            f"limit={limit}; inspect individually via recall(ref=...): "
+            f"{', '.join(omitted_sibling_refs)}."
+        )
     out_of_range = (offset >= stored_chars and stored_chars > 0) or (
         stored_chars == 0 and offset > 0
     )
@@ -643,6 +695,7 @@ class CognitiveHandler:
             filtered,
             offset=req.offset,
             limit=page_limit,
+            turn=target_turn,
         )
         return RecallResult(
             turn=target_turn,

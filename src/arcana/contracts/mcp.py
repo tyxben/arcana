@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
 class MCPTransportType(str, Enum):
@@ -38,9 +38,14 @@ class MCPServerConfig(BaseModel):
 class MCPToolSpec(BaseModel):
     """MCP tool spec from server's tools/list."""
 
+    model_config = ConfigDict(populate_by_name=True)
+
     name: str
     description: str | None = None
-    input_schema: dict[str, Any] = Field(default_factory=dict)
+    input_schema: dict[str, Any] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("inputSchema", "input_schema"),
+    )
     # Server-asserted behavioral hints (MCP ``annotations`` object:
     # ``readOnlyHint`` / ``destructiveHint`` / ``idempotentHint`` / ...).
     # Kept as a raw passthrough dict, NOT a typed model -- only two keys are

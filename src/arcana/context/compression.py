@@ -817,6 +817,17 @@ def enforce_hard_window_ceiling(
                 target_tokens=max(0, sys_budget - unpinned_tokens),
             )
 
+    final_tokens = sum(m.token_count for m in result)
+    if final_tokens > max_tokens:
+        logger.warning(
+            "Hard window ceiling floor reached: remaining %d tokens exceeds target "
+            "ceiling %d across %d messages (minimum per-message floor / non-shrinkable "
+            "tool_calls preserved).",
+            final_tokens,
+            max_tokens,
+            len(result),
+        )
+
     return result
 
 
@@ -1407,12 +1418,17 @@ async def _compress_with_llm_with_model(
     extra_valid_turns: set[int] | None = None,
     emit_lifecycle: Callable[[str, Any], Awaitable[None]] | None = None,
     budget_tracker: Any = None,
+    on_usage: Callable[[Any, str | None], None] | None = None,
 ) -> tuple[str, Any, list[str], str | None]:
     """Execute an LLM summarization call with optional pre-flight budget gate.
 
     Returns ``(summary_text, usage, invalid_refs, resolved_model_id)``.
     Raises :class:`_CompressionBudgetSkipped` (without invoking the gateway)
     when ``budget_tracker`` cannot afford the summarization request.
+
+    If ``on_usage`` is supplied, it is invoked **immediately** upon receiving
+    a provider response with ``response.usage`` — BEFORE validating summary
+    content — so empty/rejected summaries still charge their actual spend.
     """
     # Collect source turns present in the summarized slice PLUS turns
     # already covered by prior committed CompactionOps.
@@ -1437,39 +1453,91 @@ async def _compress_with_llm_with_model(
     )
 
     if budget_tracker is not None:
-        est_comp_tokens = sum(m.token_count for m in request.messages)
+        from arcana.gateway.base import BudgetExceededError
+        from arcana.utils.models import (
+            DEFAULT_FALLBACK_OUTPUT_COST_PER_1M,
+            get_model_capabilities,
+        )
+
+        est_comp_tokens = sum(m.token_count for m in request.messages) + 4 * len(request.messages)
+        reserved_comp_out = min(config.max_tokens, 256)
         est_comp_cost, _ = estimate_preflight_cost(
             estimated_input_tokens=est_comp_tokens,
-            reserved_output_tokens=0,
+            reserved_output_tokens=reserved_comp_out,
             model_id=config.model_id or None,
         )
-        can_afford_fn = getattr(budget_tracker, "can_afford", None)
+        check_preflight_fn = getattr(budget_tracker, "check_preflight", None)
         affordable = True
-        if callable(can_afford_fn):
-            affordable = bool(
-                can_afford_fn(
-                    estimated_tokens=est_comp_tokens,
-                    estimated_cost=est_comp_cost,
+        if callable(check_preflight_fn):
+            try:
+                check_preflight_fn(
+                    est_comp_tokens,
+                    reserved_output_tokens=reserved_comp_out,
+                    model_id=config.model_id or None,
                 )
-            )
+            except BudgetExceededError:
+                affordable = False
+        else:
+            can_afford_fn = getattr(budget_tracker, "can_afford", None)
+            if callable(can_afford_fn):
+                affordable = bool(
+                    can_afford_fn(
+                        estimated_tokens=est_comp_tokens + reserved_comp_out,
+                        estimated_cost=est_comp_cost,
+                    )
+                )
         if not affordable:
             logger.warning(
                 "Skipping LLM compression: insufficient remaining budget "
-                "(estimated %d tokens / $%.5f for model %s); "
+                "(estimated %d+%d tokens / $%.5f for model %s); "
                 "falling back to zero-token keyword compression.",
                 est_comp_tokens,
+                reserved_comp_out,
                 est_comp_cost,
                 config.model_id or "unknown",
             )
             raise _CompressionBudgetSkipped()
 
-        # Clamp compression output max_tokens to remaining headroom when >= 256
-        # so the summary response itself cannot overshoot the token cap.
-        tokens_remaining = getattr(budget_tracker, "tokens_remaining", None)
-        if isinstance(tokens_remaining, int) and not isinstance(tokens_remaining, bool):
-            output_room = tokens_remaining - est_comp_tokens
-            if output_room >= 256 and config.max_tokens > output_room:
-                config = config.model_copy(update={"max_tokens": output_room})
+        # Clamp compression output max_tokens to remaining token & cost headroom
+        # across the tracker chain so the summary call cannot overshoot caps.
+        cap = config.max_tokens
+        cur_t: Any = budget_tracker
+        seen_t: set[int] = set()
+        token_rooms: list[int] = []
+        cost_rems: list[float] = []
+        while cur_t is not None and id(cur_t) not in seen_t:
+            seen_t.add(id(cur_t))
+            rem = getattr(cur_t, "tokens_remaining", None)
+            if isinstance(rem, int) and not isinstance(rem, bool):
+                token_rooms.append(rem - est_comp_tokens)
+            crem = getattr(cur_t, "cost_remaining", None)
+            if isinstance(crem, (int, float)) and not isinstance(crem, bool):
+                cost_rems.append(float(crem))
+            cur_t = getattr(cur_t, "parent", None)
+        if token_rooms:
+            min_tok_room = min(token_rooms)
+            if min_tok_room > 0:
+                cap = min(cap, min_tok_room)
+        if cost_rems:
+            in_cost, _ = estimate_preflight_cost(
+                estimated_input_tokens=est_comp_tokens,
+                reserved_output_tokens=0,
+                model_id=config.model_id or None,
+            )
+            caps = get_model_capabilities(config.model_id) if config.model_id else None
+            out_rate = (
+                caps.output_cost_per_1m
+                if caps is not None and caps.output_cost_per_1m is not None
+                else DEFAULT_FALLBACK_OUTPUT_COST_PER_1M
+            )
+            if out_rate > 0:
+                cost_for_out = min(cost_rems) - in_cost
+                if cost_for_out > 0:
+                    cost_room = int((cost_for_out * 1_000_000) / out_rate)
+                    if cost_room > 0:
+                        cap = min(cap, cost_room)
+        if 1 <= cap < config.max_tokens:
+            config = config.model_copy(update={"max_tokens": cap})
 
     run_id = trace_ctx.run_id if trace_ctx is not None else ""
     if emit_lifecycle is not None:
@@ -1502,6 +1570,10 @@ async def _compress_with_llm_with_model(
             )
         raise
     resolved_model_id: str | None = response.model or config.model_id or None
+    # Account for actual provider usage BEFORE validating summary text so even
+    # empty / reasoning-exhausted responses are faithfully charged to budget.
+    if response.usage is not None and on_usage is not None:
+        on_usage(response.usage, resolved_model_id)
     if emit_lifecycle is not None:
         await emit_lifecycle(
             "llm_response",
@@ -1822,9 +1894,11 @@ class _CompressionMixin:
         _committed_prune_boundary: int
         _last_compression_usage: Any
         _last_compression_model_id: str | None
+        _pending_compression_usages: list[tuple[Any, str | None]]
         last_decision: ContextDecision | None
 
         async def _emit_lifecycle(self, event: str, payload: Any) -> None: ...
+        def _record_compression_usage(self, usage: Any, model_id: str | None) -> None: ...
 
     def export_compactions(self) -> dict[str, Any]:
         """Serialize committed compaction projections and prune watermark for checkpoints."""
@@ -2066,9 +2140,12 @@ class _CompressionMixin:
                 extra_valid_turns=extra_valid_turns,
                 emit_lifecycle=self._emit_lifecycle,
                 budget_tracker=budget_tracker,
+                on_usage=self._record_compression_usage,
             )
         )
-        self._last_compression_usage = usage
-        self._last_compression_model_id = model_id
+        # Ensure usage/model are still set even if a custom test stub replaced
+        # `_compress_with_llm_with_model` without invoking `on_usage`.
+        if usage is not None and not self._pending_compression_usages:
+            self._record_compression_usage(usage, model_id)
         self._last_invalid_summary_refs = invalid_refs
         return summary_text

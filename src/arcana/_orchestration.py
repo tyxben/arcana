@@ -490,8 +490,16 @@ async def execute_resume(
     saved_response_schema = saved_cfg.get("response_format_schema")
     if not isinstance(saved_response_schema, dict):
         saved_response_schema = None
-    if saved_response_schema is None and response_format is not None:
-        saved_response_schema = response_format.model_json_schema()
+    if response_format is not None:
+        requested_schema = response_format.model_json_schema()
+        if saved_response_schema is None:
+            saved_response_schema = requested_schema
+        elif requested_schema != saved_response_schema:
+            raise ValueError(
+                f"Cannot resume run '{run_id}' with response_format={response_format.__name__}: "
+                "its JSON schema conflicts with the response_format schema saved before pause. "
+                "Pass the original response_format model or omit response_format."
+            )
 
     saved_skills_raw = saved_cfg.get("skills")
     saved_skills = (
@@ -635,9 +643,10 @@ async def execute_resume(
     )
     # Accumulate only the post-resume delta: the paused run already
     # accounted its own usage into the runtime totals.
-    async with runtime._totals_lock:
-        runtime._total_tokens_used += result.tokens_used - saved.tokens_used
-        runtime._total_cost_usd += result.cost_usd - saved.cost_usd
+    runtime._record_usage(
+        result.tokens_used - saved.tokens_used,
+        result.cost_usd - saved.cost_usd,
+    )
 
     await runtime._events.emit(
         "run_end",

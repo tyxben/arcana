@@ -117,7 +117,11 @@ class Message(BaseModel):
         if self._cached_tokens is None:
             from arcana.utils.tokens import _content_text, estimate_tokens
 
-            self._cached_tokens = estimate_tokens(_content_text(self.content))
+            total = estimate_tokens(_content_text(self.content))
+            if self.tool_calls:
+                for tc in self.tool_calls:
+                    total += estimate_tokens(tc.name) + estimate_tokens(tc.arguments) + 4
+            self._cached_tokens = total
         return self._cached_tokens
 
 

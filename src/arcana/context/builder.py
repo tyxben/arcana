@@ -119,11 +119,13 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         self._compactions: list[CompactionOp] = []
         self._committed_prune_boundary: int = 0
 
-        # Usage and model ID from the most recent LLM compression call, pending
-        # accounting by the agent (folded into reported cost + budget). None
-        # when the last build did no LLM compression.
+        # Usage and model ID from LLM compression calls, pending accounting by
+        # the agent (folded into reported cost + budget). Accumulated in a list
+        # via ``_record_compression_usage`` BEFORE summary content validation
+        # so empty/failed LLM summaries still charge their real token spend.
         self._last_compression_usage: Any = None
         self._last_compression_model_id: str | None = None
+        self._pending_compression_usages: list[tuple[Any, str | None]] = []
 
         # Track whether memory has been injected into system prompt
         self._memory_injected: bool = False
@@ -158,22 +160,43 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
     def budget(self) -> TokenBudget:
         return self._budget
 
+    def _record_compression_usage(self, usage: Any, model_id: str | None) -> None:
+        """Record actual usage from an LLM compression call immediately upon response."""
+        self._pending_compression_usages.append((usage, model_id))
+        self._last_compression_usage = usage
+        self._last_compression_model_id = model_id
+
     @property
     def last_compression_model_id(self) -> str | None:
         """Model ID used by the most recent LLM compression call, if any."""
         return self._last_compression_model_id
 
+    def consume_compression_usages(self) -> list[tuple[Any, str | None]]:
+        """Return and clear all pending ``(usage, model_id)`` compression records."""
+        if self._pending_compression_usages:
+            drained = list(self._pending_compression_usages)
+            self._pending_compression_usages.clear()
+            self._last_compression_usage = None
+            return drained
+        if self._last_compression_usage is not None:
+            usage = self._last_compression_usage
+            self._last_compression_usage = None
+            return [(usage, self._last_compression_model_id)]
+        return []
+
     def consume_compression_usage(self) -> Any:
         """Return and clear usage from the last LLM compression call.
 
         ``abuild_conversation_context`` records the token usage of any LLM
-        summarization it performs. The agent calls this once per turn and
-        folds the usage into reported cost + budget, so compression is not a
-        silent, un-counted cost. Returns ``None`` when no LLM compression ran.
+        summarization it performs (including responses that fall back due to
+        empty summary text). The agent calls this once per turn and folds the
+        usage into reported cost + budget, so compression is never an un-counted
+        cost. Returns ``None`` when no LLM compression ran.
         """
-        usage = self._last_compression_usage
-        self._last_compression_usage = None
-        return usage
+        drained = self.consume_compression_usages()
+        if not drained:
+            return None
+        return drained[-1][0]
 
     def set_goal(self, goal: str) -> None:
         """Update goal keywords for relevance scoring."""
@@ -408,13 +431,14 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         if p0_pruned > 0:
             total = sum(m.token_count for m in messages)
 
-        # Check if history budget cap forces compression even if under total budget
+        # Check if history budget cap forces compression even if under total budget.
+        # Never widen effective_budget past the remaining window budget.
         effective_budget = budget
         if self._budget.history_budget is not None and messages:
             sys_tokens = messages[0].token_count
             history_tokens = total - sys_tokens
             if history_tokens > self._budget.history_budget:
-                effective_budget = sys_tokens + self._budget.history_budget
+                effective_budget = min(budget, sys_tokens + self._budget.history_budget)
 
         utilization = total / max(self._budget.total_window, 1)
         strategy_name = self._resolve_strategy_name(utilization)
@@ -446,17 +470,29 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         turn: int,
     ) -> list[Message]:
         """Enforce hard window ceiling if needed, build ContextReport, and inject skills + pins."""
-        if (
-            strategy_name != "passthrough"
-            and prep.effective_budget > 0
-            and sum(m.token_count for m in curated) > prep.effective_budget
+        ceiling_target = max(1, prep.effective_budget)
+        if strategy_name != "passthrough" and (
+            prep.effective_budget <= 0
+            or sum(m.token_count for m in curated) > ceiling_target
         ):
+            if prep.effective_budget <= 0:
+                logger.warning(
+                    "Context window effective_budget=%d <= 0 (tools/pins/skills/reserve "
+                    "exhausted total_window=%d); applying maximum hard ceiling shrinkage.",
+                    prep.effective_budget,
+                    self._budget.total_window,
+                )
             curated = enforce_hard_window_ceiling(
-                curated, max_tokens=prep.effective_budget
+                curated, max_tokens=ceiling_target
             )
+            final_used = sum(m.token_count for m in curated)
             if self.last_decision is not None:
-                self.last_decision.budget_used = sum(m.token_count for m in curated)
+                self.last_decision.budget_used = final_used
                 self.last_decision.messages_out = len(curated)
+                if final_used > ceiling_target:
+                    self.last_decision.explanation += (
+                        f" [warning: window floor reached ({final_used}/{ceiling_target} tokens)]"
+                    )
 
         report = self._build_context_report(
             turn=turn,
@@ -522,14 +558,15 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         curated = self._aggressive_truncate(prep.messages)
         per_index = self._aggressive_truncate_per_index(prep.messages, curated)
         window_trimmed = False
+        ceiling_target = max(1, prep.effective_budget)
         if (
-            prep.effective_budget > 0
-            and sum(m.token_count for m in curated) > prep.effective_budget
+            prep.effective_budget <= 0
+            or sum(m.token_count for m in curated) > ceiling_target
         ):
             orig_id_to_index = {id(m): idx for idx, m in enumerate(prep.messages)}
             kept_orig_indices = [orig_id_to_index.get(id(m)) for m in curated]
             curated = enforce_hard_window_ceiling(
-                curated, max_tokens=prep.effective_budget
+                curated, max_tokens=ceiling_target
             )
             window_trimmed = True
             for msg, orig_idx in zip(curated, kept_orig_indices, strict=True):
@@ -541,7 +578,12 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
             f"{self._strategy.aggressive_keep_turns} turns"
         )
         if window_trimmed:
-            explanation += f" (enforced hard window ceiling <= {prep.effective_budget} tokens)"
+            final_used = sum(m.token_count for m in curated)
+            explanation += f" (enforced hard window ceiling <= {ceiling_target} tokens)"
+            if final_used > ceiling_target:
+                explanation += (
+                    f" [warning: window floor reached ({final_used}/{ceiling_target} tokens)]"
+                )
 
         self.last_decision = ContextDecision(
             turn=turn,

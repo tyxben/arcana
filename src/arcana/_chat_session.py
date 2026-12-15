@@ -260,6 +260,8 @@ class ChatSession:
         events = self._runtime._events
         await events.emit("run_start", run_id=self._session_id, goal=message)
 
+        agent: Any = None
+        rolled_up = False
         try:
             # 2. Build ConversationAgent for this send()
             response_format_schema: dict[str, Any] | None = (
@@ -360,6 +362,11 @@ class ChatSession:
 
             self._total_tokens += turn_tokens
             self._total_cost_usd += turn_cost
+            if hasattr(self._runtime, "_record_usage") and callable(
+                self._runtime._record_usage
+            ):
+                self._runtime._record_usage(turn_tokens, turn_cost)
+            rolled_up = True
 
             # 6. Trim history
             self._trim_history()
@@ -379,6 +386,26 @@ class ChatSession:
                 rejected_tools=rejected_tools,
             )
         except Exception as exc:
+            # Roll up any partial spend that occurred before failure so
+            # Runtime cumulative totals stay faithful to provider billing.
+            if not rolled_up and agent is not None:
+                partial_state = getattr(agent, "_state", None)
+                if partial_state is not None:
+                    p_tok = getattr(partial_state, "tokens_used", 0)
+                    p_cost = getattr(partial_state, "cost_usd", 0.0)
+                    if (
+                        isinstance(p_tok, int)
+                        and not isinstance(p_tok, bool)
+                        and isinstance(p_cost, (int, float))
+                        and not isinstance(p_cost, bool)
+                    ):
+                        self._total_tokens += p_tok
+                        self._total_cost_usd += float(p_cost)
+                        if hasattr(self._runtime, "_record_usage") and callable(
+                            self._runtime._record_usage
+                        ):
+                            self._runtime._record_usage(p_tok, float(p_cost))
+                        rolled_up = True
             # Roll back the user message appended in step 1. The agent works
             # on a copy of the history, so on failure the only mutation to
             # persistent history is that message -- leaving it would dangle
@@ -423,6 +450,7 @@ class ChatSession:
         # cancellation, or the consumer closing the generator before
         # completion — leaves exactly one mutation, the appended user
         # message. Roll it back so it cannot dangle unanswered.
+        rolled_up = False
         try:
             async for event in agent.astream(message):
                 yield event
@@ -430,10 +458,46 @@ class ChatSession:
             # Abandonment, not an error: no full reply was delivered. Roll
             # back and re-raise (GeneratorExit must propagate for generator
             # cleanup); no error event for these.
+            if not rolled_up:
+                partial_state = getattr(agent, "_state", None)
+                if partial_state is not None:
+                    p_tok = getattr(partial_state, "tokens_used", 0)
+                    p_cost = getattr(partial_state, "cost_usd", 0.0)
+                    if (
+                        isinstance(p_tok, int)
+                        and not isinstance(p_tok, bool)
+                        and isinstance(p_cost, (int, float))
+                        and not isinstance(p_cost, bool)
+                    ):
+                        self._total_tokens += p_tok
+                        self._total_cost_usd += float(p_cost)
+                        if hasattr(self._runtime, "_record_usage") and callable(
+                            self._runtime._record_usage
+                        ):
+                            self._runtime._record_usage(p_tok, float(p_cost))
+                        rolled_up = True
             if self._messages and self._messages[-1] is user_message:
                 self._messages.pop()
             raise
         except Exception as exc:
+            if not rolled_up:
+                partial_state = getattr(agent, "_state", None)
+                if partial_state is not None:
+                    p_tok = getattr(partial_state, "tokens_used", 0)
+                    p_cost = getattr(partial_state, "cost_usd", 0.0)
+                    if (
+                        isinstance(p_tok, int)
+                        and not isinstance(p_tok, bool)
+                        and isinstance(p_cost, (int, float))
+                        and not isinstance(p_cost, bool)
+                    ):
+                        self._total_tokens += p_tok
+                        self._total_cost_usd += float(p_cost)
+                        if hasattr(self._runtime, "_record_usage") and callable(
+                            self._runtime._record_usage
+                        ):
+                            self._runtime._record_usage(p_tok, float(p_cost))
+                        rolled_up = True
             if self._messages and self._messages[-1] is user_message:
                 self._messages.pop()
             await self._runtime._events.emit(
@@ -453,6 +517,11 @@ class ChatSession:
 
         self._total_tokens += turn_tokens
         self._total_cost_usd += turn_cost
+        if hasattr(self._runtime, "_record_usage") and callable(
+            self._runtime._record_usage
+        ):
+            self._runtime._record_usage(turn_tokens, turn_cost)
+        rolled_up = True
 
         # 5. Trim history
         self._trim_history()

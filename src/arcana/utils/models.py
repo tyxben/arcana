@@ -8,7 +8,11 @@ to register custom models at runtime.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
+_WARNED_FALLBACK_MODELS: set[str] = set()
 
 #: Default ``max_tokens`` for reasoning models. Reasoning tokens consume the
 #: completion budget, so the generic 4096 default starves these models
@@ -67,6 +71,18 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         output_cost_per_1m=10.00,
         cache_read_cost_per_1m=0.125,
     ),
+    "gpt-5-pro": ModelCapabilities(
+        is_reasoning=True,
+        default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
+        supports_temperature=False,
+        fixed_temperature=1.0,
+        supports_json_schema=True,
+        context_window=256_000,
+        use_max_completion_tokens=True,
+        input_cost_per_1m=15.00,
+        output_cost_per_1m=120.00,
+        cache_read_cost_per_1m=1.50,
+    ),
     "gpt-5-mini": ModelCapabilities(
         is_reasoning=True,
         default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
@@ -79,6 +95,18 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         output_cost_per_1m=2.00,
         cache_read_cost_per_1m=0.025,
     ),
+    "gpt-5-nano": ModelCapabilities(
+        is_reasoning=True,
+        default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
+        supports_temperature=False,
+        fixed_temperature=1.0,
+        supports_json_schema=True,
+        context_window=256_000,
+        use_max_completion_tokens=True,
+        input_cost_per_1m=0.05,
+        output_cost_per_1m=0.40,
+        cache_read_cost_per_1m=0.005,
+    ),
     "o1": ModelCapabilities(
         is_reasoning=True,
         default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
@@ -90,6 +118,18 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         input_cost_per_1m=15.00,
         output_cost_per_1m=60.00,
         cache_read_cost_per_1m=7.50,
+    ),
+    "o1-pro": ModelCapabilities(
+        is_reasoning=True,
+        default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
+        supports_temperature=False,
+        fixed_temperature=1.0,
+        supports_json_schema=True,
+        context_window=200_000,
+        use_max_completion_tokens=True,
+        input_cost_per_1m=150.00,
+        output_cost_per_1m=600.00,
+        cache_read_cost_per_1m=75.00,
     ),
     "o1-mini": ModelCapabilities(
         is_reasoning=True,
@@ -114,6 +154,18 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         input_cost_per_1m=2.00,
         output_cost_per_1m=8.00,
         cache_read_cost_per_1m=0.50,
+    ),
+    "o3-pro": ModelCapabilities(
+        is_reasoning=True,
+        default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
+        supports_temperature=False,
+        fixed_temperature=1.0,
+        supports_json_schema=True,
+        context_window=200_000,
+        use_max_completion_tokens=True,
+        input_cost_per_1m=20.00,
+        output_cost_per_1m=80.00,
+        cache_read_cost_per_1m=5.00,
     ),
     "o3-mini": ModelCapabilities(
         is_reasoning=True,
@@ -156,6 +208,15 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         input_cost_per_1m=0.40,
         output_cost_per_1m=1.60,
         cache_read_cost_per_1m=0.10,
+    ),
+    "gpt-4.1-nano": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        supports_json_schema=True,
+        context_window=1_000_000,
+        input_cost_per_1m=0.10,
+        output_cost_per_1m=0.40,
+        cache_read_cost_per_1m=0.025,
     ),
     "gpt-4o": ModelCapabilities(
         is_reasoning=False,
@@ -294,6 +355,24 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         output_cost_per_1m=2.50,
         cache_read_cost_per_1m=0.075,
     ),
+    "gemini-2.5-flash-lite": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        supports_json_schema=True,
+        context_window=1_000_000,
+        input_cost_per_1m=0.10,
+        output_cost_per_1m=0.40,
+        cache_read_cost_per_1m=0.025,
+    ),
+    "gemini-2.0-flash": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        supports_json_schema=True,
+        context_window=1_000_000,
+        input_cost_per_1m=0.10,
+        output_cost_per_1m=0.40,
+        cache_read_cost_per_1m=0.025,
+    ),
     # Qwen QwQ / GLM-Z1
     "qwq": ModelCapabilities(
         is_reasoning=True,
@@ -322,6 +401,15 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         cache_read_cost_per_1m=0.15,
     ),
     # Anthropic Claude
+    "claude-opus-4-5": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=5.00,
+        output_cost_per_1m=25.00,
+        cache_read_cost_per_1m=0.50,
+        cache_write_cost_per_1m=6.25,
+    ),
     "claude-opus-4": ModelCapabilities(
         is_reasoning=False,
         supports_temperature=True,
@@ -375,6 +463,24 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         output_cost_per_1m=4.00,
         cache_read_cost_per_1m=0.08,
         cache_write_cost_per_1m=1.00,
+    ),
+    "claude-3-opus": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=15.00,
+        output_cost_per_1m=75.00,
+        cache_read_cost_per_1m=1.50,
+        cache_write_cost_per_1m=18.75,
+    ),
+    "claude-3-haiku": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=0.25,
+        output_cost_per_1m=1.25,
+        cache_read_cost_per_1m=0.03,
+        cache_write_cost_per_1m=0.30,
     ),
     "claude-": ModelCapabilities(
         is_reasoning=False,
@@ -500,6 +606,17 @@ def estimate_usage_cost(
             + safe_completion * out_rate
         ) / 1_000_000
         return (cost, True)
+
+    if model_id and model_id not in _WARNED_FALLBACK_MODELS:
+        _WARNED_FALLBACK_MODELS.add(model_id)
+        logger.warning(
+            "No pricing configured for model %r; falling back to generic "
+            "estimate ($%.2f/M in, $%.2f/M out). Call register_model_capabilities() "
+            "to configure exact rates.",
+            model_id,
+            DEFAULT_FALLBACK_INPUT_COST_PER_1M,
+            DEFAULT_FALLBACK_OUTPUT_COST_PER_1M,
+        )
 
     cost = (
         safe_prompt * DEFAULT_FALLBACK_INPUT_COST_PER_1M

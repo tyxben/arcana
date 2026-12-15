@@ -362,6 +362,25 @@ async def setup_mcp_tools(
         )
 
     client = MCPClient(on_tools_changed=_on_tools_changed)
+    connected_servers: list[str] = []
+
+    async def _cleanup_connected_servers() -> None:
+        for srv_name in reversed(connected_servers):
+            try:
+                unregister_mcp_tools_for_server(registry=registry, server_name=srv_name)
+            except Exception:
+                logger.debug(
+                    "Failed to unregister MCP tools for '%s' during setup rollback",
+                    srv_name,
+                    exc_info=True,
+                )
+        try:
+            await client.disconnect_all()
+        except Exception:
+            logger.debug(
+                "Failed to disconnect MCP client during setup rollback",
+                exc_info=True,
+            )
 
     for config in configs:
         try:
@@ -383,19 +402,28 @@ async def setup_mcp_tools(
                     exc,
                 )
                 continue
+            await _cleanup_connected_servers()
+            raise
+        except BaseException:
+            await _cleanup_connected_servers()
             raise
 
-        admitted = register_mcp_tools(
-            client=client,
-            server_name=config.name,
-            mcp_tools=mcp_tools,
-            registry=registry,
-            capability_prefix=config.capability_prefix,
-            trace_writer=trace_writer,
-            trace_ctx=trace_ctx,
-            read_only_tools=read_only_by_server.get(config.name),
-            continue_on_error=continue_on_error,
-        )
+        connected_servers.append(config.name)
+        try:
+            admitted = register_mcp_tools(
+                client=client,
+                server_name=config.name,
+                mcp_tools=mcp_tools,
+                registry=registry,
+                capability_prefix=config.capability_prefix,
+                trace_writer=trace_writer,
+                trace_ctx=trace_ctx,
+                read_only_tools=read_only_by_server.get(config.name),
+                continue_on_error=continue_on_error,
+            )
+        except BaseException:
+            await _cleanup_connected_servers()
+            raise
         _trace_protocol_discovery(
             trace_writer,
             trace_ctx,

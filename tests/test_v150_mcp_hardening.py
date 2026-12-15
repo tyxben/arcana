@@ -150,17 +150,22 @@ class TestMCPClientConnectCleanup:
         )
         config = MCPServerConfig(name="srv", command="echo")
 
+        orig_disconnect = MCPConnection.disconnect
+        disconnect_calls: list[MCPConnection] = []
+
+        async def _spy_disconnect(self_conn: MCPConnection) -> None:
+            disconnect_calls.append(self_conn)
+            await orig_disconnect(self_conn)
+
         with (
             patch("arcana.mcp.client._create_transport", return_value=transport),
-            patch.object(
-                MCPConnection, "disconnect", wraps=MCPConnection.disconnect, autospec=True
-            ) as spy_disconnect,
+            patch.object(MCPConnection, "disconnect", new=_spy_disconnect),
         ):
             client = MCPClient()
             with pytest.raises(RuntimeError, match="list_tools boom"):
                 await client.connect(config)
 
-        spy_disconnect.assert_awaited_once()
+        assert len(disconnect_calls) == 1
         transport.close.assert_awaited_once()
         assert "srv" not in client.connected_servers
         assert client.get_all_tools() == []
@@ -180,17 +185,22 @@ class TestMCPClientConnectCleanup:
         transport = _make_transport(receive_side_effect=receive_side_effect)
         config = MCPServerConfig(name="srv", command="echo", timeout_ms=30)
 
+        orig_disconnect = MCPConnection.disconnect
+        disconnect_calls: list[MCPConnection] = []
+
+        async def _spy_disconnect(self_conn: MCPConnection) -> None:
+            disconnect_calls.append(self_conn)
+            await orig_disconnect(self_conn)
+
         with (
             patch("arcana.mcp.client._create_transport", return_value=transport),
-            patch.object(
-                MCPConnection, "disconnect", wraps=MCPConnection.disconnect, autospec=True
-            ) as spy_disconnect,
+            patch.object(MCPConnection, "disconnect", new=_spy_disconnect),
         ):
             client = MCPClient()
             with pytest.raises(TimeoutError):
                 await client.connect(config)
 
-        spy_disconnect.assert_awaited_once()
+        assert len(disconnect_calls) == 1
         transport.close.assert_awaited_once()
         assert "srv" not in client.connected_servers
         assert client.get_all_tools() == []
@@ -232,11 +242,16 @@ class TestMCPClientConnectCleanup:
         transport = _make_transport(receive_side_effect=receive_side_effect)
         config = MCPServerConfig(name="srv", command="echo", timeout_ms=30000)
 
+        orig_disconnect = MCPConnection.disconnect
+        disconnect_calls: list[MCPConnection] = []
+
+        async def _spy_disconnect(self_conn: MCPConnection) -> None:
+            disconnect_calls.append(self_conn)
+            await orig_disconnect(self_conn)
+
         with (
             patch("arcana.mcp.client._create_transport", return_value=transport),
-            patch.object(
-                MCPConnection, "disconnect", wraps=MCPConnection.disconnect, autospec=True
-            ) as spy_disconnect,
+            patch.object(MCPConnection, "disconnect", new=_spy_disconnect),
         ):
             client = MCPClient()
             task = asyncio.create_task(client.connect(config))
@@ -246,7 +261,7 @@ class TestMCPClientConnectCleanup:
             with pytest.raises(asyncio.CancelledError):
                 await task
 
-        spy_disconnect.assert_awaited_once()
+        assert len(disconnect_calls) == 1
         transport.close.assert_awaited_once()
         assert "srv" not in client.connected_servers
         assert client.get_all_tools() == []

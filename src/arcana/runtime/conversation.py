@@ -62,8 +62,13 @@ from arcana.runtime._conversation_trace import (
     turn_trace_metadata,
 )
 from arcana.runtime._direct_answer import (
+    _MIN_CLAMPED_OUTPUT_TOKENS,
+    _is_tiny_turn0_token_cap,
+    calibrate_token_ratio,
     can_use_direct_answer,
     clamp_config_max_tokens,
+    drain_compression_usages,
+    estimate_preflight_input_tokens,
     normalize_zero_usage_response,
     run_direct_answer_stream,
     run_preflight_budget_check,
@@ -234,6 +239,10 @@ class ConversationAgent:
         self._memory_context = memory_context
         self._max_context_tokens_override: Any = None
         self._has_max_context_tokens_override: bool = False
+        # Observed provider prompt_tokens / heuristic ratio for conservative
+        # pre-flight calibration (never shrinks below 1.0, capped at 1.6).
+        self._observed_token_ratio: float = 1.0
+        self._last_preflight_raw_tokens: int = 0
 
         self._ask_user_token_cost = self._estimate_tool_tokens([self._ask_user_tool_schema()])
         self._tool_calling_hint = tool_calling_hint
@@ -397,13 +406,15 @@ class ConversationAgent:
             except ValueError:
                 resolved_config = None
 
+            config = resolved_config if resolved_config is not None else self._resolve_model_config()
+            self._last_preflight_raw_tokens = estimate_preflight_input_tokens(curated, tool_token_cost)
+            est_input_tokens = estimate_preflight_input_tokens(
+                curated, tool_token_cost, calibration_ratio=self._observed_token_ratio
+            )
             state, paused = await self._check_pre_call_budget(
-                state,
-                messages,
-                curated,
-                tool_token_cost=tool_token_cost,
-                turn_index=turn_index,
-                model_id=resolved_config.model_id if resolved_config is not None else None,
+                state, messages, curated, tool_token_cost=tool_token_cost, turn_index=turn_index,
+                model_id=config.model_id, estimated_input_tokens=est_input_tokens,
+                config_max_tokens=config.max_tokens,
             )
             if paused:
                 yield await self._events.emit_turn_end(
@@ -412,9 +423,11 @@ class ConversationAgent:
                 break
 
             # Step 3b: Build LLM request, clamp output max_tokens, and stream / generate
-            config = resolved_config if resolved_config is not None else self._resolve_model_config()
+            budget_obj = getattr(self._context_builder, "budget", None)
             config = clamp_config_max_tokens(
-                config, self.budget_tracker, sum(m.token_count for m in curated) + tool_token_cost
+                config, self.budget_tracker, est_input_tokens,
+                max_context_tokens=budget_obj.total_window if budget_obj is not None else None,
+                model_id=config.model_id,
             )
             request, turn_has_user_tools, turn_response_format = self._build_turn_llm_request(
                 curated, active_tools, config
@@ -558,25 +571,7 @@ class ConversationAgent:
                 except (TypeError, ValueError):
                     abuild_kwargs["budget_tracker"] = self.budget_tracker
             curated = await abuild(messages, **abuild_kwargs)
-            if hasattr(self._context_builder, "consume_compression_usage"):
-                comp_usage = self._context_builder.consume_compression_usage()
-                if comp_usage is not None:
-                    comp_model_id = getattr(
-                        self._context_builder, "last_compression_model_id", None
-                    )
-                    comp_cost = (
-                        comp_usage.cost_for_model(comp_model_id)
-                        if hasattr(comp_usage, "cost_for_model")
-                        else comp_usage.cost_estimate
-                    )
-                    state = state.model_copy(
-                        update={
-                            "tokens_used": state.tokens_used + comp_usage.total_tokens,
-                            "cost_usd": state.cost_usd + comp_cost,
-                        }
-                    )
-                    if self.budget_tracker:
-                        self.budget_tracker.add_usage(comp_usage, model_id=comp_model_id)
+            state = drain_compression_usages(self._context_builder, state, self.budget_tracker)
         else:
             curated = self._context_builder.build_conversation_context(
                 messages, memory_context=mem, tool_token_estimate=tool_token_cost, turn=global_turn
@@ -635,31 +630,28 @@ class ConversationAgent:
         tool_token_cost: int,
         turn_index: int,
         model_id: str | None = None,
+        estimated_input_tokens: int | None = None,
+        config_max_tokens: int = _MIN_CLAMPED_OUTPUT_TOKENS,
     ) -> tuple[AgentState, bool]:
         """Step 3: Check pre-flight budget (tokens, model-aware cost, time) and consume iteration."""
         if not self.budget_tracker:
             return state, False
-
-        est_input_tokens = sum(m.token_count for m in curated) + tool_token_cost
-        tokens_remaining = getattr(self.budget_tracker, "tokens_remaining", None)
-        has_real_token_cap = (
-            isinstance(tokens_remaining, int)
-            and not isinstance(tokens_remaining, bool)
-            and tokens_remaining >= 256
+        est = (
+            estimated_input_tokens
+            if estimated_input_tokens is not None
+            else estimate_preflight_input_tokens(curated, tool_token_cost, calibration_ratio=self._observed_token_ratio)
         )
-        enforce_tokens = turn_index > 0 or has_real_token_cap
+        tiny_turn0 = _is_tiny_turn0_token_cap(self.budget_tracker, turn_index=turn_index)
+        reserved_out = 0 if tiny_turn0 else min(max(1, config_max_tokens), _MIN_CLAMPED_OUTPUT_TOKENS)
         try:
             run_preflight_budget_check(
-                self.budget_tracker,
-                est_input_tokens,
-                model_id=model_id,
-                enforce_tokens=enforce_tokens,
+                self.budget_tracker, est, reserved_output_tokens=reserved_out,
+                model_id=model_id, enforce_tokens=not tiny_turn0,
             )
         except BudgetExceededError as pre_exc:
             if self._on_budget_exceeded != "pause":
                 raise
             return await self._pause_for_budget(state, messages, pre_exc), True
-
         self.budget_tracker.consume_iteration()
         return state, False
 
@@ -866,8 +858,13 @@ class ConversationAgent:
                 ),
             ),
         ]
-        fmt_input_tokens = sum(m.token_count for m in fmt_messages)
-        fmt_config = clamp_config_max_tokens(config, self.budget_tracker, fmt_input_tokens)
+        fmt_in = estimate_preflight_input_tokens(fmt_messages, 0, calibration_ratio=self._observed_token_ratio)
+        fmt_b = getattr(self._context_builder, "budget", None)
+        fmt_config = clamp_config_max_tokens(
+            config, self.budget_tracker, fmt_in,
+            max_context_tokens=fmt_b.total_window if fmt_b is not None else None,
+            model_id=config.model_id,
+        )
         fmt_response = await self.gateway.generate(
             request=LLMRequest(
                 messages=fmt_messages, tools=None, response_format=self._response_format_schema
@@ -901,6 +898,9 @@ class ConversationAgent:
         state = state.increment_step()
         cost_overshoot_exc: BudgetExceededError | None = None
         if facts.usage:
+            self._observed_token_ratio = calibrate_token_ratio(
+                self._observed_token_ratio, self._last_preflight_raw_tokens, facts.usage.prompt_tokens
+            )
             turn_cost = facts.usage.cost_for_model(model_id)
             state = state.model_copy(
                 update={

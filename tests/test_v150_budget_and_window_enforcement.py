@@ -542,15 +542,15 @@ class TestPreFlightBudgetGateAndOutputClamping:
         assert 256 <= sent_max_tokens < 512
 
     @pytest.mark.asyncio
-    async def test_output_clamping_does_not_clamp_below_256_or_mutate_agent_config(
+    async def test_output_room_below_256_fails_preflight_and_preserves_orig_config(
         self,
     ) -> None:
-        """When output_room < 256, max_tokens is left untouched; original ModelConfig stays intact."""
+        """When remaining token room after input is < 256, pre-flight rejects instead of leaking 4096."""
         gw = ModelGatewayRegistry()
         provider = _ScriptedProvider(
             [
                 LLMResponse(
-                    content="ok",
+                    content="should never be sent",
                     usage=TokenUsage(prompt_tokens=20, completion_tokens=5, total_tokens=25),
                     model="claude-sonnet-4-20250514",
                     finish_reason="stop",
@@ -567,7 +567,7 @@ class TestPreFlightBudgetGateAndOutputClamping:
             model_id="claude-sonnet-4-20250514",
             max_tokens=4096,
         )
-        # Remaining tokens = 300, est_input ~100 -> output_room ~200 (< 256) -> no clamp!
+        # Remaining tokens = 300, est_input ~200 + reserved_output 128 > 300 -> pre-flight rejects!
         tracker = BudgetTracker(max_tokens=300)
         agent = ConversationAgent(
             gateway=gw,
@@ -575,9 +575,10 @@ class TestPreFlightBudgetGateAndOutputClamping:
             budget_tracker=tracker,
             auto_route=False,
         )
-        state = await agent.run("hi")
-        assert state.status == ExecutionStatus.COMPLETED
-        assert provider.recorded_configs[0].max_tokens == 4096
+        with pytest.raises(BudgetExceededError) as exc_info:
+            await agent.run("summarize " * 80)
+        assert exc_info.value.budget_type == "tokens"
+        assert len(provider.recorded_configs) == 0
         assert orig_cfg.max_tokens == 4096
 
 

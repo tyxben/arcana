@@ -233,7 +233,18 @@ class MCPConnection:
             await self._reconnect()
             result = await self._send_request("tools/list", {})
         tools_data = result.get("tools", []) if isinstance(result, dict) else []
-        return [MCPToolSpec.model_validate(t) for t in tools_data]
+        parsed_tools: list[MCPToolSpec] = []
+        for idx, entry in enumerate(tools_data):
+            try:
+                parsed_tools.append(MCPToolSpec.model_validate(entry))
+            except Exception as exc:
+                logger.warning(
+                    "Skipping malformed MCP tool entry #%d from server '%s': %s",
+                    idx,
+                    self._config.name,
+                    exc,
+                )
+        return parsed_tools
 
     async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         """Call a tool and return the result."""
@@ -297,8 +308,16 @@ class MCPConnection:
                 self._config.name,
             )
             if self._notification_callback is not None:
-                new_tools = await self.list_tools()
-                await self._notification_callback(self._config.name, new_tools)
+                try:
+                    new_tools = await self.list_tools()
+                    await self._notification_callback(self._config.name, new_tools)
+                except Exception:
+                    logger.warning(
+                        "Failed to refresh MCP tools for server '%s' on tools/list_changed; "
+                        "continuing in-flight request.",
+                        self._config.name,
+                        exc_info=True,
+                    )
         else:
             logger.debug(
                 "Ignoring unknown MCP notification '%s' from '%s'",
