@@ -4,6 +4,72 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-15
+
+> **Evidence-driven minor release** — addresses the four contract-level and
+> production-runtime gaps surfaced by external PyPI dogfooding (`v1.4.1`) and
+> production deployments (`roboot` / `messageinfra`). All public additions are
+> strictly backward-compatible SemVer minor changes.
+
+### Added
+
+- **Model-aware pricing with cache read/write discounts** (`arcana.utils.models`,
+  `arcana.contracts.llm`, `arcana.gateway.budget`):
+  - Extended `ModelCapabilities` with optional per-1M USD rate fields
+    (`input_cost_per_1m`, `output_cost_per_1m`, `cache_read_cost_per_1m`,
+    `cache_write_cost_per_1m`) and populated reference rates for major model
+    families (Claude, GPT, o-series, DeepSeek, Gemini, Kimi, MiniMax).
+  - Added `estimate_usage_cost()`, `estimate_preflight_cost()`, and
+    `TokenUsage.cost_for_model()` / `TokenUsage.cost_breakdown()`, billing
+    Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens` and
+    OpenAI `cached_tokens` at their discounted/cache rates instead of full
+    uncached input price.
+  - Added `BudgetTracker.has_estimated_fallback_cost` to flag when an unknown
+    model fell back to generic pricing, and `BudgetTracker.check_preflight()`
+    (recursively checked across hierarchical parent budgets).
+- **Pre-flight budget & hard context window enforcement** (`arcana.runtime.conversation`,
+  `arcana.runtime._direct_answer`, `arcana.context.compression`,
+  `arcana.context.builder`):
+  - Main turns, direct answers, and LLM compression calls now perform
+    pre-flight budget checks before invoking the provider (integrating cleanly
+    with `on_budget_exceeded="pause"` and falling back to zero-token keyword
+    compression when remaining budget cannot afford summarization) and clamp
+    per-call `max_tokens` when remaining token headroom is tight.
+  - Added `enforce_hard_window_ceiling()` so post-compression working sets
+    respect `max_context_tokens` without breaking atomic `tool_use`/`tool_result`
+    pairs or dropping pinned system messages.
+- **MCP production hardening** (`arcana.mcp.client`, `arcana.mcp.setup`):
+  - Wrapped `MCPConnection.connect()` and `MCPClient.connect()` (including
+    `list_tools()`) in `BaseException` cleanup so handshake failures, timeouts,
+    or `asyncio.CancelledError` always close the spawned transport/subprocess
+    without leaking orphan processes; replaced hardcoded `clientInfo.version`
+    `"0.1.0"` with dynamic package version lookup.
+  - Added `setup_mcp_tools(..., continue_on_error: bool = False, read_only_tools: dict[str, set[str]] | None = None)`
+    for per-server graceful degradation and explicit operator read-only
+    allowlists (which never override `destructiveHint=True` or
+    `readOnlyHint=False`).
+- **Chunked / offset `recall(ref, offset, limit)` & decoupled verbatim storage**
+  (`arcana.contracts.cognitive`, `arcana.runtime.cognitive`,
+  `arcana.runtime._tool_runner`):
+  - Added `offset` / `limit` to `RecallRequest` and `total_chars`,
+    `stored_chars`, `returned_range`, `truncated`, `next_offset` to
+    `RecallResult`, with schema guidance for paging through large tool outputs.
+  - Decoupled spill verbatim storage cap (`max(max_chars - 2048, 200_000)`)
+    from small `max_context_tokens` windows so large source files remain fully
+    recoverable page-by-page even inside a 12k context window.
+- **Unified `run` / `resume` / `chat` result contracts & daemon/tool APIs**
+  (`arcana.runtime_core`, `arcana._orchestration`, `arcana._chat_session`,
+  `arcana.tool_gateway.gateway`, `docs/guide/stability.md`):
+  - Added `Runtime.resume(..., response_format=..., on_parse_error=...)` to
+    re-bind Pydantic structured output validation across process restarts.
+  - Added `ChatSession.send(..., response_format=..., on_parse_error=...)` and
+    additive `ChatResponse` fields (`run_id`, `parsed`, `stop_reason`,
+    `rejected_tools`), with consistent `CONFIRMATION_REJECTED` error codes in
+    `ToolGateway` and trace metadata.
+  - Added synchronous `Runtime.reset_budget()`, read-only `Runtime.tool_names`,
+    and dynamic `Runtime.register_tool(...)` for long-running daemons and hot
+    tool registration.
+
 ## [1.4.2] - 2026-12-14
 
 > **Bugfix patch release** — fixes 2 P0 blockers and 4 High/Medium runtime

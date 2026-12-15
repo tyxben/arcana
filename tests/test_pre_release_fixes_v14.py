@@ -748,8 +748,8 @@ class TestP16AndP17ResumeMCPAndCrashRecovery:
 
 
 class TestP18VersionAndMetricsMigrationSnippet:
-    def test_version_is_1_4_2(self) -> None:
-        assert arcana.__version__ == "1.4.2"
+    def test_version_is_1_5_0(self) -> None:
+        assert arcana.__version__ == "1.5.0"
 
     @pytest.mark.asyncio
     async def test_per_run_and_per_chat_confirmation_handler_cannot_bypass_runtime_denial(
