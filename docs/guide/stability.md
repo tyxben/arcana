@@ -37,7 +37,7 @@ arcana.Budget             # budget configuration
 arcana.AgentConfig        # agent configuration
 arcana.RuntimeConfig      # runtime configuration
 arcana.ChatSession        # multi-turn session
-arcana.ChatResponse       # chat response model
+arcana.ChatResponse       # chat response model (v1.5+: run_id, parsed, stop_reason, rejected_tools)
 arcana.ChainStep          # pipeline step
 arcana.ChainResult        # pipeline result
 arcana.BatchResult        # batch result wrapper
@@ -61,11 +61,15 @@ arcana.END                # deprecated graph end sentinel
 runtime = arcana.Runtime(...)
 
 await runtime.run(...)
+await runtime.resume(...)        # resume a budget-paused run (v1.5+: response_format, on_parse_error)
 await runtime.run_batch(...)
 async with runtime.chat() as session: ...
 await runtime.chain([ChainStep(...), ...])
 async with runtime.collaborate() as pool: ...
 runtime.session(...)
+runtime.reset_budget()           # reset cumulative runtime spend counters (v1.5+)
+runtime.register_tool(...)       # register a tool on a live runtime (v1.5+)
+runtime.tool_names               # list registered tool names (v1.5+)
 await runtime.close()
 ```
 

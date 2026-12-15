@@ -532,13 +532,18 @@ class ToolGateway:
                         code="GUARDRAIL_APPROVAL_REQUIRED",
                     )
                     return current_call, result, decision
-                confirmed = await self.confirmation_callback(current_call, spec)
+                raw_confirm = self.confirmation_callback(current_call, spec)
+                confirmed = (
+                    bool(await raw_confirm)
+                    if inspect.isawaitable(raw_confirm)
+                    else bool(raw_confirm)
+                )
                 if not confirmed:
                     result = self._guardrail_error_result(
                         current_call,
                         decision,
                         category=ToolErrorCategory.CONFIRMATION_REQUIRED,
-                        code="GUARDRAIL_APPROVAL_REJECTED",
+                        code="CONFIRMATION_REJECTED",
                     )
                     return current_call, result, decision
                 continue
@@ -844,6 +849,10 @@ class ToolGateway:
             side_effect=spec.side_effect.value,
         )
 
+        event_metadata = dict(metadata) if metadata else {}
+        if result.error and result.error.code:
+            event_metadata.setdefault("error_code", result.error.code)
+
         event = TraceEvent(
             run_id=trace_ctx.run_id,
             task_id=trace_ctx.task_id,
@@ -851,7 +860,7 @@ class ToolGateway:
             parent_step_id=tool_call.parent_step_id,
             event_type=EventType.TOOL_CALL,
             tool_call=record,
-            metadata=metadata or {},
+            metadata=event_metadata,
         )
         self.trace_writer.write(event)
 
@@ -884,10 +893,11 @@ class ToolGateway:
             event_type=EventType.TOOL_CALL,
             tool_call=record,
             metadata={
+                "error_code": "UNAUTHORIZED",
                 "permission_decision": {
                     "action": "deny",
                     "reason": f"missing capabilities {missing}",
-                }
+                },
             },
         )
         self.trace_writer.write(event)

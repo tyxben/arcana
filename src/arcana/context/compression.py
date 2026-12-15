@@ -29,6 +29,7 @@ from arcana.contracts.context import (
 from arcana.contracts.lifecycle import LLMRequestEvent, LLMResponseEvent
 from arcana.contracts.llm import LLMRequest, Message, MessageRole, ModelConfig
 from arcana.utils.hashing import canonical_hash
+from arcana.utils.models import estimate_preflight_cost
 from arcana.utils.tokens import _content_text, estimate_tokens
 
 if TYPE_CHECKING:
@@ -533,6 +534,290 @@ def aggressive_truncate(
     ) == "tool":
         kept.pop(0)
     return head + kept
+
+
+# ------------------------------------------------------------------
+# Hard context window ceiling enforcement
+# ------------------------------------------------------------------
+
+# Minimum preserved original content length (chars) when window-truncating a message.
+_WINDOW_TRUNCATE_MIN_CHARS = 120
+# Approximate token overhead of the truncation marker itself:
+# "\n... [arcana:window-truncated N chars to fit context limit] ...\n"
+_WINDOW_TRUNCATE_MARKER_TOKENS = 18
+
+
+def _clone_message_with_content(msg: Message, new_content: Any) -> Message:
+    """Return a copy of ``msg`` with ``new_content`` and reset token cache."""
+    copy = msg.model_copy(update={"content": new_content})
+    copy._cached_tokens = None
+    copy._fidelity = msg._fidelity
+    copy._tool_success = msg._tool_success
+    copy._turn = msg._turn
+    copy._origin_index = msg._origin_index
+    copy._verbatim_content = msg._verbatim_content
+    for extra_attr in ("_pinned", "_pin_id", "_pin_label"):
+        if hasattr(msg, extra_attr):
+            setattr(copy, extra_attr, getattr(msg, extra_attr))
+    return copy
+
+
+def _truncate_text_head_tail(text: str, target_chars: int) -> str:
+    """Truncate ``text`` keeping head + tail + arcana window-truncated marker."""
+    keep_total = max(_WINDOW_TRUNCATE_MIN_CHARS, target_chars)
+    if len(text) <= keep_total:
+        return text
+    keep_head = (keep_total * 2) // 3
+    keep_tail = keep_total - keep_head
+    omitted = len(text) - keep_total
+    marker = f"\n... [arcana:window-truncated {omitted} chars to fit context limit] ...\n"
+    candidate = (
+        f"{text[:keep_head]}{marker}{text[-keep_tail:]}"
+        if keep_tail > 0
+        else f"{text[:keep_head]}{marker}"
+    )
+    if len(candidate) >= len(text):
+        return text
+    return candidate
+
+
+def _message_text_len(msg: Message) -> int:
+    """Return total character count of shrinkable text in ``msg``."""
+    if msg.content is None:
+        return 0
+    if isinstance(msg.content, str):
+        return len(msg.content)
+    return sum(
+        len(blk.text)
+        for blk in msg.content
+        if getattr(blk, "type", None) == "text" and isinstance(blk.text, str)
+    )
+
+
+def _is_message_shrinkable(orig_msg: Message) -> bool:
+    """Return True if truncating ``orig_msg`` to the floor can actually reduce tokens."""
+    if orig_msg.content is None:
+        return False
+    if isinstance(orig_msg.content, str):
+        text = orig_msg.content
+        if len(text) <= _WINDOW_TRUNCATE_MIN_CHARS:
+            return False
+        floored = _truncate_text_head_tail(text, _WINDOW_TRUNCATE_MIN_CHARS)
+        return floored != text and estimate_tokens(floored) < orig_msg.token_count
+    # Multimodal list[ContentBlock]: check whether any text block can shrink.
+    return any(
+        getattr(blk, "type", None) == "text"
+        and isinstance(blk.text, str)
+        and len(blk.text) > _WINDOW_TRUNCATE_MIN_CHARS
+        and _truncate_text_head_tail(blk.text, _WINDOW_TRUNCATE_MIN_CHARS) != blk.text
+        for blk in orig_msg.content
+    )
+
+
+def _shrink_message_to_chars(orig_msg: Message, target_chars: int) -> Message:
+    """Return a copy of ``orig_msg`` truncated from original text to ``target_chars``."""
+    if orig_msg.content is None:
+        return orig_msg
+
+    if isinstance(orig_msg.content, str):
+        new_text = _truncate_text_head_tail(orig_msg.content, target_chars)
+        if new_text == orig_msg.content:
+            return orig_msg
+        return _clone_message_with_content(orig_msg, new_text)
+
+    blocks = orig_msg.content
+    text_indices = [
+        idx
+        for idx, blk in enumerate(blocks)
+        if getattr(blk, "type", None) == "text"
+        and isinstance(blk.text, str)
+        and len(blk.text) > _WINDOW_TRUNCATE_MIN_CHARS
+    ]
+    if not text_indices:
+        return orig_msg
+
+    total_text_chars = sum(len(blocks[idx].text or "") for idx in text_indices)
+    new_blocks = list(blocks)
+    changed = False
+    for idx in text_indices:
+        blk = blocks[idx]
+        blk_text = blk.text or ""
+        share = max(
+            _WINDOW_TRUNCATE_MIN_CHARS,
+            int(target_chars * (len(blk_text) / max(total_text_chars, 1))),
+        )
+        truncated = _truncate_text_head_tail(blk_text, share)
+        if truncated != blk_text:
+            new_blocks[idx] = blk.model_copy(update={"text": truncated})
+            changed = True
+    if not changed:
+        return orig_msg
+    return _clone_message_with_content(orig_msg, new_blocks)
+
+
+def _shrink_indices_to_budget(
+    result: list[Message],
+    originals: list[Message],
+    indices: list[int],
+    *,
+    target_tokens: int,
+) -> None:
+    """Proportionally shrink the largest messages in ``indices`` to fit ``target_tokens``.
+
+    Always derives truncated text from ``originals[i]`` so multi-pass refinement
+    never nests truncation markers and never mutates caller-owned ``Message``s.
+    """
+    if not indices:
+        return
+
+    current_char_limits: dict[int, int] = {i: _message_text_len(originals[i]) for i in indices}
+
+    for _pass in range(6):
+        cur_sum = sum(result[i].token_count for i in indices)
+        if cur_sum <= target_tokens:
+            return
+
+        shrinkable: list[int] = []
+        fixed_tokens = 0
+        for i in indices:
+            if _is_message_shrinkable(originals[i]) and current_char_limits[i] > _WINDOW_TRUNCATE_MIN_CHARS:
+                shrinkable.append(i)
+            else:
+                fixed_tokens += result[i].token_count
+
+        if not shrinkable:
+            return
+
+        remaining_budget = max(0, target_tokens - fixed_tokens)
+
+        # Classic water-filling: keep smaller messages intact when only oversized
+        # messages need to shrink to fit ``remaining_budget``.
+        shrinkable.sort(key=lambda idx: (result[idx].token_count, idx))
+        sum_smaller = 0
+        split_at = 0
+        for k, idx in enumerate(shrinkable):
+            remaining_count = len(shrinkable) - k
+            if sum_smaller + remaining_count * result[idx].token_count <= remaining_budget:
+                sum_smaller += result[idx].token_count
+                split_at = k + 1
+            else:
+                break
+
+        oversized = shrinkable[split_at:]
+        if not oversized:
+            return
+
+        oversized_budget = max(0, remaining_budget - sum_smaller)
+        oversized_total = sum(result[i].token_count for i in oversized)
+        prev_sum = cur_sum
+
+        for i in oversized:
+            cur_tok = max(result[i].token_count, 1)
+            desired_tok = int(oversized_budget * (cur_tok / max(oversized_total, 1)))
+            if desired_tok >= cur_tok:
+                continue
+
+            if _pass == 0:
+                orig_text_len = _message_text_len(originals[i])
+                orig_tok = max(originals[i].token_count, 1)
+                chars_per_tok = orig_text_len / orig_tok
+                usable_tok = max(1, desired_tok - _WINDOW_TRUNCATE_MARKER_TOKENS)
+                next_chars = max(_WINDOW_TRUNCATE_MIN_CHARS, int(usable_tok * chars_per_tok))
+            else:
+                # Refinement pass: scale previous char target strictly downward
+                # to account for CJK/ASCII density differences between omitted
+                # middle and preserved head+tail.
+                prev_chars = current_char_limits[i]
+                ratio = max(0.0, desired_tok / cur_tok)
+                next_chars = max(
+                    _WINDOW_TRUNCATE_MIN_CHARS,
+                    min(prev_chars - 1, int(prev_chars * ratio)),
+                )
+
+            current_char_limits[i] = next_chars
+            result[i] = _shrink_message_to_chars(originals[i], next_chars)
+
+        new_sum = sum(result[i].token_count for i in indices)
+        if new_sum >= prev_sum:
+            return
+
+
+def enforce_hard_window_ceiling(
+    messages: list[Message],
+    *,
+    max_tokens: int,
+) -> list[Message]:
+    """Enforce a hard token ceiling across ``messages`` without breaking invariants.
+
+    Guarantees:
+    - Never mutates caller's ``messages`` list or any ``Message`` instance in place.
+    - Never drops any message (preserving pinned system messages and atomic
+      ``assistant(tool_calls)`` / ``tool(tool_call_id)`` pairing invariants).
+    - Never modifies ``role == "system"`` messages unless system messages alone
+      exceed ``max_tokens``.
+    - Proportionally shrinks the largest non-system message contents (keeping
+      head + tail + ``[arcana:window-truncated N chars to fit context limit]``
+      down to a minimum floor of 120 chars per message) and resets
+      ``_cached_tokens`` on every modified copy.
+    """
+    if not messages or max_tokens <= 0:
+        return list(messages)
+
+    result = list(messages)
+    if sum(m.token_count for m in result) <= max_tokens:
+        return result
+
+    sys_indices: list[int] = []
+    non_sys_indices: list[int] = []
+    for i, msg in enumerate(result):
+        if msg_role(msg) == "system":
+            sys_indices.append(i)
+        else:
+            non_sys_indices.append(i)
+
+    system_tokens = sum(result[i].token_count for i in sys_indices)
+
+    # Stage 1: Shrink oversized non-system messages while keeping system intact.
+    if non_sys_indices:
+        non_sys_budget = max(0, max_tokens - system_tokens)
+        _shrink_indices_to_budget(
+            result,
+            messages,
+            non_sys_indices,
+            target_tokens=non_sys_budget,
+        )
+
+    if sum(m.token_count for m in result) <= max_tokens:
+        return result
+
+    # Stage 2: Only touch system messages if system messages ALONE exceed max_tokens
+    # (never dropping pinned system messages; shrink unpinned system messages first).
+    if system_tokens > max_tokens and sys_indices:
+        non_sys_tokens = sum(result[i].token_count for i in non_sys_indices)
+        sys_budget = max(0, max_tokens - non_sys_tokens)
+
+        unpinned_sys = [i for i in sys_indices if not getattr(result[i], "_pinned", False)]
+        pinned_sys = [i for i in sys_indices if getattr(result[i], "_pinned", False)]
+
+        if unpinned_sys:
+            pinned_tokens = sum(result[i].token_count for i in pinned_sys)
+            _shrink_indices_to_budget(
+                result,
+                messages,
+                unpinned_sys,
+                target_tokens=max(0, sys_budget - pinned_tokens),
+            )
+
+        if sum(m.token_count for m in result) > max_tokens and pinned_sys:
+            unpinned_tokens = sum(result[i].token_count for i in unpinned_sys)
+            _shrink_indices_to_budget(
+                result,
+                messages,
+                pinned_sys,
+                target_tokens=max(0, sys_budget - unpinned_tokens),
+            )
+
+    return result
 
 
 # ------------------------------------------------------------------
@@ -1103,7 +1388,11 @@ def format_llm_summary(
     return f"{header}\n{summary}", invalid_refs
 
 
-async def compress_with_llm(
+class _CompressionBudgetSkipped(Exception):
+    """Internal sentinel raised when remaining budget cannot afford LLM compression."""
+
+
+async def _compress_with_llm_with_model(
     messages: list[Message],
     budget_tokens: int,
     *,
@@ -1117,8 +1406,14 @@ async def compress_with_llm(
     prefix_messages: list[Message] | None = None,
     extra_valid_turns: set[int] | None = None,
     emit_lifecycle: Callable[[str, Any], Awaitable[None]] | None = None,
-) -> tuple[str, Any, list[str]]:
-    """Execute an LLM summarization call and return ``(summary_text, usage, invalid_refs)``."""
+    budget_tracker: Any = None,
+) -> tuple[str, Any, list[str], str | None]:
+    """Execute an LLM summarization call with optional pre-flight budget gate.
+
+    Returns ``(summary_text, usage, invalid_refs, resolved_model_id)``.
+    Raises :class:`_CompressionBudgetSkipped` (without invoking the gateway)
+    when ``budget_tracker`` cannot afford the summarization request.
+    """
     # Collect source turns present in the summarized slice PLUS turns
     # already covered by prior committed CompactionOps.
     valid_turns: set[int] = {
@@ -1140,6 +1435,41 @@ async def compress_with_llm(
         compression_model,
         max_summary_tokens=max_summary_tokens,
     )
+
+    if budget_tracker is not None:
+        est_comp_tokens = sum(m.token_count for m in request.messages)
+        est_comp_cost, _ = estimate_preflight_cost(
+            estimated_input_tokens=est_comp_tokens,
+            reserved_output_tokens=0,
+            model_id=config.model_id or None,
+        )
+        can_afford_fn = getattr(budget_tracker, "can_afford", None)
+        affordable = True
+        if callable(can_afford_fn):
+            affordable = bool(
+                can_afford_fn(
+                    estimated_tokens=est_comp_tokens,
+                    estimated_cost=est_comp_cost,
+                )
+            )
+        if not affordable:
+            logger.warning(
+                "Skipping LLM compression: insufficient remaining budget "
+                "(estimated %d tokens / $%.5f for model %s); "
+                "falling back to zero-token keyword compression.",
+                est_comp_tokens,
+                est_comp_cost,
+                config.model_id or "unknown",
+            )
+            raise _CompressionBudgetSkipped()
+
+        # Clamp compression output max_tokens to remaining headroom when >= 256
+        # so the summary response itself cannot overshoot the token cap.
+        tokens_remaining = getattr(budget_tracker, "tokens_remaining", None)
+        if isinstance(tokens_remaining, int) and not isinstance(tokens_remaining, bool):
+            output_room = tokens_remaining - est_comp_tokens
+            if output_room >= 256 and config.max_tokens > output_room:
+                config = config.model_copy(update={"max_tokens": output_room})
 
     run_id = trace_ctx.run_id if trace_ctx is not None else ""
     if emit_lifecycle is not None:
@@ -1171,6 +1501,7 @@ async def compress_with_llm(
                 ),
             )
         raise
+    resolved_model_id: str | None = response.model or config.model_id or None
     if emit_lifecycle is not None:
         await emit_lifecycle(
             "llm_response",
@@ -1178,7 +1509,7 @@ async def compress_with_llm(
                 run_id=run_id,
                 turn=turn,
                 provider=config.provider,
-                model=response.model or config.model_id,
+                model=resolved_model_id or "",
                 total_tokens=response.usage.total_tokens if response.usage else 0,
                 cached_tokens=response.usage.cached_tokens if response.usage else None,
                 latency_ms=int((time.monotonic() - llm_start) * 1000),
@@ -1200,7 +1531,44 @@ async def compress_with_llm(
         valid_turns=valid_turns,
         recall_enabled=recall_enabled,
     )
-    return formatted_summary, response.usage, invalid_refs
+    return formatted_summary, response.usage, invalid_refs, resolved_model_id
+
+
+async def compress_with_llm(
+    messages: list[Message],
+    budget_tokens: int,
+    *,
+    gateway: ModelGatewayRegistry,
+    compression_model: ModelConfig | None,
+    goal: str | None,
+    strategy: ContextStrategy,
+    recall_enabled: bool,
+    turn: int = 0,
+    trace_ctx: Any = None,
+    prefix_messages: list[Message] | None = None,
+    extra_valid_turns: set[int] | None = None,
+    emit_lifecycle: Callable[[str, Any], Awaitable[None]] | None = None,
+    budget_tracker: Any = None,
+) -> tuple[str, Any, list[str]]:
+    """Execute an LLM summarization call and return ``(summary_text, usage, invalid_refs)``."""
+    formatted_summary, usage, invalid_refs, _model_id = (
+        await _compress_with_llm_with_model(
+            messages,
+            budget_tokens,
+            gateway=gateway,
+            compression_model=compression_model,
+            goal=goal,
+            strategy=strategy,
+            recall_enabled=recall_enabled,
+            turn=turn,
+            trace_ctx=trace_ctx,
+            prefix_messages=prefix_messages,
+            extra_valid_turns=extra_valid_turns,
+            emit_lifecycle=emit_lifecycle,
+            budget_tracker=budget_tracker,
+        )
+    )
+    return formatted_summary, usage, invalid_refs
 
 
 @dataclass
@@ -1231,6 +1599,7 @@ async def acompress_with_relevance(
     p0_info: dict[int, int] | None = None,
     trace_ctx: Any = None,
     raw_index_offset: int = 0,
+    budget_tracker: Any = None,
 ) -> AsyncCompressionOutcome:
     """Async compression: uses LLM when available, falls back to keyword-based."""
     p0_info = p0_info or {}
@@ -1265,13 +1634,19 @@ async def acompress_with_relevance(
             for prev_op in compactions:
                 prior_turns_covered.update(prev_op.turns_covered)
 
+            llm_kwargs: dict[str, Any] = {
+                "turn": turn,
+                "trace_ctx": trace_ctx,
+                "prefix_messages": head + middle,
+                "extra_valid_turns": prior_turns_covered,
+            }
+            if budget_tracker is not None:
+                llm_kwargs["budget_tracker"] = budget_tracker
+
             summary_text = await compress_with_llm_fn(
                 middle,
                 summary_budget,
-                turn=turn,
-                trace_ctx=trace_ctx,
-                prefix_messages=head + middle,
-                extra_valid_turns=prior_turns_covered,
+                **llm_kwargs,
             )
             summary_msg = Message(role=MessageRole.USER, content=summary_text)
             result = head + [summary_msg] + tail
@@ -1360,6 +1735,9 @@ async def acompress_with_relevance(
                 committed_op=committed_op,
                 reset_prune_boundary=reset_prune_boundary,
             )
+        except _CompressionBudgetSkipped:
+            # Warning already logged; fall back cleanly to zero-token keyword compression.
+            pass
         except Exception:
             logger.warning(
                 "LLM compression failed, falling back to keyword-based compression",
@@ -1443,6 +1821,7 @@ class _CompressionMixin:
         _compactions: list[CompactionOp]
         _committed_prune_boundary: int
         _last_compression_usage: Any
+        _last_compression_model_id: str | None
         last_decision: ContextDecision | None
 
         async def _emit_lifecycle(self, event: str, payload: Any) -> None: ...
@@ -1629,6 +2008,7 @@ class _CompressionMixin:
         p0_info: dict[int, int] | None = None,
         trace_ctx: Any = None,
         raw_index_offset: int = 0,
+        budget_tracker: Any = None,
     ) -> list[Message]:
         """Async compression: uses LLM when available, falls back to keyword-based."""
         outcome = await acompress_with_relevance(
@@ -1648,6 +2028,7 @@ class _CompressionMixin:
             p0_info=p0_info,
             trace_ctx=trace_ctx,
             raw_index_offset=raw_index_offset,
+            budget_tracker=budget_tracker,
         )
         if outcome.committed_op is not None:
             self._compactions = [outcome.committed_op]
@@ -1666,23 +2047,28 @@ class _CompressionMixin:
         trace_ctx: Any = None,
         prefix_messages: list[Message] | None = None,
         extra_valid_turns: set[int] | None = None,
+        budget_tracker: Any = None,
     ) -> str:
         """Use a cheap LLM to summarize middle messages semantically."""
         assert self._gateway is not None  # Caller must check
-        summary_text, usage, invalid_refs = await compress_with_llm(
-            messages,
-            budget_tokens,
-            gateway=self._gateway,
-            compression_model=self._compression_model,
-            goal=self._goal,
-            strategy=self._strategy,
-            recall_enabled=self._recall_enabled,
-            turn=turn,
-            trace_ctx=trace_ctx,
-            prefix_messages=prefix_messages,
-            extra_valid_turns=extra_valid_turns,
-            emit_lifecycle=self._emit_lifecycle,
+        summary_text, usage, invalid_refs, model_id = (
+            await _compress_with_llm_with_model(
+                messages,
+                budget_tokens,
+                gateway=self._gateway,
+                compression_model=self._compression_model,
+                goal=self._goal,
+                strategy=self._strategy,
+                recall_enabled=self._recall_enabled,
+                turn=turn,
+                trace_ctx=trace_ctx,
+                prefix_messages=prefix_messages,
+                extra_valid_turns=extra_valid_turns,
+                emit_lifecycle=self._emit_lifecycle,
+                budget_tracker=budget_tracker,
+            )
         )
         self._last_compression_usage = usage
+        self._last_compression_model_id = model_id
         self._last_invalid_summary_refs = invalid_refs
         return summary_text

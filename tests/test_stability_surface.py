@@ -83,11 +83,15 @@ def test_top_level_version_is_set() -> None:
 
 RUNTIME_METHODS = [
     "run",
+    "resume",
     "run_batch",
     "chat",
     "chain",
     "collaborate",
     "session",
+    "reset_budget",
+    "register_tool",
+    "tool_names",
     "close",
 ]
 

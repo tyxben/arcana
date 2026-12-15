@@ -477,6 +477,8 @@ class Runtime:
         run_id: str,
         *,
         additional_budget: Budget,
+        response_format: type[BaseModel] | None = None,
+        on_parse_error: Callable[[str, Exception], Any] | None = None,
     ) -> RunResult:
         """Resume a budget-paused run with additional budget.
 
@@ -498,6 +500,13 @@ class Runtime:
             run_id: The paused run's ID (``RunResult.run_id``).
             additional_budget: Extra budget granted on top of what the run
                 already spent.
+            response_format: Optional Pydantic model class for structured output.
+                When provided, enforces its JSON schema if none was persisted in
+                the checkpoint and parses the completed output into
+                ``result.parsed`` (and ``result.output``), matching ``run()``.
+            on_parse_error: Optional sync or async recovery callback
+                ``(raw_string, error) -> BaseModel | dict | None`` invoked if
+                structured-output validation fails on completion.
 
         Returns:
             RunResult for the continued run (``status`` may be "completed",
@@ -510,7 +519,13 @@ class Runtime:
             HashVerificationError: The checkpoint failed integrity
                 verification (tampered or corrupted).
         """
-        return await execute_resume(self, run_id, additional_budget=additional_budget)
+        return await execute_resume(
+            self,
+            run_id,
+            additional_budget=additional_budget,
+            response_format=response_format,
+            on_parse_error=on_parse_error,
+        )
 
     async def stream(
         self,
@@ -1189,6 +1204,67 @@ class Runtime:
             _confirmation_callback=confirmation_callback,
         )
 
+    def reset_budget(self) -> None:
+        """Reset cumulative runtime spend counters to zero.
+
+        Resets cumulative cost and token usage so ``budget_used_usd``,
+        ``tokens_used``, ``budget_remaining_usd``, and ``tokens_remaining``
+        start fresh against the configured :class:`Budget` policy. Designed
+        for long-running daemons performing periodic (e.g. midnight daily)
+        budget rollover without recreating the ``Runtime``.
+
+        Synchronous by design so sync helpers can call ``rt.reset_budget()``
+        directly without ``await``.
+        """
+        self._total_cost_usd = 0.0
+        self._total_tokens_used = 0
+
+    def register_tool(self, tool: Any) -> str:
+        """Register a tool on this live Runtime and return its canonical name.
+
+        Lazily initializes the runtime's ``ToolRegistry`` and ``ToolGateway``
+        (preserving ``permission_policy``, ``confirmation_handler``,
+        ``guardrails``, and ``trace_writer``) if the runtime was constructed
+        with no initial tools.
+
+        Accepts:
+            1. A ``ToolProvider`` instance (duck-typed via ``.spec`` and
+               ``.execute``), e.g. ``MCPToolProvider`` or a custom provider.
+            2. An :class:`arcana.Tool` wrapper instance.
+            3. An ``@arcana.tool``-decorated function or plain Python callable.
+
+        Returns:
+            The canonical registered tool name (``str``).
+        """
+        provider = self._coerce_tool_provider(tool, allow_plain_callable=True)
+        if provider is None:
+            raise TypeError(
+                f"Unsupported tool object of type {type(tool).__name__!r}. "
+                "Expected a ToolProvider, arcana.Tool, @arcana.tool function, "
+                "or callable."
+            )
+
+        if self._tool_gateway is None:
+            from arcana.tool_gateway.gateway import ToolGateway
+            from arcana.tool_gateway.registry import ToolRegistry
+
+            if self._tool_registry is None:
+                self._tool_registry = ToolRegistry()
+            self._tool_gateway = ToolGateway(
+                registry=self._tool_registry,
+                guardrails=list(self._tool_guardrails),
+                permission_policy=self._permission_policy,
+                confirmation_callback=self._confirmation_handler,
+                trace_writer=self._trace_writer,
+            )
+        elif self._tool_registry is None:
+            self._tool_registry = self._tool_gateway.registry
+
+        self._tool_gateway.registry.register(provider)
+        if self._tool_registry is not self._tool_gateway.registry:
+            self._tool_registry.register(provider)
+        return str(provider.spec.name)
+
     # ------------------------------------------------------------------
     # Properties
     # ------------------------------------------------------------------
@@ -1244,6 +1320,13 @@ class Runtime:
         return []
 
     @property
+    def tool_names(self) -> list[str]:
+        """List registered tool names from the runtime's tool gateway."""
+        if self._tool_gateway is not None:
+            return list(self._tool_gateway.registry.list_tools())
+        return []
+
+    @property
     def namespace(self) -> str | None:
         """The namespace for tenant isolation, or None."""
         return self._namespace
@@ -1265,23 +1348,138 @@ class Runtime:
             trace_writer=self._trace_writer,
         )
 
+    @staticmethod
+    def _build_callable_tool_spec(func: Callable[..., Any]) -> Any:
+        """Synthesize a ``ToolSpec`` for a plain Python callable without importing sdk."""
+        import inspect
+        from enum import Enum
+        from types import UnionType
+        from typing import Union, get_args, get_origin, get_type_hints
+
+        from arcana.contracts.tool import SideEffect, ToolSpec
+
+        def _ann_to_schema(ann: Any) -> dict[str, Any]:
+            if ann is inspect.Parameter.empty:
+                return {"type": "string"}
+            origin = get_origin(ann)
+            args = get_args(ann)
+            if origin is Union or origin is UnionType:
+                non_none = [a for a in args if a is not type(None)]
+                if len(non_none) == 1:
+                    inner = _ann_to_schema(non_none[0])
+                    if len(non_none) != len(args):
+                        inner = {**inner, "nullable": True}
+                    return inner
+                return {"anyOf": [_ann_to_schema(a) for a in args]}
+            if origin is list or ann is list:
+                schema: dict[str, Any] = {"type": "array"}
+                if args:
+                    schema["items"] = _ann_to_schema(args[0])
+                return schema
+            if origin is dict or ann is dict:
+                schema = {"type": "object"}
+                if len(args) == 2:
+                    schema["additionalProperties"] = _ann_to_schema(args[1])
+                return schema
+            if origin is Literal:
+                return {"enum": list(args)}
+            if isinstance(ann, type) and issubclass(ann, Enum):
+                return {"enum": [m.value for m in ann]}
+            if isinstance(ann, type) and issubclass(ann, BaseModel):
+                return ann.model_json_schema()
+            simple_map: dict[type, str] = {
+                str: "string",
+                int: "integer",
+                float: "number",
+                bool: "boolean",
+            }
+            if ann in simple_map:
+                return {"type": simple_map[ann]}
+            return {"type": "string"}
+
+        tool_name = getattr(func, "__name__", None) or type(func).__name__
+        tool_desc = getattr(func, "__doc__", None) or f"Tool: {tool_name}"
+        sig = inspect.signature(func)
+        try:
+            hints = get_type_hints(func)
+        except Exception:
+            hints = {}
+
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for param_name, param in sig.parameters.items():
+            if param_name in ("self", "cls"):
+                continue
+            annotation = hints.get(param_name, param.annotation)
+            properties[param_name] = _ann_to_schema(annotation)
+            if param.default is inspect.Parameter.empty:
+                required.append(param_name)
+
+        input_schema: dict[str, Any] = {"type": "object", "properties": properties}
+        if required:
+            input_schema["required"] = required
+
+        return ToolSpec(
+            name=tool_name,
+            description=tool_desc,
+            input_schema=input_schema,
+            side_effect=SideEffect.READ,
+        )
+
+    @classmethod
+    def _coerce_tool_provider(
+        cls,
+        tool: Any,
+        *,
+        allow_plain_callable: bool = False,
+    ) -> Any:
+        """Convert a ``ToolProvider``, ``Tool``, ``@tool`` fn, or callable into a provider."""
+        from arcana.tool_gateway.function_tool import _FunctionToolProvider
+
+        # 1. Duck-typed ToolProvider (e.g., MCPToolProvider or custom ToolProvider)
+        if hasattr(tool, "spec") and callable(getattr(tool, "execute", None)):
+            spec_obj = getattr(tool, "spec", None)
+            if getattr(spec_obj, "name", None):
+                return tool
+
+        # 2. arcana.Tool wrapper instance
+        if hasattr(tool, "_fn") and callable(tool._fn):
+            func = tool._fn
+            spec = getattr(tool, "_spec", None) or getattr(
+                func, "_arcana_tool_spec", None
+            )
+            if spec is None:
+                if not allow_plain_callable:
+                    return None
+                spec = cls._build_callable_tool_spec(func)
+            return _FunctionToolProvider(spec=spec, func=func)
+
+        # 3. @arcana.tool-decorated function
+        spec = getattr(tool, "_arcana_tool_spec", None)
+        if spec is not None:
+            func = getattr(tool, "_arcana_tool_func", tool)
+            return _FunctionToolProvider(spec=spec, func=func)
+
+        # 4. Plain Python callable (supported by register_tool())
+        if allow_plain_callable and callable(tool):
+            spec = cls._build_callable_tool_spec(tool)
+            return _FunctionToolProvider(spec=spec, func=tool)
+
+        return None
+
     def _setup_tools(
         self, tools: list[Callable]  # type: ignore[type-arg]
     ) -> tuple[Any, Any]:
-        """Setup tool registry + gateway from decorated functions."""
-        from arcana.tool_gateway.function_tool import _FunctionToolProvider
+        """Setup tool registry + gateway from decorated functions, Tool, or ToolProviders."""
         from arcana.tool_gateway.gateway import ToolGateway
         from arcana.tool_gateway.registry import ToolRegistry
 
         registry = ToolRegistry()
-        for func in tools:
-            # Support Tool wrapper instances
-            if hasattr(func, "_fn"):
-                func = func._fn
-            spec = getattr(func, "_arcana_tool_spec", None)
-            if spec is None:
+        for tool in tools:
+            provider = self._coerce_tool_provider(tool, allow_plain_callable=False)
+            if provider is None:
                 continue
-            registry.register(_FunctionToolProvider(spec=spec, func=func))
+            registry.register(provider)
 
         gateway = ToolGateway(
             registry=registry,
@@ -1318,7 +1516,6 @@ class Runtime:
         if not extra_tools and confirmation_handler is None:
             return self._tool_gateway
 
-        from arcana.tool_gateway.function_tool import _FunctionToolProvider
         from arcana.tool_gateway.gateway import ToolGateway
         from arcana.tool_gateway.registry import ToolRegistry
 
@@ -1332,13 +1529,11 @@ class Runtime:
                     registry.register(provider)
 
         registered_extra = False
-        for func in extra_tools or []:
-            if hasattr(func, "_fn"):
-                func = func._fn
-            spec = getattr(func, "_arcana_tool_spec", None)
-            if spec is None:
+        for tool in extra_tools or []:
+            provider = self._coerce_tool_provider(tool, allow_plain_callable=False)
+            if provider is None:
                 continue
-            registry.register(_FunctionToolProvider(spec=spec, func=func))
+            registry.register(provider)
             registered_extra = True
 
         if not registered_extra and confirmation_handler is None:

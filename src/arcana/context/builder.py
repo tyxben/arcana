@@ -21,6 +21,9 @@ from arcana.context.compression import (
 from arcana.context.compression import (
     _validate_summary_turn_refs as _validate_summary_turn_refs,
 )
+from arcana.context.compression import (
+    enforce_hard_window_ceiling as enforce_hard_window_ceiling,
+)
 from arcana.context.skill_injection import _SkillInjectionMixin
 from arcana.contracts.context import (
     ContextBlock,
@@ -116,10 +119,11 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         self._compactions: list[CompactionOp] = []
         self._committed_prune_boundary: int = 0
 
-        # Usage from the most recent LLM compression call, pending accounting
-        # by the agent (folded into reported cost + budget). None when the
-        # last build did no LLM compression.
+        # Usage and model ID from the most recent LLM compression call, pending
+        # accounting by the agent (folded into reported cost + budget). None
+        # when the last build did no LLM compression.
         self._last_compression_usage: Any = None
+        self._last_compression_model_id: str | None = None
 
         # Track whether memory has been injected into system prompt
         self._memory_injected: bool = False
@@ -153,6 +157,11 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
     @property
     def budget(self) -> TokenBudget:
         return self._budget
+
+    @property
+    def last_compression_model_id(self) -> str | None:
+        """Model ID used by the most recent LLM compression call, if any."""
+        return self._last_compression_model_id
 
     def consume_compression_usage(self) -> Any:
         """Return and clear usage from the last LLM compression call.
@@ -436,7 +445,19 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         strategy_name: str,
         turn: int,
     ) -> list[Message]:
-        """Build ContextReport with Phase 0 stats and inject skills + pins."""
+        """Enforce hard window ceiling if needed, build ContextReport, and inject skills + pins."""
+        if (
+            strategy_name != "passthrough"
+            and prep.effective_budget > 0
+            and sum(m.token_count for m in curated) > prep.effective_budget
+        ):
+            curated = enforce_hard_window_ceiling(
+                curated, max_tokens=prep.effective_budget
+            )
+            if self.last_decision is not None:
+                self.last_decision.budget_used = sum(m.token_count for m in curated)
+                self.last_decision.messages_out = len(curated)
+
         report = self._build_context_report(
             turn=turn,
             strategy_name=strategy_name,
@@ -497,9 +518,31 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         *,
         turn: int,
     ) -> list[Message]:
-        """Apply aggressive truncation fallback, record decision/report, and inject."""
+        """Apply aggressive truncation fallback, enforce hard ceiling, record decision/report, and inject."""
         curated = self._aggressive_truncate(prep.messages)
         per_index = self._aggressive_truncate_per_index(prep.messages, curated)
+        window_trimmed = False
+        if (
+            prep.effective_budget > 0
+            and sum(m.token_count for m in curated) > prep.effective_budget
+        ):
+            orig_id_to_index = {id(m): idx for idx, m in enumerate(prep.messages)}
+            kept_orig_indices = [orig_id_to_index.get(id(m)) for m in curated]
+            curated = enforce_hard_window_ceiling(
+                curated, max_tokens=prep.effective_budget
+            )
+            window_trimmed = True
+            for msg, orig_idx in zip(curated, kept_orig_indices, strict=True):
+                if orig_idx is not None and orig_idx in per_index:
+                    per_index[orig_idx]["token_count_after"] = msg.token_count
+
+        explanation = (
+            "Aggressive truncate: kept system + last "
+            f"{self._strategy.aggressive_keep_turns} turns"
+        )
+        if window_trimmed:
+            explanation += f" (enforced hard window ceiling <= {prep.effective_budget} tokens)"
+
         self.last_decision = ContextDecision(
             turn=turn,
             strategy="aggressive_truncate",
@@ -519,10 +562,7 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
                 default_outcome="kept",
                 default_reason="aggressive_truncate_kept",
             ),
-            explanation=(
-                "Aggressive truncate: kept system + last "
-                f"{self._strategy.aggressive_keep_turns} turns"
-            ),
+            explanation=explanation,
         )
         return self._finalize_report_and_inject(
             prep,
@@ -602,19 +642,22 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         tool_token_estimate: int = 0,
         turn: int = 0,
         trace_ctx: Any = None,
+        budget_tracker: Any = None,
     ) -> list[Message]:
         """Async version of build_conversation_context.
 
         When a gateway is configured and the middle section is large enough,
         uses LLM-based semantic compression instead of keyword truncation.
-        Falls back to sync compression if no gateway is set or on failure.
+        Falls back to sync compression if no gateway is set, if remaining
+        budget cannot afford the compression LLM call, or on failure.
 
         ``trace_ctx`` is forwarded to the compression LLM call so it is
         audited; its usage is recorded for the caller to account via
         :meth:`consume_compression_usage`.
         """
-        # Reset compression usage; set only if an LLM summarization runs.
+        # Reset compression usage/model; set only if an LLM summarization runs.
         self._last_compression_usage = None
+        self._last_compression_model_id = None
         prep = self._prepare_conversation_turn(
             messages,
             memory_context=memory_context,
@@ -642,6 +685,7 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
                 p0_info=prep.p0_info,
                 trace_ctx=trace_ctx,
                 raw_index_offset=prep.raw_index_offset,
+                budget_tracker=budget_tracker,
             )
             if prep.strategy_name == "aggressive_truncate":
                 result_total = sum(m.token_count for m in result)

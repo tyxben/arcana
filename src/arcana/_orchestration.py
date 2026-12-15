@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
@@ -415,6 +416,8 @@ async def execute_resume(
     run_id: str,
     *,
     additional_budget: Budget,
+    response_format: type[BaseModel] | None = None,
+    on_parse_error: Callable[[str, Exception], Any] | None = None,
 ) -> RunResult:
     """Resume a budget-paused run with additional budget from its latest checkpoint."""
     from arcana._agent_factory import (
@@ -487,6 +490,8 @@ async def execute_resume(
     saved_response_schema = saved_cfg.get("response_format_schema")
     if not isinstance(saved_response_schema, dict):
         saved_response_schema = None
+    if saved_response_schema is None and response_format is not None:
+        saved_response_schema = response_format.model_json_schema()
 
     saved_skills_raw = saved_cfg.get("skills")
     saved_skills = (
@@ -562,6 +567,51 @@ async def execute_resume(
         await runtime._events.emit("error", run_id=run_id, error=exc)
         raise
 
+    raw_output = state.working_memory.get(
+        "answer", state.working_memory.get("result", "")
+    )
+    from arcana.runtime._structured_output import (
+        clean_completion_markers,
+        validate_structured_output,
+    )
+
+    clean_output: Any = clean_completion_markers(raw_output)
+    parsed_model: BaseModel | None = None
+    status_str = state.status.value
+    success = status_str == "completed"
+
+    if success and response_format is not None:
+        outcome = await validate_structured_output(
+            raw_output,
+            response_format,
+            on_parse_error=on_parse_error,
+        )
+        if outcome.ok:
+            parsed_model = outcome.model
+            # Match Session.run(): output holds the validated model too
+            clean_output = outcome.model
+        else:
+            if outcome.error is not None:
+                logger.debug(
+                    "Structured output validation failed on resume for %s: %s",
+                    response_format.__name__,
+                    outcome.error,
+                )
+            clean_output = outcome.cleaned_raw
+            parsed_model = None
+            success = False
+            status_str = "failed"
+            state = state.model_copy(
+                update={
+                    "status": ExecutionStatus.FAILED,
+                    "last_error": (
+                        str(outcome.error)
+                        if outcome.error is not None
+                        else "Structured output validation failed"
+                    ),
+                }
+            )
+
     # Persist the terminal state so a later resume() sees this run is no
     # longer paused (resume-of-completed is a clear error). A re-paused
     # run already wrote its own "budget_paused" checkpoint.
@@ -573,9 +623,10 @@ async def execute_resume(
         )
 
     result = RunResult(
-        output=state.working_memory.get("answer", state.working_memory.get("result", "")),
-        success=state.status.value == "completed",
-        status=state.status.value,
+        output=clean_output,
+        parsed=parsed_model,
+        success=success,
+        status=status_str,
         steps=state.current_step,
         tokens_used=state.tokens_used,
         cost_usd=state.cost_usd,

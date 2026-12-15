@@ -76,7 +76,9 @@ EXPECTED_RUNTIME_PUBLIC = frozenset(
         "chain",
         "run_batch",
         "budget_scope",
+        "reset_budget",
         "collaborate",
+        "register_tool",
         # Deprecated graph helpers (preserved for backward compat)
         "graph",
         "make_llm_node",
@@ -89,6 +91,7 @@ EXPECTED_RUNTIME_PUBLIC = frozenset(
         "providers",
         "fallback_order",
         "tools",
+        "tool_names",
         "namespace",
         "memory",
     }

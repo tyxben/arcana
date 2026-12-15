@@ -12,7 +12,7 @@ from collections.abc import AsyncGenerator, Callable
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from arcana.contracts.lifecycle import RunEndStats
 from arcana.contracts.streaming import StreamEvent
@@ -31,6 +31,10 @@ class ChatResponse(BaseModel):
     tokens_used: int = 0
     cost_usd: float = 0.0
     context_report: Any = None  # ContextReport | None
+    run_id: str | None = None
+    parsed: Any = None
+    stop_reason: str | None = None
+    rejected_tools: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class _PoolTaggedTraceWriter:
@@ -208,6 +212,8 @@ class ChatSession:
         message: str,
         *,
         images: list[str] | None = None,
+        response_format: type[BaseModel] | None = None,
+        on_parse_error: Callable[[str, Exception], Any] | None = None,
     ) -> ChatResponse:
         """Send a message and get the agent's response.
 
@@ -220,9 +226,19 @@ class ChatSession:
             message: The user's message text.
             images: Optional list of image inputs (URLs, file paths, or
                 data URIs) to include with this message.
+            response_format: Optional Pydantic model class for structured
+                output. When provided, its JSON schema is passed via
+                ``RunOptions`` and the final answer is parsed into
+                ``ChatResponse.parsed``.
+            on_parse_error: Optional sync or async callback
+                ``(raw_string, error) -> BaseModel | dict | None`` invoked
+                when structured-output validation fails.
 
         Returns:
-            ChatResponse with the agent's reply and usage metrics.
+            ChatResponse with the agent's reply, usage metrics, ``run_id``,
+            ``parsed`` model (when ``response_format`` is set),
+            ``stop_reason``, and any ``rejected_tools`` from confirmation
+            denials during the turn.
         """
         from arcana.contracts.llm import Message, MessageRole
         from arcana.contracts.streaming import StreamEventType
@@ -246,20 +262,97 @@ class ChatSession:
 
         try:
             # 2. Build ConversationAgent for this send()
-            agent = self._build_agent(message)
+            response_format_schema: dict[str, Any] | None = (
+                response_format.model_json_schema()
+                if response_format is not None
+                else None
+            )
+            agent = self._build_agent(
+                message,
+                response_format_schema=response_format_schema,
+            )
 
             # 3. Run agent (consume all stream events)
             tool_calls_made = 0
+            rejected_tools: list[dict[str, Any]] = []
+            run_complete_status: str | None = None
+            stream_run_id: str | None = None
             async for event in agent.astream(message):
+                if event.run_id and stream_run_id is None:
+                    stream_run_id = event.run_id
                 if event.event_type == StreamEventType.TOOL_END:
                     tool_calls_made += 1
+                elif event.event_type == StreamEventType.TOOL_RESULT and isinstance(
+                    event.tool_result_data, dict
+                ):
+                    err = event.tool_result_data.get("error")
+                    if (
+                        isinstance(err, dict)
+                        and err.get("code") == "CONFIRMATION_REJECTED"
+                    ):
+                        rejected_tools.append(
+                            {
+                                "tool": str(
+                                    event.tool_result_data.get("name")
+                                    or event.tool_name
+                                    or ""
+                                ),
+                                "code": "CONFIRMATION_REJECTED",
+                                "message": str(err.get("message") or ""),
+                            }
+                        )
+                elif event.event_type == StreamEventType.RUN_COMPLETE:
+                    if event.status is not None:
+                        run_complete_status = event.status
+                    if event.run_id:
+                        stream_run_id = event.run_id
 
             # 4. Extract results from agent state
             state = agent._state
             turn_tokens = state.tokens_used if state else 0
             turn_cost = state.cost_usd if state else 0.0
             answer = state.working_memory.get("answer", "") if state else ""
-            self._last_run_id = state.run_id if state else ""
+            raw_state_run_id = state.run_id if state else None
+            resolved_run_id: str | None = (
+                raw_state_run_id
+                if isinstance(raw_state_run_id, str) and raw_state_run_id
+                else stream_run_id
+            )
+            self._last_run_id = resolved_run_id or ""
+
+            stop_reason: str | None = None
+            if state is not None:
+                raw_status = getattr(getattr(state, "status", None), "value", None)
+                status_val = raw_status if isinstance(raw_status, str) else None
+                if (
+                    status_val == "failed"
+                    and isinstance(state.last_error, str)
+                    and "max_turns" in state.last_error
+                ):
+                    stop_reason = "max_turns"
+                elif status_val is not None:
+                    stop_reason = status_val
+            if stop_reason is None and run_complete_status is not None:
+                stop_reason = run_complete_status
+
+            parsed_model: Any = None
+            if response_format is not None and (
+                state is None or state.status.value == "completed"
+            ):
+                from arcana.runtime._structured_output import (
+                    validate_structured_output,
+                )
+
+                outcome = await validate_structured_output(
+                    answer,
+                    response_format,
+                    on_parse_error=on_parse_error,
+                )
+                if outcome.ok:
+                    parsed_model = outcome.model
+                else:
+                    parsed_model = None
+                    stop_reason = "failed"
 
             # 5. Update persistent state from agent's final messages & cognitive log
             self._messages = agent.final_messages
@@ -280,6 +373,10 @@ class ChatSession:
                 tokens_used=turn_tokens,
                 cost_usd=turn_cost,
                 context_report=context_report,
+                run_id=resolved_run_id,
+                parsed=parsed_model,
+                stop_reason=stop_reason,
+                rejected_tools=rejected_tools,
             )
         except Exception as exc:
             # Roll back the user message appended in step 1. The agent works
@@ -364,7 +461,12 @@ class ChatSession:
     # Agent builder
     # ------------------------------------------------------------------
 
-    def _build_agent(self, goal: str) -> Any:
+    def _build_agent(
+        self,
+        goal: str,
+        *,
+        response_format_schema: dict[str, Any] | None = None,
+    ) -> Any:
         """Build a ConversationAgent for a single send/stream call."""
         from arcana._agent_factory import RunOptions, assemble_agent_for_runtime
 
@@ -418,6 +520,7 @@ class ChatSession:
             run_options=RunOptions(
                 max_turns=self._max_turns,
                 system_prompt=self._system_prompt,
+                response_format_schema=response_format_schema,
                 initial_messages=list(self._messages),  # Copy
                 input_handler=self._input_handler,
                 cognitive_primitives=list(self._resolve_cognitive_primitives()),

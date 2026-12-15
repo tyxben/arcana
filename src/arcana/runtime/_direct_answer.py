@@ -12,16 +12,17 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import AsyncGenerator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from arcana.contracts.intent import IntentType
-from arcana.contracts.llm import LLMResponse, TokenUsage
+from arcana.contracts.llm import LLMResponse, ModelConfig, TokenUsage
 from arcana.contracts.state import AgentState, ExecutionStatus
 from arcana.contracts.streaming import StreamEvent
 from arcana.contracts.trace import TraceContext
 from arcana.gateway.base import BudgetExceededError
 from arcana.utils.hashing import canonical_hash
+from arcana.utils.models import estimate_preflight_cost
 
 if TYPE_CHECKING:
     from arcana.runtime.conversation import ConversationAgent
@@ -32,6 +33,107 @@ logger = logging.getLogger("arcana.runtime.conversation")
 # RuleBasedClassifier deliberately returns 0.5 for direct-looking questions when
 # tools are available, so those stay in the agent loop where tools can be used.
 DIRECT_ANSWER_CONFIDENCE_THRESHOLD = 0.6
+
+# Minimum output token floor for per-call ``ModelConfig.max_tokens`` clamping so
+# tiny-budget test cases (e.g. ``Budget(max_tokens=1)``) hit normal
+# ``BudgetExceededError`` rather than sending degenerate tiny output caps.
+_MIN_CLAMPED_OUTPUT_TOKENS = 256
+
+
+def clamp_config_max_tokens(
+    config: ModelConfig,
+    budget_tracker: Any,
+    estimated_input_tokens: int,
+) -> ModelConfig:
+    """Clamp per-call ``ModelConfig.max_tokens`` to remaining token headroom.
+
+    Returns a copy of ``config`` with ``max_tokens`` clamped to
+    ``tokens_remaining - estimated_input_tokens`` whenever that room is at
+    least ``256`` and smaller than ``config.max_tokens``. Never mutates the
+    input ``ModelConfig`` in place.
+    """
+    if budget_tracker is None:
+        return config
+    tokens_remaining = getattr(budget_tracker, "tokens_remaining", None)
+    if not isinstance(tokens_remaining, int) or isinstance(tokens_remaining, bool):
+        return config
+    output_room = tokens_remaining - max(0, estimated_input_tokens)
+    if output_room >= _MIN_CLAMPED_OUTPUT_TOKENS and config.max_tokens > output_room:
+        return config.model_copy(update={"max_tokens": output_room})
+    return config
+
+
+def run_preflight_budget_check(
+    budget_tracker: Any,
+    estimated_input_tokens: int,
+    *,
+    model_id: str | None = None,
+    enforce_tokens: bool = True,
+    cost_label: str = "next call",
+) -> None:
+    """Run model-aware pre-flight budget enforcement (tokens, cost, time).
+
+    Calls ``budget_tracker.check_preflight(..., reserved_output_tokens=0,
+    model_id=model_id)`` when ``enforce_tokens`` is True, and falls back to
+    cost + time pre-flight only when ``enforce_tokens`` is False (e.g. turn 0
+    under tiny synthetic test token caps). Preserves ``"spent so far:"``
+    wording on cost errors for backward compatibility.
+    """
+    try:
+        if enforce_tokens and hasattr(budget_tracker, "check_preflight"):
+            budget_tracker.check_preflight(
+                estimated_input_tokens,
+                reserved_output_tokens=0,
+                model_id=model_id,
+            )
+            return
+
+        est_input_cost, _ = estimate_preflight_cost(
+            estimated_input_tokens=estimated_input_tokens,
+            reserved_output_tokens=0,
+            model_id=model_id,
+        )
+        if not budget_tracker.can_afford(
+            estimated_tokens=estimated_input_tokens if enforce_tokens else 0,
+            estimated_cost=est_input_cost,
+        ):
+            if (
+                budget_tracker.max_cost_usd is not None
+                and (budget_tracker.cost_usd + est_input_cost)
+                > budget_tracker.max_cost_usd
+            ):
+                raise BudgetExceededError(
+                    f"Estimated {cost_label} input cost (${est_input_cost:.5f}) would exceed "
+                    f"cost budget (spent so far: ${budget_tracker.cost_usd:.5f} / "
+                    f"limit: ${budget_tracker.max_cost_usd:.5f}).",
+                    budget_type="cost",
+                )
+            raise BudgetExceededError(
+                f"Estimated {cost_label} input tokens ({estimated_input_tokens:,}) would exceed "
+                f"token budget (used so far: {budget_tracker.tokens_used:,} / "
+                f"limit: {budget_tracker.max_tokens:,}).",
+                budget_type="tokens",
+            )
+        if hasattr(budget_tracker, "check_preflight"):
+            budget_tracker.check_preflight(
+                0,
+                reserved_output_tokens=0,
+                model_id=model_id,
+            )
+    except BudgetExceededError as exc:
+        if exc.budget_type == "cost" and "spent so far:" not in str(exc):
+            est_input_cost, _ = estimate_preflight_cost(
+                estimated_input_tokens=estimated_input_tokens,
+                reserved_output_tokens=0,
+                model_id=model_id,
+            )
+            raise BudgetExceededError(
+                f"Estimated {cost_label} input cost (${est_input_cost:.5f}) would exceed "
+                f"cost budget (spent so far: ${budget_tracker.cost_usd:.5f} / "
+                f"limit: ${budget_tracker.max_cost_usd or 0.0:.5f}).",
+                budget_type="cost",
+            ) from None
+        raise
 
 
 def normalize_zero_usage_response(response: LLMResponse) -> LLMResponse:
@@ -137,21 +239,14 @@ async def run_direct_answer_stream(
         agent.budget_tracker.check_budget()
         sys_text = agent.system_prompt or "You are a helpful assistant."
         est_input_tokens = estimate_tokens(sys_text) + estimate_tokens(goal)
-        est_input_cost = TokenUsage(
-            prompt_tokens=est_input_tokens,
-            completion_tokens=0,
-            total_tokens=est_input_tokens,
-        ).cost_estimate
-        if not agent.budget_tracker.can_afford(
-            estimated_tokens=0,
-            estimated_cost=est_input_cost,
-        ):
-            raise BudgetExceededError(
-                f"Estimated direct-answer input cost (${est_input_cost:.5f}) would exceed "
-                f"cost budget (spent so far: ${agent.budget_tracker.cost_usd:.5f} / "
-                f"limit: ${agent.budget_tracker.max_cost_usd:.5f}).",
-                budget_type="cost",
-            )
+        run_preflight_budget_check(
+            agent.budget_tracker,
+            est_input_tokens,
+            model_id=config.model_id,
+            enforce_tokens=True,
+            cost_label="direct-answer",
+        )
+        config = clamp_config_max_tokens(config, agent.budget_tracker, est_input_tokens)
         agent.budget_tracker.consume_iteration()
 
     executor = DirectExecutor()
@@ -213,9 +308,10 @@ async def run_direct_answer_stream(
     cost_usd = 0.0
     if response.usage:
         tokens_used = response.usage.total_tokens
+        resp_model_id = response.model or config.model_id
+        cost_usd = response.usage.cost_for_model(resp_model_id)
         if agent.budget_tracker:
-            agent.budget_tracker.add_usage(response.usage)
-            cost_usd = agent.budget_tracker.cost_usd
+            agent.budget_tracker.add_usage(response.usage, model_id=resp_model_id)
 
     state = AgentState(
         run_id=run_id,
@@ -238,16 +334,18 @@ async def run_direct_answer_stream(
         failed=False,
     )
 
-    if (
-        agent.budget_tracker
-        and agent.budget_tracker.max_cost_usd is not None
-        and agent.budget_tracker.cost_usd > agent.budget_tracker.max_cost_usd
-    ):
-        raise BudgetExceededError(
-            f"Cost budget exceeded: spent ${agent.budget_tracker.cost_usd:.5f} "
-            f"/ limit ${agent.budget_tracker.max_cost_usd:.5f}.",
-            budget_type="cost",
-        )
+    if agent.budget_tracker:
+        if hasattr(agent.budget_tracker, "check_cost_budget"):
+            agent.budget_tracker.check_cost_budget()
+        elif (
+            agent.budget_tracker.max_cost_usd is not None
+            and agent.budget_tracker.cost_usd > agent.budget_tracker.max_cost_usd
+        ):
+            raise BudgetExceededError(
+                f"Cost budget exceeded: spent ${agent.budget_tracker.cost_usd:.5f} "
+                f"/ limit ${agent.budget_tracker.max_cost_usd:.5f}.",
+                budget_type="cost",
+            )
 
     yield agent._events.emit_step_complete(run_id=run_id, content=answer)
     yield agent._events.emit_run_complete(run_id=run_id, state=state)
