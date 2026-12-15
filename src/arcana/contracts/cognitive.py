@@ -24,7 +24,7 @@ import hashlib
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 _RECALL_REF_RE = re.compile(r"^t(\d+)(?:#c(\d+))?$")
 
@@ -116,6 +116,7 @@ class RecallResult(BaseModel):
     returned_range: tuple[int, int] | None = None
     truncated: bool = False
     next_offset: int | None = None
+    _paginated_index: int | None = PrivateAttr(default=None)
 
 
 # ---------------------------------------------------------------------------

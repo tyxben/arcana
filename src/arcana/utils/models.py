@@ -83,6 +83,18 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         output_cost_per_1m=120.00,
         cache_read_cost_per_1m=1.50,
     ),
+    "gpt-5.2-pro": ModelCapabilities(
+        is_reasoning=True,
+        default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
+        supports_temperature=False,
+        fixed_temperature=1.0,
+        supports_json_schema=True,
+        context_window=256_000,
+        use_max_completion_tokens=True,
+        input_cost_per_1m=21.00,
+        output_cost_per_1m=168.00,
+        cache_read_cost_per_1m=2.10,
+    ),
     "gpt-5-mini": ModelCapabilities(
         is_reasoning=True,
         default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
@@ -325,6 +337,16 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         cache_read_cost_per_1m=0.07,
     ),
     # Google Gemini 2.5 & 3.x
+    "gemini-3-flash": ModelCapabilities(
+        is_reasoning=True,
+        default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
+        supports_temperature=True,
+        supports_json_schema=True,
+        context_window=1_000_000,
+        input_cost_per_1m=0.50,
+        output_cost_per_1m=3.00,
+        cache_read_cost_per_1m=0.125,
+    ),
     "gemini-3": ModelCapabilities(
         is_reasoning=True,
         default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,
@@ -401,6 +423,24 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         cache_read_cost_per_1m=0.15,
     ),
     # Anthropic Claude
+    "claude-opus-4-7": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=5.00,
+        output_cost_per_1m=25.00,
+        cache_read_cost_per_1m=0.50,
+        cache_write_cost_per_1m=6.25,
+    ),
+    "claude-opus-4-6": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=5.00,
+        output_cost_per_1m=25.00,
+        cache_read_cost_per_1m=0.50,
+        cache_write_cost_per_1m=6.25,
+    ),
     "claude-opus-4-5": ModelCapabilities(
         is_reasoning=False,
         supports_temperature=True,

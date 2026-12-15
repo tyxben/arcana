@@ -123,6 +123,15 @@ def register_mcp_tools(
                 )
                 continue
 
+            existing = registry.get(arcana_spec.name)
+            if existing is not None:
+                existing_prov = getattr(existing.spec, "provenance", None)
+                if existing_prov is None or existing_prov.origin != "mcp":
+                    raise ValueError(
+                        f"MCP tool '{arcana_spec.name}' from server '{server_name}' "
+                        f"conflicts with an existing non-MCP local tool '{arcana_spec.name}'."
+                    )
+
             provider = MCPToolProvider(
                 client=client,
                 server_name=server_name,
@@ -360,6 +369,15 @@ async def setup_mcp_tools(
             removed_count=len(removed),
             admitted_count=len(admitted),
         )
+
+    seen_names: set[str] = set()
+    for cfg in configs:
+        if cfg.name in seen_names:
+            raise ValueError(
+                f"Duplicate MCP server name {cfg.name!r} in configs; "
+                "each server config must have a unique name."
+            )
+        seen_names.add(cfg.name)
 
     client = MCPClient(on_tools_changed=_on_tools_changed)
     connected_servers: list[str] = []

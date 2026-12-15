@@ -47,14 +47,18 @@ All notable changes to Arcana will be documented in this file.
     remaining window) without breaking atomic `tool_use`/`tool_result` pairs or
     dropping pinned system messages.
 - **MCP production hardening** (`arcana.contracts.mcp`, `arcana.mcp.client`,
-  `arcana.mcp.setup`, `arcana.mcp.transport.stdio`):
-  - Added `alias="inputSchema"` (`populate_by_name=True`) on `MCPToolSpec` so
-    real MCP servers' camelCase `tools/list` parameter schemas are preserved.
+  `arcana.mcp.setup`, `arcana.mcp.transport.stdio`, `arcana.tool_gateway.validators`):
+  - Added `validation_alias=AliasChoices("inputSchema", "input_schema")`
+    (`populate_by_name=True`) on `MCPToolSpec` so real MCP servers' camelCase
+    `tools/list` parameter schemas are preserved, and added JSON Schema union
+    type list support (e.g. `["string", "null"]`) in tool argument validation.
   - Wrapped `MCPConnection.connect()`, `MCPClient.connect()` (including
     `list_tools()`), `setup_mcp_tools(..., continue_on_error=False)` multi-server
     rollback, and `StdioTransport.close()` in `BaseException` cleanup so
-    failures, timeouts, or cancellation never leak orphan subprocesses; replaced
-    hardcoded `clientInfo.version` `"0.1.0"` with dynamic package version lookup.
+    failures, timeouts, or cancellation never leak orphan subprocesses; rejected
+    duplicate server names and prevented MCP imports from silently overwriting
+    existing local tools; replaced hardcoded `clientInfo.version` `"0.1.0"` with
+    dynamic package version lookup.
   - Added `setup_mcp_tools(..., continue_on_error: bool = False, read_only_tools: dict[str, set[str]] | None = None)`
     for per-server graceful degradation, per-tool malformed-schema isolation,
     safe `tools/list_changed` refresh handling, and explicit operator read-only
@@ -95,10 +99,12 @@ All notable changes to Arcana will be documented in this file.
   with cache-read discounts applied). Review tight `Budget(max_cost_usd=...)`
   limits and downstream billing alerts before upgrading.
 - **Pre-flight enforcement & output clamping**: Requests whose estimated input
-  plus minimum 256-token output headroom exceed remaining token or USD budget
-  now fail fast (or pause under `on_budget_exceeded="pause"`) before hitting
-  the provider, and per-call `max_tokens` is clamped to remaining window,
-  token, and USD headroom.
+  plus minimum output headroom (128 tokens for main/direct calls, 256 tokens for
+  compression; turn-0 token pre-flight is relaxed only for synthetic tiny caps
+  `max_tokens < 256`) exceed remaining token or USD budget now fail fast (or
+  pause under `on_budget_exceeded="pause"`) before hitting the provider, and
+  per-call `max_tokens` is clamped to remaining context window (preserving
+  `response_reserve`), token, and USD headroom.
 - **`minimax-m2*` capability defaults**: Added explicit `minimax-m2` capability
   entry (`is_reasoning=True`, `default_max_tokens=16384`, `default_timeout_ms=120000`,
   `supports_json_schema=False`).

@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 ASK_USER_TOOL_NAME = "ask_user"
 
@@ -158,6 +158,7 @@ class ToolResult(BaseModel):
     # Execution metadata
     duration_ms: int | None = None
     retry_count: int = 0
+    _recall_target_index: int | None = PrivateAttr(default=None)
 
     @property
     def output_str(self) -> str:

@@ -569,10 +569,20 @@ async def execute_resume(
 
     goal = saved.goal or ""
     await runtime._events.emit("run_start", run_id=run_id, goal=goal)
+    rolled_up = False
     try:
         state = await agent.resume(run_id)
-    except Exception as exc:
-        await runtime._events.emit("error", run_id=run_id, error=exc)
+    except BaseException as exc:
+        # Roll up any incremental spend that occurred before failure/cancellation
+        # so Runtime cumulative totals match provider billing (parity with run/stream).
+        partial = getattr(agent, "_state", None)
+        if partial is not None and not rolled_up:
+            d_tok = max(0, partial.tokens_used - saved.tokens_used)
+            d_cost = max(0.0, partial.cost_usd - saved.cost_usd)
+            runtime._record_usage(d_tok, d_cost)
+            rolled_up = True
+        if isinstance(exc, Exception):
+            await runtime._events.emit("error", run_id=run_id, error=exc)
         raise
 
     raw_output = state.working_memory.get(
@@ -643,10 +653,12 @@ async def execute_resume(
     )
     # Accumulate only the post-resume delta: the paused run already
     # accounted its own usage into the runtime totals.
-    runtime._record_usage(
-        result.tokens_used - saved.tokens_used,
-        result.cost_usd - saved.cost_usd,
-    )
+    if not rolled_up:
+        runtime._record_usage(
+            result.tokens_used - saved.tokens_used,
+            result.cost_usd - saved.cost_usd,
+        )
+        rolled_up = True
 
     await runtime._events.emit(
         "run_end",

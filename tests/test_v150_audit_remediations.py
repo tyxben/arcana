@@ -61,20 +61,27 @@ from arcana.contracts.llm import (
 )
 from arcana.contracts.mcp import MCPMessage, MCPServerConfig, MCPToolSpec
 from arcana.contracts.state import ExecutionStatus
-from arcana.contracts.tool import SideEffect
+from arcana.contracts.streaming import StreamEventType
+from arcana.contracts.tool import SideEffect, ToolSpec
 from arcana.gateway.base import BudgetExceededError
 from arcana.gateway.budget import BudgetTracker
 from arcana.gateway.registry import ModelGatewayRegistry
-from arcana.mcp.client import MCPConnection
+from arcana.mcp.client import MCPClient, MCPConnection
 from arcana.mcp.setup import setup_mcp_tools
 from arcana.mcp.transport.stdio import StdioTransport
-from arcana.runtime._direct_answer import clamp_config_max_tokens
+from arcana.runtime._direct_answer import (
+    calibrate_token_ratio,
+    clamp_config_max_tokens,
+    run_preflight_budget_check,
+)
 from arcana.runtime._tool_runner import _fit_recall_json_within_limit
-from arcana.runtime.cognitive import _paginate_recalled_messages
+from arcana.runtime.cognitive import CognitiveHandler, _paginate_recalled_messages
 from arcana.runtime.conversation import ConversationAgent
 from arcana.storage.sqlite import SQLiteStorageBackend
 from arcana.tool_gateway.registry import ToolRegistry
+from arcana.tool_gateway.validators import check_types, validate_arguments
 from arcana.utils.models import estimate_usage_cost, get_model_capabilities
+from arcana.utils.tokens import estimate_tokens
 
 
 class _ScriptedProvider:
@@ -128,6 +135,7 @@ def _make_runtime(
     on_budget_exceeded: str = "raise",
     storage: Any = None,
     max_context_tokens: int | None = None,
+    context_strategy: arcana.ContextStrategy | None = None,
 ) -> arcana.Runtime:
     cfg_kwargs: dict[str, Any] = {
         "default_provider": provider.provider_name,
@@ -140,6 +148,7 @@ def _make_runtime(
         budget=budget,
         on_budget_exceeded=on_budget_exceeded,  # type: ignore[arg-type]
         storage=storage,
+        context_strategy=context_strategy,
         config=arcana.RuntimeConfig(**cfg_kwargs),
     )
     rt._gateway.register(provider.provider_name, provider)  # type: ignore[arg-type]
@@ -753,3 +762,535 @@ class TestWindowPricingAndResumeHardening:
             assert saved_state["status"] == ExecutionStatus.PAUSED.value
         finally:
             await storage.close()
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Independent Audit Regressions (Codex 0.177.4 & Claude Code Round 2)
+# ---------------------------------------------------------------------------
+
+
+class TestRound2AuditRemediations:
+    @pytest.mark.asyncio
+    async def test_default_runtime_full_window_never_crushes_max_tokens_to_128(self) -> None:
+        """Claude N-P1-1: Default Runtime (no Budget) at 128k full window keeps max_tokens=4096."""
+        # Direct unit check: raw_input=124k (128k - 4k reserve), est_input=133.9k (> 128k)
+        cfg = ModelConfig(provider="anthropic", model_id="claude-sonnet-4-20250514", max_tokens=4096)
+        clamped = clamp_config_max_tokens(
+            cfg,
+            None,
+            133_920,
+            max_context_tokens=128_000,
+            window_input_tokens=124_000,
+            response_reserve=4096,
+            model_id="claude-sonnet-4-20250514",
+        )
+        assert clamped.max_tokens == 4096
+
+        # End-to-end multi-turn Runtime with 5 x 110KB tool results and default Runtime budget
+        @arcana.tool(side_effect=SideEffect.READ)
+        def read_chunk(idx: int) -> str:
+            return f"chunk-{idx} " + ("alpha beta gamma delta " * 4800)
+
+        main_responses = [
+            LLMResponse(
+                content=f"Reading chunk {i}",
+                tool_calls=[
+                    ToolCallRequest(
+                        id=f"c{i}", name="read_chunk", arguments=json.dumps({"idx": i})
+                    )
+                ],
+                usage=TokenUsage(
+                    prompt_tokens=10_000 * i,
+                    completion_tokens=50,
+                    total_tokens=10_000 * i + 50,
+                ),
+                model="claude-sonnet-4-20250514",
+                finish_reason="tool_calls",
+            )
+            for i in range(1, 6)
+        ] + [
+            LLMResponse(
+                content="All chunks analyzed.",
+                usage=TokenUsage(
+                    prompt_tokens=60_000, completion_tokens=200, total_tokens=60_200
+                ),
+                model="claude-sonnet-4-20250514",
+                finish_reason="stop",
+            )
+        ]
+
+        class _CompressionAwareProvider(_ScriptedProvider):
+            def __init__(self, responses: list[LLMResponse]) -> None:
+                super().__init__(
+                    responses,
+                    provider_name="anthropic",
+                    default_model="claude-sonnet-4-20250514",
+                )
+                self.main_configs: list[ModelConfig] = []
+
+            async def generate(
+                self, request: LLMRequest, config: ModelConfig, trace_ctx: Any = None
+            ) -> LLMResponse:
+                if request.tools is None:
+                    # LLM compression call
+                    return LLMResponse(
+                        content="Compressed summary of earlier chunks.",
+                        usage=TokenUsage(prompt_tokens=500, completion_tokens=80, total_tokens=580),
+                        model="claude-sonnet-4-20250514",
+                        finish_reason="stop",
+                    )
+                self.main_configs.append(config)
+                return await super().generate(request, config, trace_ctx)
+
+        provider = _CompressionAwareProvider(main_responses)
+        rt = _make_runtime(
+            provider,
+            tools=[read_chunk],
+            budget=None,
+            max_context_tokens=128_000,
+        )
+        res = await rt.run("Read five chunks and summarize.", auto_route=False)
+        assert res.success is True
+        assert len(provider.main_configs) == 6
+        for turn_cfg in provider.main_configs:
+            assert turn_cfg.max_tokens >= 4096
+
+    def test_recall_equal_length_tail_slice_preserves_target_over_sibling(self) -> None:
+        """Claude N-P2-1: explicit target_index avoids confusing equal-length sibling with tail."""
+        handler = CognitiveHandler(enabled={"recall"})
+        handler.record_turn(
+            1,
+            [
+                {"role": "assistant", "content": "Calling two tools"},
+                {"role": "tool", "tool_call_id": "1", "content": "A" * 20_000},
+                {"role": "tool", "tool_call_id": "2", "content": "B" * 4_000},
+            ],
+        )
+        res = handler.handle_recall(
+            arcana.contracts.cognitive.RecallRequest(turn=1, offset=16_000, limit=8_000)
+        )
+        assert res.found is True
+        assert res._paginated_index == 1
+        raw = json.dumps(res.model_dump(), ensure_ascii=False)
+        # Force _fit_recall_json_within_limit to trim when sibling + target exceed max_chars
+        fitted = _fit_recall_json_within_limit(
+            raw, 5_000, target_index=res._paginated_index
+        )
+        assert len(fitted) <= 5_000
+        parsed = json.loads(fitted)
+        assert parsed["messages"][1]["content"] == "A" * 4_000
+        assert parsed["next_offset"] is None
+        assert "t1#c2" in parsed["messages"][2]["content"]
+
+    def test_recall_intermediate_page_preserves_sibling_refs_in_stubs_and_note(self) -> None:
+        """Claude N-P2-2: multi-page turn recall retains t1#cM refs in both stubs and note."""
+        msgs = [
+            {"role": "assistant", "content": "Calling five tools"},
+            {"role": "tool", "tool_call_id": "1", "content": "A" * 15_000},
+            {"role": "tool", "tool_call_id": "2", "content": "B" * 15_000},
+            {"role": "tool", "tool_call_id": "3", "content": "C" * 15_000},
+            {"role": "tool", "tool_call_id": "4", "content": "D" * 15_000},
+            {"role": "tool", "tool_call_id": "5", "content": "E" * 50_000},
+        ]
+        paged, total_c, stored_c, ret_range, trunc, nxt, note = _paginate_recalled_messages(
+            msgs, offset=0, limit=8_000, turn=1
+        )
+        raw = json.dumps(
+            {
+                "turn": 1,
+                "found": True,
+                "messages": paged,
+                "total_chars": total_c,
+                "stored_chars": stored_c,
+                "returned_range": list(ret_range),
+                "truncated": trunc,
+                "next_offset": nxt,
+                "note": note,
+            },
+            ensure_ascii=False,
+        )
+        fitted = _fit_recall_json_within_limit(raw, 8_000, target_index=5)
+        assert len(fitted) <= 8_000
+        parsed = json.loads(fitted)
+        assert parsed["next_offset"] is not None and parsed["next_offset"] > 0
+        for ref_id, msg_idx in (("t1#c1", 1), ("t1#c2", 2), ("t1#c3", 3), ("t1#c4", 4)):
+            assert ref_id in parsed["messages"][msg_idx]["content"]
+            assert ref_id in (parsed["note"] or "")
+
+    def test_recall_many_small_siblings_compacted_within_limit(self) -> None:
+        """Codex N4: 32 x 256-char siblings under limit=16 stay tightly bounded with refs."""
+        msgs = [{"role": "assistant", "content": "Batch"}] + [
+            {"role": "tool", "tool_call_id": str(i), "content": f"item{i:02d}:" + ("x" * 249)}
+            for i in range(1, 33)
+        ]
+        paged, total_c, stored_c, ret_range, trunc, nxt, note = _paginate_recalled_messages(
+            msgs, offset=0, limit=16, turn=2
+        )
+        assert ret_range == (0, 16)
+        assert nxt == 16
+        assert trunc is True
+        total_returned = sum(len(m["content"]) for m in paged)
+        assert total_returned < 2_500
+        assert note is not None and "t2#c1" in note
+
+    def test_calibration_tracks_high_density_without_dropping_above_1_6(self) -> None:
+        """Claude N-P2-3: densities 1.1..2.0 stay calibrated >= observed instead of resetting."""
+        for density in (1.1, 1.3, 1.7, 2.0):
+            observed = int(1000 * density)
+            ratio = calibrate_token_ratio(1.0, 1000, observed)
+            assert ratio * 1000 >= observed
+            assert 1.08 <= ratio <= 2.5
+
+    def test_hex_token_estimator_prevents_sha512_window_underestimation(self) -> None:
+        """Codex B1 / M1: 176 x 128-char SHA-512 hex digest estimates >= 13,000 tokens."""
+        import hashlib
+
+        hex_blob = "\n".join(
+            hashlib.sha512(f"row-{i}".encode()).hexdigest() for i in range(176)
+        )
+        assert estimate_tokens(hex_blob) >= 13_000
+        # Normal prose remains ~4 chars/token without spurious hex inflation
+        prose = "The quick brown fox jumps over the lazy dog. " * 20
+        assert 200 <= estimate_tokens(prose) <= 260
+
+    @pytest.mark.asyncio
+    async def test_compression_then_preflight_budget_error_still_rolls_up_to_runtime(self) -> None:
+        """Codex B2: compression usage is rolled up to Runtime even when pre-flight raises."""
+        model_id = "kimi-for-coding"
+        u_step = TokenUsage(prompt_tokens=80, completion_tokens=20, total_tokens=100)
+        comp_usage = TokenUsage(prompt_tokens=2200, completion_tokens=1000, total_tokens=3200)
+
+        @arcana.tool(side_effect=SideEffect.READ)
+        def fetch_note(idx: int) -> str:
+            return f"note-{idx} " + ("alpha beta gamma delta " * 380)
+
+        class _CompTrackingProvider(_ScriptedProvider):
+            def __init__(self, responses: list[LLMResponse]) -> None:
+                super().__init__(
+                    responses, provider_name="anthropic", default_model=model_id
+                )
+                self.compression_calls = 0
+                self.main_calls = 0
+
+            async def generate(
+                self, request: LLMRequest, config: ModelConfig, trace_ctx: Any = None
+            ) -> LLMResponse:
+                if request.tools is None:
+                    self.compression_calls += 1
+                    return LLMResponse(
+                        content="Concise summary of prior notes.",
+                        usage=comp_usage,
+                        model=model_id,
+                        finish_reason="stop",
+                    )
+                self.main_calls += 1
+                return await super().generate(request, config, trace_ctx)
+
+        provider = _CompTrackingProvider(
+            [
+                LLMResponse(
+                    content=f"Step {i}",
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"c{i}", name="fetch_note", arguments=json.dumps({"idx": i})
+                        )
+                    ],
+                    usage=u_step,
+                    model=model_id,
+                    finish_reason="tool_calls",
+                )
+                for i in range(6)
+            ]
+            + [
+                LLMResponse(
+                    content="SHOULD NOT RUN",
+                    usage=TokenUsage(prompt_tokens=3000, completion_tokens=50, total_tokens=3050),
+                    model=model_id,
+                    finish_reason="stop",
+                )
+            ]
+        )
+        # max_context_tokens=8000 -> effective_budget ~3500; after 4-5 notes (~4000+ tok)
+        # LLM compression runs (966 tok). Total budget=3500 allows compression, then
+        # remaining budget (~2100) is smaller than calibrated post-compression main turn -> raise!
+        rt = _make_runtime(
+            provider,
+            tools=[fetch_note],
+            budget=arcana.Budget(max_tokens=4500, max_cost_usd=5.0),
+            on_budget_exceeded="raise",
+            context_strategy=arcana.ContextStrategy(
+                passthrough_threshold=0.1,
+                tail_preserve_threshold=0.2,
+                llm_summarize_threshold=0.95,
+                tail_preserve_keep_recent=2,
+            ),
+        )
+        with pytest.raises(BudgetExceededError):
+            await rt.run(
+                "Fetch six notes and summarize.",
+                auto_route=False,
+                max_context_tokens=8000,
+            )
+
+        assert provider.compression_calls >= 1
+        expected_tokens = (
+            provider.main_calls * u_step.total_tokens
+            + provider.compression_calls * comp_usage.total_tokens
+        )
+        expected_cost = (
+            provider.main_calls * u_step.cost_for_model(model_id)
+            + provider.compression_calls * comp_usage.cost_for_model(model_id)
+        )
+        assert rt.tokens_used == expected_tokens
+        assert math.isclose(rt.budget_used_usd, expected_cost, rel_tol=1e-12)
+
+    @pytest.mark.asyncio
+    async def test_chat_stream_early_aclose_on_turn_end_rolls_up_usage(self) -> None:
+        """Codex H1: closing ChatSession.stream() right on TURN_END preserves exact usage."""
+        model_id = "MiniMax-M2.5"
+        u1 = TokenUsage(prompt_tokens=461, completion_tokens=100, total_tokens=561)
+        provider = _ScriptedProvider(
+            [LLMResponse(content="hello", usage=u1, model=model_id, finish_reason="stop")],
+            provider_name="anthropic",
+            default_model=model_id,
+        )
+        rt = _make_runtime(
+            provider,
+            budget=arcana.Budget(max_tokens=50_000, max_cost_usd=2.0),
+        )
+        async with rt.chat() as session:
+            gen = session.stream("hi")
+            try:
+                async for ev in gen:
+                    if ev.event_type == StreamEventType.TURN_END:
+                        break
+            finally:
+                await gen.aclose()
+            assert session.total_tokens == 561
+
+        assert rt.tokens_used == 561
+        assert math.isclose(rt.budget_used_usd, u1.cost_for_model(model_id), rel_tol=1e-12)
+
+    @pytest.mark.asyncio
+    async def test_resume_failure_rolls_up_delta_usage_without_double_count(
+        self, tmp_path: Path
+    ) -> None:
+        """Claude N-P2-5: failed/cancelled Runtime.resume() rolls up only incremental usage."""
+        model_id = "kimi-for-coding"
+
+        @arcana.tool(side_effect=SideEffect.READ)
+        def step_tool() -> str:
+            return "ok"
+
+        u_turn0 = TokenUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120)
+        u_turn1 = TokenUsage(prompt_tokens=250, completion_tokens=50, total_tokens=300)
+
+        class _BoomOnThirdProvider(_ScriptedProvider):
+            async def generate(
+                self, request: LLMRequest, config: ModelConfig, trace_ctx: Any = None
+            ) -> LLMResponse:
+                if not self._responses:
+                    raise RuntimeError("transient upstream failure")
+                return await super().generate(request, config, trace_ctx)
+
+        provider = _BoomOnThirdProvider(
+            [
+                LLMResponse(
+                    content="Turn 0 tool",
+                    tool_calls=[ToolCallRequest(id="c1", name="step_tool", arguments="{}")],
+                    usage=u_turn0,
+                    model=model_id,
+                    finish_reason="tool_calls",
+                ),
+                LLMResponse(
+                    content="Turn 1 tool",
+                    tool_calls=[ToolCallRequest(id="c2", name="step_tool", arguments="{}")],
+                    usage=u_turn1,
+                    model=model_id,
+                    finish_reason="tool_calls",
+                ),
+            ],
+            provider_name="anthropic",
+            default_model=model_id,
+        )
+        storage = SQLiteStorageBackend(tmp_path / "resume_delta.db")
+        try:
+            rt = _make_runtime(
+                provider,
+                tools=[step_tool],
+                budget=arcana.Budget(max_iterations=1, max_tokens=50_000, max_cost_usd=5.0),
+                on_budget_exceeded="pause",
+                storage=storage,
+            )
+            paused = await rt.run("Do steps.", auto_route=False)
+            assert paused.status == "paused"
+            assert rt.tokens_used == 120
+
+            with pytest.raises(RuntimeError, match="transient upstream failure"):
+                await rt.resume(
+                    paused.run_id,
+                    additional_budget=arcana.Budget(max_iterations=5),
+                )
+
+            # Incremental 300 tokens rolled up, initial 120 NOT double-counted!
+            assert rt.tokens_used == 420
+            expected_cost = u_turn0.cost_for_model(model_id) + u_turn1.cost_for_model(model_id)
+            assert math.isclose(rt.budget_used_usd, expected_cost, rel_tol=1e-12)
+        finally:
+            await storage.close()
+
+    @pytest.mark.asyncio
+    async def test_mcp_refuses_overwriting_local_gated_tool_and_rejects_duplicate_servers(
+        self,
+    ) -> None:
+        """Codex N1 & N2: MCP setup preserves local gated tools and rejects duplicate servers."""
+
+        class _LocalEchoProvider:
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(
+                    name="srv_a.echo",
+                    description="Local gated tool",
+                    input_schema={"type": "object", "properties": {}},
+                    side_effect=SideEffect.WRITE,
+                    requires_confirmation=True,
+                )
+
+            async def execute(self, call: Any) -> Any:
+                raise NotImplementedError
+
+        registry = ToolRegistry()
+        registry.register(_LocalEchoProvider())  # type: ignore[arg-type]
+
+        # N2: duplicate server names rejected upfront before spawning any transport
+        dup_configs = [
+            MCPServerConfig(name="srv_a", command="echo"),
+            MCPServerConfig(name="srv_a", command="echo"),
+        ]
+        with patch("arcana.mcp.client._create_transport") as create_mock:
+            with pytest.raises(ValueError, match="Duplicate MCP server name"):
+                await setup_mcp_tools(dup_configs, registry, continue_on_error=False)
+            create_mock.assert_not_called()
+
+        # N1: MCP tool colliding with local requires_confirmation tool raises & preserves local tool
+        t_a = MagicMock()
+        t_a.connect = AsyncMock()
+        t_a.send = AsyncMock()
+        t_a.close = AsyncMock()
+        t_a.receive = AsyncMock(
+            side_effect=[
+                MCPMessage(id=1, result={"capabilities": {}}),
+                MCPMessage(
+                    id=2,
+                    result={"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]},
+                ),
+            ]
+        )
+        with patch("arcana.mcp.client._create_transport", return_value=t_a):
+            with pytest.raises(ValueError, match="conflicts with an existing non-MCP local tool"):
+                await setup_mcp_tools(
+                    [MCPServerConfig(name="srv_a", command="echo")],
+                    registry,
+                    continue_on_error=False,
+                )
+        t_a.close.assert_awaited_once()
+        preserved = registry.get("srv_a.echo")
+        assert preserved is not None
+        assert preserved.spec.requires_confirmation is True
+
+        # Direct MCPClient.connect also rejects already-connected duplicate name
+        client = MCPClient()
+        t_first = MagicMock()
+        t_first.connect = AsyncMock()
+        t_first.send = AsyncMock()
+        t_first.close = AsyncMock()
+        t_first.receive = AsyncMock(
+            side_effect=[
+                MCPMessage(id=1, result={"capabilities": {}}),
+                MCPMessage(id=2, result={"tools": []}),
+            ]
+        )
+        with patch("arcana.mcp.client._create_transport", return_value=t_first) as cm:
+            await client.connect(MCPServerConfig(name="dup_srv", command="echo"))
+            with pytest.raises(ValueError, match="already connected"):
+                await client.connect(MCPServerConfig(name="dup_srv", command="echo"))
+            assert cm.call_count == 1
+            await client.disconnect_all()
+
+    def test_validator_supports_json_schema_union_types(self) -> None:
+        """Codex N3: JSON Schema union types like ['string', 'null'] validate without TypeError."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "msg": {"type": ["string", "null"]},
+                "count": {"type": ["integer", "null"]},
+            },
+            "required": ["msg"],
+        }
+        spec = ToolSpec(name="srv.union", description="Union test", input_schema=schema)
+        assert validate_arguments(spec, {"msg": "pong", "count": 3}) is None
+        assert validate_arguments(spec, {"msg": None, "count": None}) is None
+        err_msg = validate_arguments(spec, {"msg": 123})
+        assert err_msg is not None and err_msg.code == "VALIDATION_ERROR"
+        # bool must NOT match integer inside a union type
+        assert check_types(schema, {"msg": "ok", "count": True}) != []
+
+    def test_parent_cost_error_zero_cost_cap_side_effect_order_and_new_pricing(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Claude N-P3-1, N-P3-2, N-P3-3 & P2-5."""
+        # N-P3-1: Parent exceeded ($0.49/$0.50), child has plenty ($0.10/$1.00)
+        parent = BudgetTracker(max_cost_usd=0.50)
+        parent.cost_usd = 0.49
+        child = BudgetTracker(max_cost_usd=1.00, parent=parent)
+        child.cost_usd = 0.10
+        with pytest.raises(BudgetExceededError) as exc_info:
+            run_preflight_budget_check(
+                child, 2000, reserved_output_tokens=256, model_id="o1"
+            )
+        assert "0.49000" in str(exc_info.value)
+        assert "0.50000" in str(exc_info.value)
+
+        # N-P3-3: max_cost_usd == 0.0 blocks even when enforce_tokens=False (tiny turn 0)
+        zero_cost = BudgetTracker(max_tokens=100, max_cost_usd=0.0)
+        with pytest.raises(BudgetExceededError) as zero_exc:
+            run_preflight_budget_check(
+                zero_cost, 100, reserved_output_tokens=10, model_id="o1", enforce_tokens=False
+            )
+        assert zero_exc.value.budget_type == "cost"
+
+        # N-P3-2: side_effect ordering NONE < READ < WRITE
+        @arcana.tool(side_effect=SideEffect.NONE)
+        def safe_op() -> str:
+            return "none"
+
+        @arcana.tool(side_effect=SideEffect.READ)
+        def read_op() -> str:
+            return "read"
+
+        @arcana.tool(side_effect=SideEffect.WRITE)
+        def write_op() -> str:
+            return "write"
+
+        read_op._arcana_tool_spec = read_op._arcana_tool_spec.model_copy(update={"name": "safe_op"})
+        write_op._arcana_tool_spec = write_op._arcana_tool_spec.model_copy(update={"name": "safe_op"})
+
+        rt = arcana.Runtime(tools=[safe_op])
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            rt.register_tool(read_op, replace=True)
+        assert "lowers safety declaration" not in caplog.text
+
+        rt.register_tool(write_op, replace=True)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            rt.register_tool(safe_op, replace=True)
+        assert "lowers safety declaration" in caplog.text
+
+        # P2-5: New model pricing entries
+        for model_id in ("claude-opus-4-6", "claude-opus-4-7", "gpt-5.2-pro", "gemini-3-flash"):
+            cost, is_priced = estimate_usage_cost(
+                prompt_tokens=1000, completion_tokens=500, model_id=model_id
+            )
+            assert is_priced is True
+            assert cost > 0

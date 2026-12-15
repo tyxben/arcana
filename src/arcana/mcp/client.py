@@ -50,6 +50,12 @@ class MCPClient:
 
     async def connect(self, config: MCPServerConfig) -> list[MCPToolSpec]:
         """Connect to an MCP server and discover its tools."""
+        if config.name in self._connections:
+            raise ValueError(
+                f"MCP server '{config.name}' is already connected. "
+                "Disconnect it first or use a distinct server name."
+            )
+
         transport = _create_transport(config)
         connection = MCPConnection(config=config, transport=transport)
 

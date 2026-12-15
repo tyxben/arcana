@@ -57,12 +57,30 @@ def calibrate_token_ratio(
     last_raw_estimate: int,
     observed_prompt_tokens: int,
 ) -> float:
-    """Update observed provider tokenization density ratio (clamped to ``[1.08, 1.6]``)."""
+    """Update observed provider tokenization density ratio (clamped to ``[1.08, 2.5]``).
+
+    Clamps high-density observations (e.g. CJK / dense code / hex at 1.7x-2.5x)
+    instead of discarding them, while ignoring extreme synthetic mock ratios
+    (> 6.0x or tiny < 100-token mock prompts).
+    """
     if observed_prompt_tokens > 0 and last_raw_estimate >= 100:
         obs_ratio = observed_prompt_tokens / last_raw_estimate
-        if 0.8 <= obs_ratio <= 1.6:
-            return max(1.08, min(1.6, obs_ratio * 1.05))
+        if 0.5 <= obs_ratio <= 6.0:
+            return min(2.5, max(1.08, obs_ratio * 1.05))
     return current_ratio
+
+
+def estimate_raw_input_tokens(
+    messages: Sequence[Message],
+    tool_token_cost: int = 0,
+) -> int:
+    """Un-inflated heuristic input token count (messages + tool_calls + tools + framing)."""
+    return max(
+        1,
+        sum(m.token_count for m in messages)
+        + max(0, tool_token_cost)
+        + _PER_MESSAGE_FRAMING_TOKENS * len(messages),
+    )
 
 
 def drain_compression_usages(
@@ -109,14 +127,10 @@ def estimate_preflight_input_tokens(
 
     Sums ``Message.token_count`` (which includes ``tool_calls`` names and
     arguments), tool schema cost, and per-message framing overhead, then scales
-    by any observed provider tokenization density ratio (clamped to ``[1.0, 1.6]``).
+    by any observed provider tokenization density ratio (clamped to ``[1.08, 2.5]``).
     """
-    raw = (
-        sum(m.token_count for m in messages)
-        + max(0, tool_token_cost)
-        + _PER_MESSAGE_FRAMING_TOKENS * len(messages)
-    )
-    safe_ratio = max(1.08, min(1.6, calibration_ratio))
+    raw = estimate_raw_input_tokens(messages, tool_token_cost)
+    safe_ratio = max(1.08, min(2.5, calibration_ratio))
     return max(1, int(math.ceil(raw * safe_ratio)))
 
 
@@ -160,13 +174,16 @@ def clamp_config_max_tokens(
     estimated_input_tokens: int,
     *,
     max_context_tokens: int | None = None,
+    window_input_tokens: int | None = None,
+    response_reserve: int | None = None,
     model_id: str | None = None,
 ) -> ModelConfig:
     """Clamp per-call ``ModelConfig.max_tokens`` to window, token, and cost headroom.
 
     Enforces three ceilings (taking the strictest) without mutating ``config``:
-    1. Context window ceiling: ``max_context_tokens - estimated_input_tokens``
-       so ``input + max_tokens`` fits within the configured context window.
+    1. Context window ceiling: uses un-inflated ``window_input_tokens`` (falling
+       back to ``estimated_input_tokens``) so ``WorkingSetBuilder``'s reserved
+       ``response_reserve`` is never crushed to 128 on full 128K/200K windows.
     2. Remaining token budget across ``budget_tracker`` and its parent chain.
     3. Remaining USD cost budget across ``budget_tracker`` and its parent chain,
        converted to output tokens via the model's output rate after subtracting
@@ -175,19 +192,28 @@ def clamp_config_max_tokens(
     safe_input = max(0, estimated_input_tokens)
     cap = config.max_tokens
 
-    # 1. Context window cap (keeps input + max_tokens within max_context_tokens)
+    # 1. Context window cap (keeps input + max_tokens within max_context_tokens
+    #    without crushing outputs below WorkingSetBuilder's response_reserve).
     if (
         isinstance(max_context_tokens, int)
         and not isinstance(max_context_tokens, bool)
         and max_context_tokens > 0
     ):
-        window_room = max_context_tokens - safe_input
-        if window_room >= _MIN_CLAMPED_OUTPUT_TOKENS:
-            cap = min(cap, window_room)
-        elif window_room > 0:
-            cap = min(cap, window_room)
-        else:
-            cap = min(cap, min(max_context_tokens, _MIN_CLAMPED_OUTPUT_TOKENS))
+        win_input = (
+            max(0, window_input_tokens)
+            if isinstance(window_input_tokens, int) and not isinstance(window_input_tokens, bool)
+            else safe_input
+        )
+        window_room = max_context_tokens - win_input
+        reserve_floor = (
+            min(config.max_tokens, response_reserve, max_context_tokens)
+            if isinstance(response_reserve, int)
+            and not isinstance(response_reserve, bool)
+            and response_reserve > 0
+            else min(config.max_tokens, max_context_tokens, _MIN_CLAMPED_OUTPUT_TOKENS)
+        )
+        effective_window_cap = max(reserve_floor, window_room)
+        cap = min(cap, effective_window_cap)
 
     if budget_tracker is not None:
         effective_model_id = model_id or config.model_id or None
@@ -235,12 +261,17 @@ def clamp_config_max_tokens(
     return config
 
 
-def _find_cost_limited_tracker(budget_tracker: Any) -> Any:
-    """Return the first tracker in the chain with an explicit ``max_cost_usd``."""
+def _find_cost_limited_tracker(budget_tracker: Any, est_cost: float = 0.0) -> Any:
+    """Return the tracker in the chain that actually exceeded its ``max_cost_usd``."""
+    first_with_cap: Any = None
     for tracker in _iter_tracker_chain(budget_tracker):
-        if getattr(tracker, "max_cost_usd", None) is not None:
-            return tracker
-    return budget_tracker
+        cap = getattr(tracker, "max_cost_usd", None)
+        if cap is not None:
+            if first_with_cap is None:
+                first_with_cap = tracker
+            if (getattr(tracker, "cost_usd", 0.0) + est_cost) > cap:
+                return tracker
+    return first_with_cap if first_with_cap is not None else budget_tracker
 
 
 def run_preflight_budget_check(
@@ -275,21 +306,22 @@ def run_preflight_budget_check(
             reserved_output_tokens=safe_reserved,
             model_id=model_id,
         )
+        # Explicit is-not-None check handles max_cost_usd == 0.0 accurately
+        cost_tracker = _find_cost_limited_tracker(budget_tracker, est_cost)
+        if (
+            cost_tracker.max_cost_usd is not None
+            and (cost_tracker.cost_usd + est_cost) > cost_tracker.max_cost_usd
+        ):
+            raise BudgetExceededError(
+                f"Estimated {cost_label} cost (${est_cost:.5f}) would exceed "
+                f"cost budget (spent so far: ${cost_tracker.cost_usd:.5f} / "
+                f"limit: ${cost_tracker.max_cost_usd:.5f}).",
+                budget_type="cost",
+            )
         if not budget_tracker.can_afford(
             estimated_tokens=(estimated_input_tokens + safe_reserved) if enforce_tokens else 0,
             estimated_cost=est_cost,
         ):
-            cost_tracker = _find_cost_limited_tracker(budget_tracker)
-            if (
-                cost_tracker.max_cost_usd is not None
-                and (cost_tracker.cost_usd + est_cost) > cost_tracker.max_cost_usd
-            ):
-                raise BudgetExceededError(
-                    f"Estimated {cost_label} cost (${est_cost:.5f}) would exceed "
-                    f"cost budget (spent so far: ${cost_tracker.cost_usd:.5f} / "
-                    f"limit: ${cost_tracker.max_cost_usd:.5f}).",
-                    budget_type="cost",
-                )
             raise BudgetExceededError(
                 f"Estimated {cost_label} tokens ({estimated_input_tokens + safe_reserved:,}) "
                 f"would exceed token budget (used so far: {budget_tracker.tokens_used:,} / "
@@ -304,13 +336,13 @@ def run_preflight_budget_check(
             )
     except BudgetExceededError as exc:
         if exc.budget_type == "cost" and "spent so far:" not in str(exc):
-            cost_tracker = _find_cost_limited_tracker(budget_tracker)
+            est_cost, _ = estimate_preflight_cost(
+                estimated_input_tokens=estimated_input_tokens,
+                reserved_output_tokens=safe_reserved,
+                model_id=model_id,
+            )
+            cost_tracker = _find_cost_limited_tracker(budget_tracker, est_cost)
             if cost_tracker.max_cost_usd is not None:
-                est_cost, _ = estimate_preflight_cost(
-                    estimated_input_tokens=estimated_input_tokens,
-                    reserved_output_tokens=safe_reserved,
-                    model_id=model_id,
-                )
                 raise BudgetExceededError(
                     f"Estimated {cost_label} cost (${est_cost:.5f}) would exceed "
                     f"cost budget (spent so far: ${cost_tracker.cost_usd:.5f} / "
@@ -437,17 +469,18 @@ async def run_direct_answer_stream(
             enforce_tokens=not tiny_turn0,
             cost_label="direct-answer",
         )
-        window_cap = (
-            agent._context_builder.budget.total_window
+        b_obj = (
+            getattr(agent._context_builder, "budget", None)
             if hasattr(agent, "_context_builder")
-            and getattr(agent._context_builder, "budget", None) is not None
             else None
         )
         config = clamp_config_max_tokens(
             config,
             agent.budget_tracker,
             est_input_tokens,
-            max_context_tokens=window_cap,
+            max_context_tokens=b_obj.total_window if b_obj is not None else None,
+            window_input_tokens=est_input_tokens,
+            response_reserve=b_obj.response_reserve if b_obj is not None else None,
             model_id=config.model_id,
         )
         agent.budget_tracker.consume_iteration()

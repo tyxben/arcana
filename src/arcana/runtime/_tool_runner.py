@@ -45,7 +45,12 @@ _MIN_TOOL_RESULT_CHARS = 8000
 _ERROR_SIGNATURE_THRESHOLD = 3
 
 
-def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
+def _fit_recall_json_within_limit(
+    raw_output: str,
+    max_chars: int,
+    *,
+    target_index: int | None = None,
+) -> str:
     """Trim a ``recall`` JSON payload so its serialized length stays ``<= max_chars``.
 
     Unlike plain string slicing (which breaks JSON when dense newlines, quotes,
@@ -97,6 +102,42 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
     def _serialized_len() -> int:
         return len(json.dumps(payload, ensure_ascii=False))
 
+    # Extract any pre-existing sibling-ref guidance sentence from payload["note"]
+    # so Phase 2 pagination updates append to it rather than overwriting it.
+    preserved_sibling_note = ""
+    raw_note = payload.get("note")
+    if isinstance(raw_note, str) and "recall(ref=" in raw_note:
+        for seg in raw_note.split("Other "):
+            if "recall(ref=" in seg:
+                preserved_sibling_note = " Other " + seg.strip()
+                break
+
+    # Pre-compute tool message refs (t<turn>#c<ordinal>) so Phase 1 sibling
+    # compaction preserves actionable addressable pointers instead of "[truncated]".
+    import re as _re
+
+    turn_num_for_refs = payload.get("turn")
+    sibling_ref_by_idx: dict[int, str] = {}
+    tool_ord = 0
+    for idx, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            continue
+        c_val = m.get("content")
+        if isinstance(c_val, str):
+            ref_m = _re.search(r"recall\(ref='([^']+)'", c_val)
+            if ref_m:
+                sibling_ref_by_idx[idx] = ref_m.group(1)
+        if m.get("role") == "tool":
+            tool_ord += 1
+            if idx not in sibling_ref_by_idx and isinstance(turn_num_for_refs, int):
+                sibling_ref_by_idx[idx] = f"t{turn_num_for_refs}#c{tool_ord}"
+
+    def _sibling_stub(idx: int) -> str:
+        ref = sibling_ref_by_idx.get(idx)
+        if ref:
+            return f"[omitted; use recall(ref='{ref}')]"
+        return "[truncated]"
+
     def _apply_slice(
         idx: int,
         orig_text: str,
@@ -118,17 +159,23 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
                 payload["next_offset"] = new_end
                 payload["note"] = (
                     f"Returned chars [{start_off}:{new_end}) of {rep_total}; "
-                    f"call recall with offset={new_end} to continue.{stor_note}"
+                    f"call recall with offset={new_end} to continue."
+                    f"{stor_note}{preserved_sibling_note}"
                 )
             else:
                 payload["next_offset"] = None
                 payload["note"] = prev_note
 
-    # Identify the paginated target message index (if chunk_range is present)
-    # so sibling messages are compacted FIRST and the paginated target ALWAYS
-    # makes strictly forward progress (never producing next_offset == offset).
+    # Identify the paginated target message index: prefer explicit target_index
+    # when provided so equal-length sibling messages can never be misidentified.
     chunk_idx: int | None = None
-    if chunk_range is not None:
+    if (
+        isinstance(target_index, int)
+        and not isinstance(target_index, bool)
+        and 0 <= target_index < len(msgs)
+    ):
+        chunk_idx = target_index
+    elif chunk_range is not None:
         expected_chunk_len = chunk_range[1] - chunk_range[0]
         best_chunk_key: tuple[int, int] | None = None
         for idx, m in enumerate(msgs):
@@ -231,7 +278,8 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
         return best_prefix
 
     # Phase 1: Compact non-target messages FIRST so sibling payloads cannot
-    # starve the paginated target chunk into zero-progress stalls.
+    # starve the paginated target chunk into zero-progress stalls, while
+    # preserving actionable recall(ref='tN#cM') stubs for tool siblings.
     while _serialized_len() > max_chars:
         best_idx = -1
         best_len = 0
@@ -239,14 +287,24 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
             if idx == chunk_idx:
                 continue
             if isinstance(m, dict) and isinstance(m.get("content"), str):
+                stub = _sibling_stub(idx)
                 clen = len(m["content"])
-                if clen > best_len and m["content"] != "[truncated]":
+                if clen > best_len and m["content"] != stub and clen > len(stub):
                     best_len = clen
                     best_idx = idx
         if best_idx < 0 or best_len == 0:
             break
 
+        stub_text = _sibling_stub(best_idx)
         orig_sibling: str = msgs[best_idx]["content"]
+        # For paginated payloads, collapse tool siblings directly to their
+        # compact ref stub so actionable recall(ref='tN#cM') pointers survive.
+        if chunk_idx is not None and best_idx in sibling_ref_by_idx:
+            msgs[best_idx]["content"] = stub_text
+            if len(stub_text) >= best_len:
+                break
+            continue
+
         fitted = _fit_single_message_binary(
             best_idx,
             orig_sibling,
@@ -255,7 +313,7 @@ def _fit_recall_json_within_limit(raw_output: str, max_chars: int) -> str:
         )
         if fitted is not None:
             break
-        msgs[best_idx]["content"] = "[truncated]"
+        msgs[best_idx]["content"] = stub_text
         if len(msgs[best_idx]["content"]) >= best_len:
             break
 
@@ -633,12 +691,14 @@ def handle_cognitive_tool_call(
         args = {}
 
     result_payload: dict[str, Any]
+    recall_target_index: int | None = None
     success = True
     try:
         if tc.name == RECALL_TOOL_NAME:
             recall_req = RecallRequest.model_validate(args)
             recall_result = agent._cognitive_handler.handle_recall(recall_req)
             success = recall_result.found
+            recall_target_index = recall_result._paginated_index
             result_payload = recall_result.model_dump()
         elif tc.name == PIN_TOOL_NAME:
             pin_req = PinRequest.model_validate(args)
@@ -702,12 +762,14 @@ def handle_cognitive_tool_call(
         result=result_payload,
     )
 
-    return ToolResult(
+    res = ToolResult(
         tool_call_id=tc.id,
         name=tc.name,
         success=success,
         output=json.dumps(result_payload, ensure_ascii=False),
     )
+    res._recall_target_index = recall_target_index
+    return res
 
 
 def add_tool_messages(
@@ -800,7 +862,11 @@ def add_tool_messages(
             content = raw_output
             if content and len(content) > max_chars:
                 if result.name == "recall":
-                    content = _fit_recall_json_within_limit(content, max_chars)
+                    content = _fit_recall_json_within_limit(
+                        content,
+                        max_chars,
+                        target_index=result._recall_target_index,
+                    )
                 else:
                     content = (
                         content[:max_chars]

@@ -69,6 +69,7 @@ from arcana.runtime._direct_answer import (
     clamp_config_max_tokens,
     drain_compression_usages,
     estimate_preflight_input_tokens,
+    estimate_raw_input_tokens,
     normalize_zero_usage_response,
     run_direct_answer_stream,
     run_preflight_budget_check,
@@ -290,10 +291,13 @@ class ConversationAgent:
         except asyncio.CancelledError:
             if self._state is None:
                 self._state = AgentState(
-                    run_id="cancelled",
-                    goal=goal,
-                    status=ExecutionStatus.FAILED,
-                    last_error="cancelled",
+                    run_id="cancelled", goal=goal, status=ExecutionStatus.FAILED, last_error="cancelled",
+                )
+            elif self._state.status not in (
+                ExecutionStatus.COMPLETED, ExecutionStatus.FAILED, ExecutionStatus.PAUSED
+            ):
+                self._state = self._state.model_copy(
+                    update={"status": ExecutionStatus.FAILED, "last_error": "cancelled"}
                 )
             logger.info("ConversationAgent run cancelled for goal: %.80s", goal)
             raise
@@ -382,6 +386,7 @@ class ConversationAgent:
             # Step 1: Turn-start budget check
             state, paused = await self._check_turn_budget(state, messages)
             if paused:
+                self._state = state
                 yield await self._events.emit_turn_end(
                     run_id=run_id, turn=self._current_turn, step_id=str(state.current_step), paused=True
                 )
@@ -390,24 +395,16 @@ class ConversationAgent:
             # Step 2: Context rebuild & context decision trace
             inject_memory = (not is_resume) and (turn_index == 0) and bool(self._memory_context)
             state, messages, curated, ctx_event = await self._prepare_turn_context(
-                state,
-                messages,
-                tool_token_cost=tool_token_cost,
-                global_turn=global_turn,
-                inject_memory=inject_memory,
-                trace_ctx=trace_ctx,
+                state, messages, tool_token_cost=tool_token_cost, global_turn=global_turn,
+                inject_memory=inject_memory, trace_ctx=trace_ctx,
             )
             if ctx_event is not None:
                 yield ctx_event
 
             # Step 3: Pre-flight budget affordability check (tokens, model-aware cost, time)
-            try:
-                resolved_config: ModelConfig | None = self._resolve_model_config()
-            except ValueError:
-                resolved_config = None
-
-            config = resolved_config if resolved_config is not None else self._resolve_model_config()
-            self._last_preflight_raw_tokens = estimate_preflight_input_tokens(curated, tool_token_cost)
+            config = self._resolve_model_config()
+            raw_input_tokens = estimate_raw_input_tokens(curated, tool_token_cost)
+            self._last_preflight_raw_tokens = raw_input_tokens
             est_input_tokens = estimate_preflight_input_tokens(
                 curated, tool_token_cost, calibration_ratio=self._observed_token_ratio
             )
@@ -417,6 +414,7 @@ class ConversationAgent:
                 config_max_tokens=config.max_tokens,
             )
             if paused:
+                self._state = state
                 yield await self._events.emit_turn_end(
                     run_id=run_id, turn=self._current_turn, step_id=str(state.current_step), paused=True
                 )
@@ -427,6 +425,8 @@ class ConversationAgent:
             config = clamp_config_max_tokens(
                 config, self.budget_tracker, est_input_tokens,
                 max_context_tokens=budget_obj.total_window if budget_obj is not None else None,
+                window_input_tokens=raw_input_tokens,
+                response_reserve=budget_obj.response_reserve if budget_obj is not None else None,
                 model_id=config.model_id,
             )
             request, turn_has_user_tools, turn_response_format = self._build_turn_llm_request(
@@ -485,18 +485,16 @@ class ConversationAgent:
             turn_cost = (
                 facts.usage.cost_for_model(turn_model_id) if facts.usage else 0.0
             )
+            # Commit state BEFORE TURN_END so early stream aclose() preserves settled usage.
+            self._state = state
             yield await self._events.emit_turn_end(
-                run_id=run_id,
-                turn=self._current_turn,
-                step_id=str(state.current_step),
+                run_id=run_id, turn=self._current_turn, step_id=str(state.current_step),
                 turn_tokens=facts.usage.total_tokens if facts.usage else 0,
                 turn_cost_usd=turn_cost,
                 tool_calls_made=len(facts.tool_calls) if facts.tool_calls else 0,
-                completed=assessment.completed,
-                failed=assessment.failed,
+                completed=assessment.completed, failed=assessment.failed,
             )
             self._record_turn_recall_log(messages, turn_start_idx, facts)
-            self._state = state
 
             if cost_overshoot_exc is not None:
                 raise cost_overshoot_exc
@@ -570,8 +568,12 @@ class ConversationAgent:
                         abuild_kwargs["budget_tracker"] = self.budget_tracker
                 except (TypeError, ValueError):
                     abuild_kwargs["budget_tracker"] = self.budget_tracker
-            curated = await abuild(messages, **abuild_kwargs)
-            state = drain_compression_usages(self._context_builder, state, self.budget_tracker)
+            try:
+                curated = await abuild(messages, **abuild_kwargs)
+            finally:
+                # Commit compression usage immediately so pre-flight errors never drop it.
+                state = drain_compression_usages(self._context_builder, state, self.budget_tracker)
+                self._state = state
         else:
             curated = self._context_builder.build_conversation_context(
                 messages, memory_context=mem, tool_token_estimate=tool_token_cost, turn=global_turn
@@ -858,11 +860,14 @@ class ConversationAgent:
                 ),
             ),
         ]
+        fmt_raw = estimate_raw_input_tokens(fmt_messages, 0)
         fmt_in = estimate_preflight_input_tokens(fmt_messages, 0, calibration_ratio=self._observed_token_ratio)
         fmt_b = getattr(self._context_builder, "budget", None)
         fmt_config = clamp_config_max_tokens(
             config, self.budget_tracker, fmt_in,
             max_context_tokens=fmt_b.total_window if fmt_b is not None else None,
+            window_input_tokens=fmt_raw,
+            response_reserve=fmt_b.response_reserve if fmt_b is not None else None,
             model_id=config.model_id,
         )
         fmt_response = await self.gateway.generate(

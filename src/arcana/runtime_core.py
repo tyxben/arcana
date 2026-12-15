@@ -1329,10 +1329,22 @@ class Runtime:
                 )
             old_spec = existing.spec
             new_spec = provider.spec
-            if (old_spec.requires_confirmation and not new_spec.requires_confirmation) or (
-                old_spec.side_effect != new_spec.side_effect
-                and str(new_spec.side_effect).lower().endswith("read")
-            ):
+            _se_rank = {"none": 0, "read": 1, "write": 2}
+            old_rank = _se_rank.get(
+                old_spec.side_effect.value
+                if hasattr(old_spec.side_effect, "value")
+                else str(old_spec.side_effect).lower(),
+                2,
+            )
+            new_rank = _se_rank.get(
+                new_spec.side_effect.value
+                if hasattr(new_spec.side_effect, "value")
+                else str(new_spec.side_effect).lower(),
+                2,
+            )
+            if (
+                old_spec.requires_confirmation and not new_spec.requires_confirmation
+            ) or new_rank < old_rank:
                 logger.warning(
                     "Replacing tool '%s' lowers safety declaration "
                     "(side_effect=%s -> %s, requires_confirmation=%s -> %s).",

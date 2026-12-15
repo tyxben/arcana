@@ -369,21 +369,33 @@ def _paginate_recalled_messages(
     omitted_sibling_refs: list[str] = []
     if target_index is None and other_bodies:
         total_other_chars = sum(len(v[0]) for v in other_bodies.values())
-        sibling_budget = max(512, limit - len(sliced))
+        # Reserve ~512 chars for JSON envelope/metadata so sibling messages
+        # cannot push serialized output past limit/max_chars or collide in
+        # length with a sliced tail page.
+        sibling_budget = max(256, limit - len(sliced) - 512)
         if total_other_chars > sibling_budget:
+            n_others = max(len(other_bodies), 1)
+            per_msg_threshold = max(32, sibling_budget // n_others)
             large_indices = [
-                j for j, (ob, _, _) in other_bodies.items() if len(ob) > 256
+                j
+                for j, (ob, _, _) in other_bodies.items()
+                if len(ob) > per_msg_threshold
             ]
             if large_indices:
-                per_msg_preview = max(
-                    80,
-                    min(200, sibling_budget // max(len(large_indices), 1)),
+                per_msg_preview = min(
+                    200,
+                    max(0, sibling_budget // max(len(large_indices), 1)),
                 )
                 for j in large_indices:
                     ob, _os, ot = other_bodies[j]
                     item_ref = tool_ref_by_index.get(j)
-                    omitted_chars = max(0, ot - per_msg_preview)
-                    if item_ref is not None:
+                    if per_msg_preview < 40 and item_ref is not None:
+                        copied[j]["content"] = (
+                            f"[omitted {ot} chars; use recall(ref='{item_ref}')]"
+                        )
+                        omitted_sibling_refs.append(item_ref)
+                    elif item_ref is not None:
+                        omitted_chars = max(0, ot - per_msg_preview)
                         copied[j]["content"] = (
                             f"{ob[:per_msg_preview]}\n"
                             f"[omitted {omitted_chars} chars of {ot}; "
@@ -391,8 +403,10 @@ def _paginate_recalled_messages(
                         )
                         omitted_sibling_refs.append(item_ref)
                     else:
+                        preview_len = max(40, per_msg_preview)
+                        omitted_chars = max(0, ot - preview_len)
                         copied[j]["content"] = (
-                            f"{ob[:per_msg_preview]}\n"
+                            f"{ob[:preview_len]}\n"
                             f"[omitted {omitted_chars} chars of {ot} to fit recall limit={limit}]"
                         )
                     truncated = True
@@ -670,7 +684,7 @@ class CognitiveHandler:
                 limit=page_limit,
                 target_index=len(sub_out) - 1,
             )
-            return RecallResult(
+            res_sub = RecallResult(
                 turn=target_turn,
                 found=True,
                 messages=paged_sub,
@@ -681,8 +695,23 @@ class CognitiveHandler:
                 truncated=truncated,
                 next_offset=next_offset,
             )
+            res_sub._paginated_index = len(sub_out) - 1
+            return res_sub
 
         filtered = self._filter_messages(messages, req.include)
+        # Identify the exact paginated target index so downstream JSON fitting
+        # never relies on length-equality heuristics.
+        best_target_idx: int | None = None
+        best_target_key: tuple[int, int, int] | None = None
+        for i, m in enumerate(filtered):
+            c = m.get("content")
+            if isinstance(c, str):
+                _b, _s, tot = _split_stored_truncation(c)
+                is_tool = 1 if m.get("role") == "tool" else 0
+                key = (tot, is_tool, i)
+                if best_target_key is None or key > best_target_key:
+                    best_target_key = key
+                    best_target_idx = i
         (
             paged_filtered,
             total_chars,
@@ -697,7 +726,7 @@ class CognitiveHandler:
             limit=page_limit,
             turn=target_turn,
         )
-        return RecallResult(
+        res_turn = RecallResult(
             turn=target_turn,
             found=True,
             messages=paged_filtered,
@@ -708,6 +737,8 @@ class CognitiveHandler:
             truncated=truncated,
             next_offset=next_offset,
         )
+        res_turn._paginated_index = best_target_idx
+        return res_turn
 
     def _recall_from_trace(self, turn: int) -> list[dict[str, Any]]:
         """Pull messages for ``turn`` from the prompt-snapshot trace event.

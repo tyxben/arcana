@@ -1453,13 +1453,23 @@ async def _compress_with_llm_with_model(
     )
 
     if budget_tracker is not None:
+        import math as _math
+
         from arcana.gateway.base import BudgetExceededError
         from arcana.utils.models import (
             DEFAULT_FALLBACK_OUTPUT_COST_PER_1M,
             get_model_capabilities,
         )
 
-        est_comp_tokens = sum(m.token_count for m in request.messages) + 4 * len(request.messages)
+        # Conservative estimate including system/message framing (+64 base, +8/msg)
+        # and a 1.35x density cushion so standalone summarizer prompts cannot
+        # overshoot tight remaining token budgets.
+        raw_comp_tokens = (
+            sum(m.token_count for m in request.messages)
+            + 8 * len(request.messages)
+            + 64
+        )
+        est_comp_tokens = int(_math.ceil(raw_comp_tokens * 1.35))
         reserved_comp_out = min(config.max_tokens, 256)
         est_comp_cost, _ = estimate_preflight_cost(
             estimated_input_tokens=est_comp_tokens,

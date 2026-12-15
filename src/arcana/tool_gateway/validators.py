@@ -62,13 +62,29 @@ def check_required_fields(schema: dict[str, Any], data: dict[str, Any]) -> list[
     return [field for field in required if field not in data]
 
 
+def _matches_json_type(value: Any, expected_type: str) -> bool:
+    """Return True if *value* matches a single JSON Schema primitive type name."""
+    if expected_type == "null":
+        return value is None
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    python_type = _TYPE_MAP.get(expected_type)
+    if python_type is None:
+        return True
+    return isinstance(value, python_type)
+
+
 def check_types(schema: dict[str, Any], data: dict[str, Any]) -> list[str]:
-    """Return list of type mismatch descriptions."""
+    """Return list of type mismatch descriptions (supports JSON Schema union type lists)."""
     properties = schema.get("properties", {})
     errors: list[str] = []
 
     for field_name, field_schema in properties.items():
-        if field_name not in data:
+        if field_name not in data or not isinstance(field_schema, dict):
             continue
 
         expected_type = field_schema.get("type")
@@ -76,11 +92,19 @@ def check_types(schema: dict[str, Any], data: dict[str, Any]) -> list[str]:
             continue
 
         value = data[field_name]
-        python_type = _TYPE_MAP.get(expected_type)
-        if python_type is None:
+        if isinstance(expected_type, list):
+            type_names = [t for t in expected_type if isinstance(t, str)]
+            if type_names and not any(_matches_json_type(value, t) for t in type_names):
+                errors.append(
+                    f"Field '{field_name}': expected one of {type_names}, "
+                    f"got {type(value).__name__}"
+                )
             continue
 
-        if not isinstance(value, python_type):
+        if not isinstance(expected_type, str):
+            continue
+
+        if not _matches_json_type(value, expected_type):
             errors.append(
                 f"Field '{field_name}': expected {expected_type}, "
                 f"got {type(value).__name__}"
