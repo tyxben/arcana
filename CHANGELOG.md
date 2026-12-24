@@ -20,7 +20,8 @@ All notable changes to Arcana will be documented in this file.
   - Extended `ModelCapabilities` with optional per-1M USD rate fields
     (`input_cost_per_1m`, `output_cost_per_1m`, `cache_read_cost_per_1m`,
     `cache_write_cost_per_1m`) and populated reference rates for major model
-    families (Claude 3/4/4.5/4.6/4.7/5, GPT-4o/4.1/5 incl. `-mini`/`-nano`/`-pro`,
+    families (Claude 3/4/4.5/4.6/4.7/5 incl. Opus/Sonnet/Haiku/Fable/Mythos,
+    GPT-4o/4.1/5 incl. `-mini`/`-nano`/`-pro`,
     o1/o3/o4 incl. `-pro`, DeepSeek, Gemini 2.0/2.5/3, Kimi, MiniMax). Unlisted
     future/custom models can be registered via `register_model_capabilities()`.
   - Added `estimate_usage_cost()`, `estimate_preflight_cost()`, and
@@ -44,7 +45,7 @@ All notable changes to Arcana will be documented in this file.
   - LLM turn usage is now settled into state and `BudgetTracker` immediately
     upon receiving the provider response (before `step_complete` yield or tool
     execution), so early stream `aclose()`, mid-tool cancellation, and
-    `Runtime.resume()` failures never drop billed tokens or cost.
+    `Runtime.resume()` failures preserve already-returned billed tokens and cost.
   - Failed/empty LLM compression responses now charge their actual spent tokens
     and USD cost unconditionally before falling back to zero-token keyword
     compression.
@@ -109,14 +110,18 @@ All notable changes to Arcana will be documented in this file.
   256 tokens for compression; turn-0 token pre-flight is relaxed only for
   synthetic tiny caps `max_tokens < 256`) exceed remaining token or USD budget
   now fail fast (or pause under `on_budget_exceeded="pause"`) before hitting the
-  provider. `estimate_tokens()` now prices non-BMP scripts (4 tok/char),
-  non-CJK 3-byte scripts (2 tok/char), 2-byte scripts (1 tok/char), and
-  high-entropy ASCII runs (hex digests, Base64, random tokens at ~0.75 tok/char)
-  conservatively, which may trigger context compaction earlier on hash/Base64/
-  emoji-heavy payloads. Per-call `max_tokens` is clamped to remaining calibrated
-  context window, token, and USD headroom (preserving `response_reserve` on
-  large windows `>= 4× response_reserve` when raw input fits within
-  `total_window - response_reserve`).
+  provider. Pre-flight token ceilings rely on calibrated local estimates
+  (calibration floor `1.10`) rather than exact server-side tokenization;
+  `estimate_tokens()` now prices non-BMP scripts (4 tok/char), BMP CJK
+  (~0.67 tok/char), non-CJK 3-byte scripts incl. CJK punctuation (2 tok/char),
+  2-byte scripts (1 tok/char), and high-entropy ASCII runs (hex digests, Base64,
+  random tokens at ~0.75 tok/char) conservatively, which may trigger context
+  compaction earlier on hash/Base64/emoji/CJK-heavy payloads. Per-call
+  `max_tokens` is clamped to remaining calibrated context window, token, and USD
+  headroom (preserving `response_reserve` on large windows
+  `>= 4× response_reserve` when raw input leaves at least `response_reserve`
+  room, and falling back to remaining raw headroom when framing pushes
+  calibrated input past the window while keeping `raw + max_tokens <= W`).
 - **Strict JSON Schema `bool` rejection for numeric tool arguments**:
   `arcana.tool_gateway.validators` now supports JSON Schema union type lists
   (e.g. `["string", "null"]`) and rejects Python `bool` values for `integer` and

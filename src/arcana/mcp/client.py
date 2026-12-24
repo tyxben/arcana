@@ -58,17 +58,18 @@ class MCPClient:
             )
         self._connecting.add(config.name)
 
-        transport = _create_transport(config)
-        connection = MCPConnection(config=config, transport=transport)
-
-        # Wire up notification callback if the caller wants tool-change events.
-        if self._on_tools_changed is not None:
-            connection.set_notification_callback(
-                self._make_tools_changed_handler(config.name)
-            )
-
+        connection: MCPConnection | None = None
         connected = False
         try:
+            transport = _create_transport(config)
+            connection = MCPConnection(config=config, transport=transport)
+
+            # Wire up notification callback if the caller wants tool-change events.
+            if self._on_tools_changed is not None:
+                connection.set_notification_callback(
+                    self._make_tools_changed_handler(config.name)
+                )
+
             try:
                 await connection.connect()
             except Exception as exc:
@@ -87,7 +88,7 @@ class MCPClient:
             # Discover tools
             tools = await connection.list_tools()
         except BaseException:
-            if connected:
+            if connected and connection is not None:
                 try:
                     await connection.disconnect()
                 except Exception:

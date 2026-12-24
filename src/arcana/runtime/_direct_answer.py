@@ -216,15 +216,19 @@ def clamp_config_max_tokens(
             else 0
         )
         min_floor = min(config.max_tokens, max_context_tokens, _MIN_CLAMPED_OUTPUT_TOKENS)
-        if (
-            valid_reserve > 0
-            and max_context_tokens >= 4 * valid_reserve
-            and (max_context_tokens - win_input) >= (valid_reserve - 512)
-        ):
+        raw_room = max_context_tokens - win_input
+        large_window = valid_reserve > 0 and max_context_tokens >= 4 * valid_reserve
+        if large_window and raw_room >= valid_reserve:
             reserve_floor = min(config.max_tokens, valid_reserve, max_context_tokens)
             effective_window_cap = max(reserve_floor, window_room)
         elif window_room > 0:
             effective_window_cap = window_room
+        elif large_window and raw_room > min_floor:
+            # Large window (e.g. 128K/200K) where WorkingSetBuilder passed through
+            # many messages whose framing ate into response_reserve and 1.1x
+            # calibration pushed safe_input past W: cap to raw_room so output is
+            # not crushed to 128 while guaranteeing raw + max_tokens <= W.
+            effective_window_cap = raw_room
         else:
             effective_window_cap = min_floor
         cap = min(cap, effective_window_cap)

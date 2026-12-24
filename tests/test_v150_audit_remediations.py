@@ -773,8 +773,18 @@ class TestRound2AuditRemediations:
     @pytest.mark.asyncio
     async def test_default_runtime_full_window_never_crushes_max_tokens_to_128(self) -> None:
         """Claude N-P1-1: Default Runtime (no Budget) at 128k full window keeps max_tokens=4096."""
-        # Direct unit check: raw_input=124k (128k - 4k reserve), est_input=133.9k (> 128k)
+        # Direct unit check: raw=123,904 (128k - 4096 reserve) keeps full 4096;
+        # raw=124,000 clamps to exact remaining raw room 4000 (raw + cap == 128k, never 128).
         cfg = ModelConfig(provider="anthropic", model_id="claude-sonnet-4-20250514", max_tokens=4096)
+        assert clamp_config_max_tokens(
+            cfg,
+            None,
+            133_920,
+            max_context_tokens=128_000,
+            window_input_tokens=123_904,
+            response_reserve=4096,
+            model_id="claude-sonnet-4-20250514",
+        ).max_tokens == 4096
         clamped = clamp_config_max_tokens(
             cfg,
             None,
@@ -784,7 +794,7 @@ class TestRound2AuditRemediations:
             response_reserve=4096,
             model_id="claude-sonnet-4-20250514",
         )
-        assert clamped.max_tokens == 4096
+        assert clamped.max_tokens == 4000
 
         # End-to-end multi-turn Runtime with 5 x 110KB tool results and default Runtime budget
         @arcana.tool(side_effect=SideEffect.READ)
@@ -1500,23 +1510,106 @@ class TestRound3SignOffRemediations:
         assert clamp_config_max_tokens(
             cfg4, None, 2700, max_context_tokens=3_000, window_input_tokens=2500, response_reserve=4096
         ).max_tokens == 300
-        # 128k full window where raw fits within W - reserve -> keeps 4096 even with huge calibrated est
+        # 128k full window where raw leaves full response_reserve -> keeps 4096 even with huge calibrated est
         assert clamp_config_max_tokens(
-            cfg4, None, 309_825, max_context_tokens=128_000, window_input_tokens=123_930, response_reserve=4096
+            cfg4, None, 309_825, max_context_tokens=128_000, window_input_tokens=123_904, response_reserve=4096
         ).max_tokens == 4096
-        # 128k window overfilled beyond W - reserve -> clamps to 128
-        assert clamp_config_max_tokens(
+        # 128k window where raw leaves partial room (e.g. framing ate into reserve) -> clamps to raw_room, raw+cap <= W
+        c_partial = clamp_config_max_tokens(
             cfg16, None, 136_080, max_context_tokens=128_000, window_input_tokens=126_000, response_reserve=4096
+        )
+        assert c_partial.max_tokens == 2000
+        assert 126_000 + c_partial.max_tokens <= 128_000
+        # 128k truly overfilled -> clamps to 128
+        assert clamp_config_max_tokens(
+            cfg16, None, 141_000, max_context_tokens=128_000, window_input_tokens=128_500, response_reserve=4096
         ).max_tokens == 128
+        # 16k window (= 4x reserve) with raw=12500 -> never exceeds W (no 512-token overshoot)
+        c_16k = clamp_config_max_tokens(
+            cfg4, None, 13_750, max_context_tokens=16_000, window_input_tokens=12_500, response_reserve=4096
+        )
+        assert c_16k.max_tokens == 2250
+        assert 12_500 + c_16k.max_tokens <= 16_000
+
+    def test_builder_passthrough_many_messages_not_crushed_to_128(self) -> None:
+        """Claude R4-P2-1: n>=300 builder passthrough clamps to min(cfg, W - raw) with raw + cap <= W."""
+        from arcana.context.builder import WorkingSetBuilder
+        from arcana.contracts.context import ContextStrategy, TokenBudget
+        from arcana.runtime._direct_answer import estimate_raw_input_tokens
+
+        W = 128_000
+        reserve = 4096
+        builder = WorkingSetBuilder(
+            identity="sys",
+            token_budget=TokenBudget(total_window=W, response_reserve=reserve),
+            strategy=ContextStrategy(mode="always_compress"),
+        )
+        # 300 messages whose sum of per-message token counts fits builder budget (<= W - reserve)
+        # while adding 4*n framing pushes raw into (W - reserve, W).
+        msgs = [Message(role=MessageRole.SYSTEM, content="sys")]
+        chunk = "a" * 1644  # 411 tokens each; 300 * 411 = 123,300 <= 123,904
+        for _ in range(300):
+            msgs.append(Message(role=MessageRole.USER, content=chunk))
+        built = builder.build_conversation_context(msgs, turn=1)
+        assert builder.last_decision is not None
+        assert builder.last_decision.strategy == "passthrough"
+
+        raw = estimate_raw_input_tokens(built)
+        est = int(raw * 1.10)
+        cfg = ModelConfig(provider="anthropic", model_id="claude-sonnet-4-20250514", max_tokens=4096)
+        clamped = clamp_config_max_tokens(
+            cfg, None, est, max_context_tokens=W, window_input_tokens=raw, response_reserve=reserve
+        )
+        expected = min(cfg.max_tokens, W - raw)
+        assert clamped.max_tokens == expected
+        assert clamped.max_tokens > 128
+        assert raw + clamped.max_tokens <= W
 
     @pytest.mark.asyncio
     async def test_claude5_pricing_and_concurrent_mcp_connect_guard(self) -> None:
-        """Claude R3-P2-4 & P3 #6."""
-        for model_id in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"):
+        """Claude R3-P2-4, R4-P2-2 & P3 #1/#6."""
+        from arcana.contracts.mcp import MCPTransportType
+        from arcana.utils.models import get_model_capabilities
+
+        # Verify exact official Claude 5 family rates & 1M windows
+        expected_rates = {
+            "claude-opus-5-6": (4.0, 20.0),
+            "claude-opus-5-5": (4.0, 20.0),
+            "claude-opus-5": (5.0, 25.0),
+            "claude-sonnet-5-6": (2.0, 10.0),
+            "claude-sonnet-5-5": (2.0, 10.0),
+            "claude-sonnet-5": (2.0, 10.0),
+            "claude-haiku-5-5": (0.10, 0.50),
+            "claude-fable-5-2": (8.0, 40.0),
+            "claude-fable-5-1": (10.0, 50.0),
+            "claude-fable-5": (10.0, 50.0),
+            "claude-mythos-5-2": (8.0, 40.0),
+        }
+        for model_id, (in_rate, out_rate) in expected_rates.items():
+            caps = get_model_capabilities(model_id)
+            assert caps.context_window == 1_000_000, model_id
+            assert caps.input_cost_per_1m == in_rate, model_id
+            assert caps.output_cost_per_1m == out_rate, model_id
             cost, is_priced = estimate_usage_cost(
-                prompt_tokens=1000, completion_tokens=500, model_id=model_id
+                prompt_tokens=1_000_000, completion_tokens=100_000, model_id=model_id
             )
-            assert is_priced is True and cost > 0
+            assert is_priced is True
+            assert abs(cost - (in_rate + 0.1 * out_rate)) < 1e-9
+
+        # Unknown future Claude model remains unpriced fallback
+        _, unknown_priced = estimate_usage_cost(
+            prompt_tokens=1000, completion_tokens=500, model_id="claude-unknown-future"
+        )
+        assert unknown_priced is False
+
+        # MCPClient._connecting is released when _create_transport raises (e.g. SSE)
+        sse_client = MCPClient()
+        sse_cfg = MCPServerConfig(
+            name="sse_srv", transport=MCPTransportType.SSE, url="http://127.0.0.1:9/sse"
+        )
+        with pytest.raises(NotImplementedError):
+            await sse_client.connect(sse_cfg)
+        assert "sse_srv" not in sse_client._connecting
 
         # Concurrent duplicate MCPClient.connect rejects second call before spawning transport
         client = MCPClient()
