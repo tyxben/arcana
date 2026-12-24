@@ -4,14 +4,14 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
-## [1.5.0] - 2026-12-15
+## [1.5.0] - 2026-12-24
 
 > **Evidence-driven minor release** — addresses the contract-level and
 > production-runtime gaps surfaced by external PyPI dogfooding (`v1.4.1`) and
 > production deployments (`roboot` / `messageinfra`). All public API additions
 > are SemVer-minor backward-compatible; runtime cost accounting, pre-flight
-> budget enforcement, and several defaults changed (see **Behavior Changes &
-> Migration Notes** below).
+> budget enforcement, and several defaults changed (see **Changed & Migration
+> Notes** below).
 
 ### Added
 
