@@ -1419,6 +1419,7 @@ async def _compress_with_llm_with_model(
     emit_lifecycle: Callable[[str, Any], Awaitable[None]] | None = None,
     budget_tracker: Any = None,
     on_usage: Callable[[Any, str | None], None] | None = None,
+    token_calibration_ratio: float = 1.0,
 ) -> tuple[str, Any, list[str], str | None]:
     """Execute an LLM summarization call with optional pre-flight budget gate.
 
@@ -1462,14 +1463,16 @@ async def _compress_with_llm_with_model(
         )
 
         # Conservative estimate including system/message framing (+64 base, +8/msg)
-        # and a 1.35x density cushion so standalone summarizer prompts cannot
-        # overshoot tight remaining token budgets.
+        # and at least a 1.35x density cushion (scaled up by any higher observed
+        # provider tokenization ratio from the main turn loop) so standalone
+        # summarizer prompts cannot overshoot tight remaining token budgets.
         raw_comp_tokens = (
             sum(m.token_count for m in request.messages)
             + 8 * len(request.messages)
             + 64
         )
-        est_comp_tokens = int(_math.ceil(raw_comp_tokens * 1.35))
+        eff_comp_ratio = max(1.35, min(2.5, float(token_calibration_ratio)))
+        est_comp_tokens = int(_math.ceil(raw_comp_tokens * eff_comp_ratio))
         reserved_comp_out = min(config.max_tokens, 256)
         est_comp_cost, _ = estimate_preflight_cost(
             estimated_input_tokens=est_comp_tokens,
@@ -2151,6 +2154,7 @@ class _CompressionMixin:
                 emit_lifecycle=self._emit_lifecycle,
                 budget_tracker=budget_tracker,
                 on_usage=self._record_compression_usage,
+                token_calibration_ratio=getattr(self, "_token_calibration_ratio", 1.0),
             )
         )
         # Ensure usage/model are still set even if a custom test stub replaced

@@ -20,8 +20,9 @@ All notable changes to Arcana will be documented in this file.
   - Extended `ModelCapabilities` with optional per-1M USD rate fields
     (`input_cost_per_1m`, `output_cost_per_1m`, `cache_read_cost_per_1m`,
     `cache_write_cost_per_1m`) and populated reference rates for major model
-    families (Claude 3/4/4.5, GPT-4o/4.1/5 incl. `-mini`/`-nano`/`-pro`,
-    o1/o3/o4 incl. `-pro`, DeepSeek, Gemini 2.0/2.5/3, Kimi, MiniMax).
+    families (Claude 3/4/4.5/4.6/4.7/5, GPT-4o/4.1/5 incl. `-mini`/`-nano`/`-pro`,
+    o1/o3/o4 incl. `-pro`, DeepSeek, Gemini 2.0/2.5/3, Kimi, MiniMax). Unlisted
+    future/custom models can be registered via `register_model_capabilities()`.
   - Added `estimate_usage_cost()`, `estimate_preflight_cost()`, and
     `TokenUsage.cost_for_model()` / `TokenUsage.cost_breakdown()`, billing
     Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens` and
@@ -35,10 +36,15 @@ All notable changes to Arcana will be documented in this file.
   `arcana.context.builder`):
   - Main turns, direct answers, and LLM compression calls now perform
     pre-flight budget checks (reserving minimum output headroom, counting
-    `tool_calls.arguments` and per-message framing, and self-calibrating
-    against observed provider `prompt_tokens`) before invoking the provider,
-    clamping per-call `max_tokens` against context window, token budget, and
-    USD cost budget.
+    `tool_calls.arguments` and per-message framing, using byte-aware non-ASCII
+    and high-entropy ASCII heuristics for hex/Base64/non-BMP payloads, and
+    self-calibrating against observed provider `prompt_tokens`) before invoking
+    the provider and clamping per-call `max_tokens` against context window, token
+    budget, and USD cost budget.
+  - LLM turn usage is now settled into state and `BudgetTracker` immediately
+    upon receiving the provider response (before `step_complete` yield or tool
+    execution), so early stream `aclose()`, mid-tool cancellation, and
+    `Runtime.resume()` failures never drop billed tokens or cost.
   - Failed/empty LLM compression responses now charge their actual spent tokens
     and USD cost unconditionally before falling back to zero-token keyword
     compression.
@@ -98,13 +104,23 @@ All notable changes to Arcana will be documented in this file.
   higher for `claude-sonnet-4`, ~100× for `claude-opus-4`, ~16× for `gpt-4o`,
   with cache-read discounts applied). Review tight `Budget(max_cost_usd=...)`
   limits and downstream billing alerts before upgrading.
-- **Pre-flight enforcement & output clamping**: Requests whose estimated input
-  plus minimum output headroom (128 tokens for main/direct calls, 256 tokens for
-  compression; turn-0 token pre-flight is relaxed only for synthetic tiny caps
-  `max_tokens < 256`) exceed remaining token or USD budget now fail fast (or
-  pause under `on_budget_exceeded="pause"`) before hitting the provider, and
-  per-call `max_tokens` is clamped to remaining context window (preserving
-  `response_reserve`), token, and USD headroom.
+- **Pre-flight enforcement, token heuristics & output clamping**: Requests whose
+  estimated input plus minimum output headroom (128 tokens for main/direct calls,
+  256 tokens for compression; turn-0 token pre-flight is relaxed only for
+  synthetic tiny caps `max_tokens < 256`) exceed remaining token or USD budget
+  now fail fast (or pause under `on_budget_exceeded="pause"`) before hitting the
+  provider. `estimate_tokens()` now prices non-BMP scripts (4 tok/char),
+  non-CJK 3-byte scripts (2 tok/char), 2-byte scripts (1 tok/char), and
+  high-entropy ASCII runs (hex digests, Base64, random tokens at ~0.75 tok/char)
+  conservatively, which may trigger context compaction earlier on hash/Base64/
+  emoji-heavy payloads. Per-call `max_tokens` is clamped to remaining calibrated
+  context window, token, and USD headroom (preserving `response_reserve` on
+  large windows `>= 4× response_reserve` when raw input fits within
+  `total_window - response_reserve`).
+- **Strict JSON Schema `bool` rejection for numeric tool arguments**:
+  `arcana.tool_gateway.validators` now supports JSON Schema union type lists
+  (e.g. `["string", "null"]`) and rejects Python `bool` values for `integer` and
+  `number` fields (matching JSON Schema semantics).
 - **`minimax-m2*` capability defaults**: Added explicit `minimax-m2` capability
   entry (`is_reasoning=True`, `default_max_tokens=16384`, `default_timeout_ms=120000`,
   `supports_json_schema=False`).

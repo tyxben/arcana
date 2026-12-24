@@ -570,95 +570,89 @@ async def execute_resume(
     goal = saved.goal or ""
     await runtime._events.emit("run_start", run_id=run_id, goal=goal)
     rolled_up = False
+    state: Any = None
     try:
-        state = await agent.resume(run_id)
-    except BaseException as exc:
-        # Roll up any incremental spend that occurred before failure/cancellation
-        # so Runtime cumulative totals match provider billing (parity with run/stream).
-        partial = getattr(agent, "_state", None)
-        if partial is not None and not rolled_up:
-            d_tok = max(0, partial.tokens_used - saved.tokens_used)
-            d_cost = max(0.0, partial.cost_usd - saved.cost_usd)
-            runtime._record_usage(d_tok, d_cost)
-            rolled_up = True
-        if isinstance(exc, Exception):
+        try:
+            state = await agent.resume(run_id)
+        except Exception as exc:
             await runtime._events.emit("error", run_id=run_id, error=exc)
-        raise
+            raise
 
-    raw_output = state.working_memory.get(
-        "answer", state.working_memory.get("result", "")
-    )
-    from arcana.runtime._structured_output import (
-        clean_completion_markers,
-        validate_structured_output,
-    )
-
-    clean_output: Any = clean_completion_markers(raw_output)
-    parsed_model: BaseModel | None = None
-    status_str = state.status.value
-    success = status_str == "completed"
-
-    if success and response_format is not None:
-        outcome = await validate_structured_output(
-            raw_output,
-            response_format,
-            on_parse_error=on_parse_error,
+        raw_output = state.working_memory.get(
+            "answer", state.working_memory.get("result", "")
         )
-        if outcome.ok:
-            parsed_model = outcome.model
-            # Match Session.run(): output holds the validated model too
-            clean_output = outcome.model
-        else:
-            if outcome.error is not None:
-                logger.debug(
-                    "Structured output validation failed on resume for %s: %s",
-                    response_format.__name__,
-                    outcome.error,
+        from arcana.runtime._structured_output import (
+            clean_completion_markers,
+            validate_structured_output,
+        )
+
+        clean_output: Any = clean_completion_markers(raw_output)
+        parsed_model: BaseModel | None = None
+        status_str = state.status.value
+        success = status_str == "completed"
+
+        if success and response_format is not None:
+            outcome = await validate_structured_output(
+                raw_output,
+                response_format,
+                on_parse_error=on_parse_error,
+            )
+            if outcome.ok:
+                parsed_model = outcome.model
+                # Match Session.run(): output holds the validated model too
+                clean_output = outcome.model
+            else:
+                if outcome.error is not None:
+                    logger.debug(
+                        "Structured output validation failed on resume for %s: %s",
+                        response_format.__name__,
+                        outcome.error,
+                    )
+                clean_output = outcome.cleaned_raw
+                parsed_model = None
+                success = False
+                status_str = "failed"
+                state = state.model_copy(
+                    update={
+                        "status": ExecutionStatus.FAILED,
+                        "last_error": (
+                            str(outcome.error)
+                            if outcome.error is not None
+                            else "Structured output validation failed"
+                        ),
+                    }
                 )
-            clean_output = outcome.cleaned_raw
-            parsed_model = None
-            success = False
-            status_str = "failed"
-            state = state.model_copy(
-                update={
-                    "status": ExecutionStatus.FAILED,
-                    "last_error": (
-                        str(outcome.error)
-                        if outcome.error is not None
-                        else "Structured output validation failed"
-                    ),
-                }
+
+        # Persist the terminal state so a later resume() sees this run is no
+        # longer paused (resume-of-completed is a clear error). A re-paused
+        # run already wrote its own "budget_paused" checkpoint.
+        if state.status != ExecutionStatus.PAUSED:
+            from arcana.contracts.trace import TraceContext
+
+            await state_manager.checkpoint(
+                state, TraceContext(run_id=run_id), reason="run_finished"
             )
 
-    # Persist the terminal state so a later resume() sees this run is no
-    # longer paused (resume-of-completed is a clear error). A re-paused
-    # run already wrote its own "budget_paused" checkpoint.
-    if state.status != ExecutionStatus.PAUSED:
-        from arcana.contracts.trace import TraceContext
-
-        await state_manager.checkpoint(
-            state, TraceContext(run_id=run_id), reason="run_finished"
+        result = RunResult(
+            output=clean_output,
+            parsed=parsed_model,
+            success=success,
+            status=status_str,
+            steps=state.current_step,
+            tokens_used=state.tokens_used,
+            cost_usd=state.cost_usd,
+            run_id=state.run_id,
+            context_report=state.last_context_report,
         )
-
-    result = RunResult(
-        output=clean_output,
-        parsed=parsed_model,
-        success=success,
-        status=status_str,
-        steps=state.current_step,
-        tokens_used=state.tokens_used,
-        cost_usd=state.cost_usd,
-        run_id=state.run_id,
-        context_report=state.last_context_report,
-    )
-    # Accumulate only the post-resume delta: the paused run already
-    # accounted its own usage into the runtime totals.
-    if not rolled_up:
-        runtime._record_usage(
-            result.tokens_used - saved.tokens_used,
-            result.cost_usd - saved.cost_usd,
-        )
-        rolled_up = True
+    finally:
+        # Always accumulate post-resume delta once — even on failure, cancellation,
+        # structured-output validation error, or checkpoint failure.
+        final_state = state if state is not None else getattr(agent, "_state", None)
+        if final_state is not None and not rolled_up:
+            d_tok = max(0, final_state.tokens_used - saved.tokens_used)
+            d_cost = max(0.0, final_state.cost_usd - saved.cost_usd)
+            runtime._record_usage(d_tok, d_cost)
+            rolled_up = True
 
     await runtime._events.emit(
         "run_end",

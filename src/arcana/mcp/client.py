@@ -45,16 +45,18 @@ class MCPClient:
         on_tools_changed: Callable[[str, list[MCPToolSpec]], Awaitable[None]] | None = None,
     ) -> None:
         self._connections: dict[str, MCPConnection] = {}
+        self._connecting: set[str] = set()
         self._tools: dict[str, tuple[str, MCPToolSpec]] = {}  # qualified_name -> (server_name, spec)
         self._on_tools_changed = on_tools_changed
 
     async def connect(self, config: MCPServerConfig) -> list[MCPToolSpec]:
         """Connect to an MCP server and discover its tools."""
-        if config.name in self._connections:
+        if config.name in self._connections or config.name in self._connecting:
             raise ValueError(
                 f"MCP server '{config.name}' is already connected. "
                 "Disconnect it first or use a distinct server name."
             )
+        self._connecting.add(config.name)
 
         transport = _create_transport(config)
         connection = MCPConnection(config=config, transport=transport)
@@ -95,6 +97,8 @@ class MCPClient:
                         exc_info=True,
                     )
             raise
+        finally:
+            self._connecting.discard(config.name)
 
         self._update_tools_for_server(config.name, tools)
 

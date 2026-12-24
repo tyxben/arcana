@@ -375,7 +375,7 @@ def _paginate_recalled_messages(
         sibling_budget = max(256, limit - len(sliced) - 512)
         if total_other_chars > sibling_budget:
             n_others = max(len(other_bodies), 1)
-            per_msg_threshold = max(32, sibling_budget // n_others)
+            per_msg_threshold = max(0, sibling_budget // n_others)
             large_indices = [
                 j
                 for j, (ob, _, _) in other_bodies.items()
@@ -390,10 +390,11 @@ def _paginate_recalled_messages(
                     ob, _os, ot = other_bodies[j]
                     item_ref = tool_ref_by_index.get(j)
                     if per_msg_preview < 40 and item_ref is not None:
-                        copied[j]["content"] = (
-                            f"[omitted {ot} chars; use recall(ref='{item_ref}')]"
-                        )
-                        omitted_sibling_refs.append(item_ref)
+                        stub = f"[omitted; ref={item_ref}]"
+                        if len(stub) < len(ob):
+                            copied[j]["content"] = stub
+                            omitted_sibling_refs.append(item_ref)
+                            truncated = True
                     elif item_ref is not None:
                         omitted_chars = max(0, ot - per_msg_preview)
                         copied[j]["content"] = (
@@ -402,6 +403,7 @@ def _paginate_recalled_messages(
                             f"use recall(ref='{item_ref}', offset=0, limit={limit}) to inspect]"
                         )
                         omitted_sibling_refs.append(item_ref)
+                        truncated = True
                     else:
                         preview_len = max(40, per_msg_preview)
                         omitted_chars = max(0, ot - preview_len)
@@ -409,7 +411,7 @@ def _paginate_recalled_messages(
                             f"{ob[:preview_len]}\n"
                             f"[omitted {omitted_chars} chars of {ot} to fit recall limit={limit}]"
                         )
-                    truncated = True
+                        truncated = True
 
     note_parts: list[str] = []
     if omitted_sibling_refs:

@@ -11,8 +11,9 @@ Covers Wave 2 deliverables:
      with zero extra provider calls under BOTH ``on_budget_exceeded="raise"``
      and ``on_budget_exceeded="pause"`` (with verified SQLite checkpoint + resume).
    - Allows small prompts under small budgets (e.g. ``Budget(max_tokens=512)``)
-     via ``reserved_output_tokens=0`` while clamping per-call ``ModelConfig.max_tokens``
-     to ``output_room`` when ``output_room >= 256`` (never clamping below 256).
+     while clamping per-call ``ModelConfig.max_tokens`` to remaining window,
+     token, and USD output headroom (reserving at least 128 output tokens on
+     main/direct calls and 256 on compression calls).
 3. Compression LLM pre-flight gate in ``WorkingSetBuilder`` / ``compression.py``:
    - Skips LLM summarization (logging warning and falling back to zero-token
      keyword compression) when remaining token or cost budget cannot afford it,

@@ -64,8 +64,8 @@ from arcana.runtime._conversation_trace import (
 from arcana.runtime._direct_answer import (
     _MIN_CLAMPED_OUTPUT_TOKENS,
     _is_tiny_turn0_token_cap,
-    calibrate_token_ratio,
     can_use_direct_answer,
+    check_post_turn_budget_overshoot,
     clamp_config_max_tokens,
     drain_compression_usages,
     estimate_preflight_input_tokens,
@@ -73,6 +73,7 @@ from arcana.runtime._direct_answer import (
     normalize_zero_usage_response,
     run_direct_answer_stream,
     run_preflight_budget_check,
+    settle_turn_usage,
     should_direct_answer,
 )
 from arcana.runtime._event_dispatcher import _EventDispatcher
@@ -306,6 +307,7 @@ class ConversationAgent:
 
     async def astream(self, goal: str) -> AsyncGenerator[StreamEvent, None]:
         """Stream execution events. Implements the 13-step turn contract."""
+        self._state = None
         if await should_direct_answer(self, goal):
             async for event in self._direct_answer(goal):
                 yield event
@@ -445,8 +447,22 @@ class ConversationAgent:
                 yield event
             assert llm_box.response is not None
 
-            # Steps 4-6: Parse -> Assess -> Trace
+            # Steps 4-6: Parse -> Immediate Usage Settlement -> Assess -> Trace
             facts = self._parse_turn(llm_box.response)
+            turn_model_id = llm_box.response.model or config.model_id
+            state, self._observed_token_ratio, budget_overshoot_exc = settle_turn_usage(
+                state,
+                facts.usage,
+                budget_tracker=self.budget_tracker,
+                model_id=turn_model_id,
+                observed_token_ratio=self._observed_token_ratio,
+                last_preflight_raw_tokens=self._last_preflight_raw_tokens,
+                on_budget_exceeded=self._on_budget_exceeded,
+                turn_index=turn_index,
+            )
+            # Commit billed usage BEFORE any yield or tool execution so early stream
+            # aclose() on step_complete or mid-tool cancellation never loses usage.
+            self._state = state
             assessment = self._assess_turn(facts, state)
             self._trace_turn(facts, assessment, state)
             yield self._events.emit_step_complete(
@@ -472,20 +488,16 @@ class ConversationAgent:
                     curated=request.messages, config=config, trace_ctx=trace_ctx,
                     turn_has_user_tools=turn_has_user_tools,
                 )
+                if budget_overshoot_exc is None:
+                    budget_overshoot_exc = check_post_turn_budget_overshoot(
+                        self.budget_tracker,
+                        on_budget_exceeded=self._on_budget_exceeded,
+                        turn_index=turn_index,
+                    )
 
-            # Steps 11-12: Accounting, TURN_END emission, recall log, cost overshoot check
-            turn_model_id = (
-                llm_box.response.model or config.model_id
-                if llm_box.response is not None
-                else config.model_id
-            )
-            state, cost_overshoot_exc = self._record_turn_usage(
-                state, facts, model_id=turn_model_id
-            )
-            turn_cost = (
-                facts.usage.cost_for_model(turn_model_id) if facts.usage else 0.0
-            )
-            # Commit state BEFORE TURN_END so early stream aclose() preserves settled usage.
+            # Steps 11-12: Increment step, emit TURN_END, record recall log, raise overshoot
+            state = state.increment_step()
+            turn_cost = facts.usage.cost_for_model(turn_model_id) if facts.usage else 0.0
             self._state = state
             yield await self._events.emit_turn_end(
                 run_id=run_id, turn=self._current_turn, step_id=str(state.current_step),
@@ -496,8 +508,8 @@ class ConversationAgent:
             )
             self._record_turn_recall_log(messages, turn_start_idx, facts)
 
-            if cost_overshoot_exc is not None:
-                raise cost_overshoot_exc
+            if budget_overshoot_exc is not None:
+                raise budget_overshoot_exc
 
             # Step 13: Periodic / error / budget checkpointing
             state = await self._maybe_save_periodic_checkpoint(state, messages, assessment)
@@ -558,15 +570,19 @@ class ConversationAgent:
                 "turn": global_turn,
                 "trace_ctx": trace_ctx,
             }
-            if self.budget_tracker is not None:
-                try:
-                    sig = inspect.signature(abuild)
-                    if "budget_tracker" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD
-                        for p in sig.parameters.values()
-                    ):
-                        abuild_kwargs["budget_tracker"] = self.budget_tracker
-                except (TypeError, ValueError):
+            try:
+                sig = inspect.signature(abuild)
+                has_varkw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if self.budget_tracker is not None and (
+                    "budget_tracker" in sig.parameters or has_varkw
+                ):
+                    abuild_kwargs["budget_tracker"] = self.budget_tracker
+                if "token_calibration_ratio" in sig.parameters or has_varkw:
+                    abuild_kwargs["token_calibration_ratio"] = self._observed_token_ratio
+            except (TypeError, ValueError):
+                if self.budget_tracker is not None:
                     abuild_kwargs["budget_tracker"] = self.budget_tracker
             try:
                 curated = await abuild(messages, **abuild_kwargs)
@@ -888,6 +904,7 @@ class ConversationAgent:
             )
             if self.budget_tracker:
                 self.budget_tracker.add_usage(fmt_response.usage, model_id=fmt_model_id)
+            self._state = state
         if fmt_response.content:
             answer = fmt_response.content.strip()
         return answer, state
@@ -899,38 +916,18 @@ class ConversationAgent:
         *,
         model_id: str | None = None,
     ) -> tuple[AgentState, BudgetExceededError | None]:
-        """Steps 11-12: Increment step, record token/cost usage, check cost overshoot."""
+        """Increment step and settle usage via ``settle_turn_usage`` (back-compat helper)."""
         state = state.increment_step()
-        cost_overshoot_exc: BudgetExceededError | None = None
-        if facts.usage:
-            self._observed_token_ratio = calibrate_token_ratio(
-                self._observed_token_ratio, self._last_preflight_raw_tokens, facts.usage.prompt_tokens
-            )
-            turn_cost = facts.usage.cost_for_model(model_id)
-            state = state.model_copy(
-                update={
-                    "tokens_used": state.tokens_used + facts.usage.total_tokens,
-                    "cost_usd": state.cost_usd + turn_cost,
-                }
-            )
-            if self.budget_tracker:
-                self.budget_tracker.add_usage(facts.usage, model_id=model_id)
-                if self._on_budget_exceeded == "raise":
-                    if hasattr(self.budget_tracker, "check_cost_budget"):
-                        try:
-                            self.budget_tracker.check_cost_budget()
-                        except BudgetExceededError as exc:
-                            cost_overshoot_exc = exc
-                    elif (
-                        self.budget_tracker.max_cost_usd is not None
-                        and self.budget_tracker.cost_usd > self.budget_tracker.max_cost_usd
-                    ):
-                        cost_overshoot_exc = BudgetExceededError(
-                            f"Cost budget exceeded: spent ${self.budget_tracker.cost_usd:.5f} "
-                            f"/ limit ${self.budget_tracker.max_cost_usd:.5f}.",
-                            budget_type="cost",
-                        )
-        return state, cost_overshoot_exc
+        state, self._observed_token_ratio, overshoot_exc = settle_turn_usage(
+            state,
+            facts.usage,
+            budget_tracker=self.budget_tracker,
+            model_id=model_id,
+            observed_token_ratio=self._observed_token_ratio,
+            last_preflight_raw_tokens=self._last_preflight_raw_tokens,
+            on_budget_exceeded=self._on_budget_exceeded,
+        )
+        return state, overshoot_exc
 
     def _record_turn_recall_log(
         self, messages: list[Message], turn_start_idx: int, facts: TurnFacts

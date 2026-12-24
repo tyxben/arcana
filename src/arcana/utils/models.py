@@ -423,6 +423,33 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         cache_read_cost_per_1m=0.15,
     ),
     # Anthropic Claude
+    "claude-opus-5": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=5.00,
+        output_cost_per_1m=25.00,
+        cache_read_cost_per_1m=0.50,
+        cache_write_cost_per_1m=6.25,
+    ),
+    "claude-sonnet-5": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=3.00,
+        output_cost_per_1m=15.00,
+        cache_read_cost_per_1m=0.30,
+        cache_write_cost_per_1m=3.75,
+    ),
+    "claude-haiku-5": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=1.00,
+        output_cost_per_1m=5.00,
+        cache_read_cost_per_1m=0.10,
+        cache_write_cost_per_1m=1.25,
+    ),
     "claude-opus-4-7": ModelCapabilities(
         is_reasoning=False,
         supports_temperature=True,

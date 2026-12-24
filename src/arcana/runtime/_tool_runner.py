@@ -102,41 +102,66 @@ def _fit_recall_json_within_limit(
     def _serialized_len() -> int:
         return len(json.dumps(payload, ensure_ascii=False))
 
-    # Extract any pre-existing sibling-ref guidance sentence from payload["note"]
-    # so Phase 2 pagination updates append to it rather than overwriting it.
-    preserved_sibling_note = ""
-    raw_note = payload.get("note")
-    if isinstance(raw_note, str) and "recall(ref=" in raw_note:
-        for seg in raw_note.split("Other "):
-            if "recall(ref=" in seg:
-                preserved_sibling_note = " Other " + seg.strip()
-                break
-
-    # Pre-compute tool message refs (t<turn>#c<ordinal>) so Phase 1 sibling
-    # compaction preserves actionable addressable pointers instead of "[truncated]".
+    # Pre-compute authoritative tool message refs (t<turn>#c<ordinal>) from
+    # structural turn + tool ordinal FIRST so literal "recall(ref='...')" examples
+    # inside raw tool output can never spoof a sibling's ref pointer.
     import re as _re
 
+    _OMITTED_MARKER_RE = _re.compile(
+        r"\[(?:omitted|arcana:spilled)[^\]]*(?:recall\(ref='([^']+)'\)|ref=([^\s\]]+))[^\]]*\]"
+    )
     turn_num_for_refs = payload.get("turn")
     sibling_ref_by_idx: dict[int, str] = {}
     tool_ord = 0
     for idx, m in enumerate(msgs):
         if not isinstance(m, dict):
             continue
-        c_val = m.get("content")
-        if isinstance(c_val, str):
-            ref_m = _re.search(r"recall\(ref='([^']+)'", c_val)
-            if ref_m:
-                sibling_ref_by_idx[idx] = ref_m.group(1)
         if m.get("role") == "tool":
             tool_ord += 1
-            if idx not in sibling_ref_by_idx and isinstance(turn_num_for_refs, int):
+            if isinstance(turn_num_for_refs, int) and not isinstance(turn_num_for_refs, bool):
                 sibling_ref_by_idx[idx] = f"t{turn_num_for_refs}#c{tool_ord}"
+                continue
+        c_val = m.get("content")
+        if isinstance(c_val, str):
+            ref_m = _OMITTED_MARKER_RE.search(c_val)
+            if ref_m:
+                sibling_ref_by_idx[idx] = ref_m.group(1) or ref_m.group(2)
 
     def _sibling_stub(idx: int) -> str:
         ref = sibling_ref_by_idx.get(idx)
         if ref:
             return f"[omitted; use recall(ref='{ref}')]"
         return "[truncated]"
+
+    preserved_sibling_note = ""
+
+    def _refresh_preserved_sibling_note() -> None:
+        """Build a clean sibling-ref guidance sentence from actually omitted siblings.
+
+        Rebuilding directly from ``sibling_ref_by_idx`` guarantees Phase 2 never
+        splices stale ``Returned chars ... offset=...`` clauses from an earlier
+        pagination note (eliminating conflicting dual-offset instructions).
+        """
+        nonlocal preserved_sibling_note
+        refs: list[str] = []
+        for idx, m in enumerate(msgs):
+            if idx == chunk_idx or idx not in sibling_ref_by_idx:
+                continue
+            if not isinstance(m, dict):
+                continue
+            c_val = m.get("content")
+            if isinstance(c_val, str) and (
+                c_val.startswith("[omitted")
+                or f"recall(ref='{sibling_ref_by_idx[idx]}'" in c_val
+                or f"ref={sibling_ref_by_idx[idx]}]" in c_val
+            ):
+                refs.append(sibling_ref_by_idx[idx])
+        preserved_sibling_note = (
+            " Other tool outputs omitted; inspect individually via recall(ref=...): "
+            f"{', '.join(refs)}."
+            if refs
+            else ""
+        )
 
     def _apply_slice(
         idx: int,
@@ -320,6 +345,7 @@ def _fit_recall_json_within_limit(
     # Phase 2: If still over max_chars and we have a paginated target chunk,
     # shrink the target chunk while guaranteeing strictly forward progress
     # (prefix >= 1 whenever orig is non-empty).
+    _refresh_preserved_sibling_note()
     if _serialized_len() > max_chars and chunk_idx is not None and chunk_range is not None:
         start_offset = chunk_range[0]
         orig_chunk: str = msgs[chunk_idx]["content"]
@@ -335,19 +361,30 @@ def _fit_recall_json_within_limit(
             # retain ONLY the target chunk and mention omitted siblings in note.
             turn_val = payload.get("turn")
             omitted_count = len(msgs) - 1
+            dropped_refs = [
+                sibling_ref_by_idx[i]
+                for i in range(len(msgs))
+                if i != chunk_idx and i in sibling_ref_by_idx
+            ]
             target_msg = msgs[chunk_idx]
             payload["messages"] = [target_msg]
             msgs = payload["messages"]
             chunk_idx = 0
-            sibling_hint = (
-                f" Omitted {omitted_count} other message(s) from turn {turn_val} to fit "
-                f"context limit ({max_chars} chars); use recall(ref='t{turn_val}#cM') "
-                "for individual tool outputs."
-                if isinstance(turn_val, int)
-                else f" Omitted {omitted_count} other message(s) to fit context limit."
-            )
-            prev_n = payload.get("note")
-            payload["note"] = f"{prev_n}{sibling_hint}" if prev_n else sibling_hint.strip()
+            if dropped_refs:
+                preserved_sibling_note = (
+                    f" Omitted {omitted_count} other message(s) to fit context limit "
+                    f"({max_chars} chars); inspect via recall(ref=...): "
+                    f"{', '.join(dropped_refs)}."
+                )
+            elif isinstance(turn_val, int):
+                preserved_sibling_note = (
+                    f" Omitted {omitted_count} other message(s) from turn {turn_val} "
+                    f"to fit context limit ({max_chars} chars)."
+                )
+            else:
+                preserved_sibling_note = (
+                    f" Omitted {omitted_count} other message(s) to fit context limit."
+                )
             fitted = _fit_single_message_binary(
                 0,
                 orig_chunk,

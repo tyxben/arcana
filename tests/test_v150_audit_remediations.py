@@ -913,6 +913,11 @@ class TestRound2AuditRemediations:
         assert len(fitted) <= 8_000
         parsed = json.loads(fitted)
         assert parsed["next_offset"] is not None and parsed["next_offset"] > 0
+        # Claude R3-P2-1 sign-off assertion: every offset= in note must match next_offset
+        import re
+
+        note_offsets = [int(o) for o in re.findall(r"offset=(\d+)", parsed["note"] or "")]
+        assert note_offsets == [parsed["next_offset"]]
         for ref_id, msg_idx in (("t1#c1", 1), ("t1#c2", 2), ("t1#c3", 3), ("t1#c4", 4)):
             assert ref_id in parsed["messages"][msg_idx]["content"]
             assert ref_id in (parsed["note"] or "")
@@ -1294,3 +1299,249 @@ class TestRound2AuditRemediations:
             )
             assert is_priced is True
             assert cost > 0
+
+
+# ---------------------------------------------------------------------------
+# Round-3 Independent Sign-Off Regressions (Codex R3 & Claude Code R3)
+# ---------------------------------------------------------------------------
+
+
+class TestRound3SignOffRemediations:
+    def test_recall_full_crawl_single_offset_and_blocks_literal_ref_spoofing(self) -> None:
+        """Claude R3-P2-1 & Codex P2 #2/#3 & N4 32x32."""
+        import re
+
+        big = "".join(chr(0x41 + (i % 26)) for i in range(50_000))
+        msgs = [
+            {"role": "assistant", "content": ""},
+            {"role": "tool", "tool_call_id": "1", "content": "see recall(ref='t9#c7') " + ("A" * 14_976)},
+            {"role": "tool", "tool_call_id": "2", "content": "B" * 15_000},
+            {"role": "tool", "tool_call_id": "3", "content": "C" * 15_000},
+            {"role": "tool", "tool_call_id": "4", "content": "D" * 15_000},
+            {"role": "tool", "tool_call_id": "5", "content": big},
+        ]
+        handler = CognitiveHandler(enabled={"recall"}, total_token_window=8_000)
+        handler.record_turn(1, msgs)
+
+        offset: int | None = 0
+        rebuilt = ""
+        pages = 0
+        while offset is not None and pages < 40:
+            res = handler.handle_recall(
+                arcana.contracts.cognitive.RecallRequest(turn=1, offset=offset, limit=8_000)
+            )
+            raw = json.dumps(res.model_dump(), ensure_ascii=False)
+            fitted = _fit_recall_json_within_limit(
+                raw, 8_000, target_index=res._paginated_index
+            )
+            assert len(fitted) <= 8_000
+            parsed = json.loads(fitted)
+            a, b = parsed["returned_range"]
+            assert a == offset and b > a
+            # Sibling 1 must point to t1#c1, NEVER spoofed to t9#c7!
+            assert "t1#c1" in parsed["messages"][1]["content"]
+            assert "t9#c7" not in parsed["messages"][1]["content"]
+            # Every offset= mentioned in note must strictly equal next_offset
+            note_offsets = [int(o) for o in re.findall(r"offset=(\d+)", parsed.get("note") or "")]
+            if parsed["next_offset"] is not None:
+                assert note_offsets == [parsed["next_offset"]]
+            else:
+                assert note_offsets == []
+            chunk = parsed["messages"][5]["content"][: b - a]
+            assert chunk == big[a:b]
+            rebuilt += chunk
+            offset = parsed["next_offset"]
+            pages += 1
+
+        assert rebuilt == big
+
+        # Codex N4: 32 x 32-char small siblings under limit=16 must compact cleanly
+        small_msgs = [{"role": "assistant", "content": ""}] + [
+            {"role": "tool", "tool_call_id": str(i), "content": "x" * 32}
+            for i in range(1, 33)
+        ] + [{"role": "tool", "tool_call_id": "33", "content": "z" * 1200}]
+        paged_s, _, _, ret_s, trunc_s, nxt_s, note_s = _paginate_recalled_messages(
+            small_msgs, offset=0, limit=16, turn=2
+        )
+        assert ret_s == (0, 16) and nxt_s == 16 and trunc_s is True
+        assert sum(len(m["content"]) for m in paged_s) < 750
+        assert note_s is not None and "t2#c1" in note_s and "t2#c32" in note_s
+
+    @pytest.mark.asyncio
+    async def test_step_complete_aclose_and_mid_tool_cancellation_preserve_usage(
+        self, tmp_path: Path
+    ) -> None:
+        """Codex H1 stepclose & Claude R3-P2-3 mid-tool cancellation on run() and resume()."""
+        model_id = "MiniMax-M2.5"
+        u_step = TokenUsage(prompt_tokens=542, completion_tokens=13, total_tokens=555)
+        provider = _ScriptedProvider(
+            [LLMResponse(content="BLUE", usage=u_step, model=model_id, finish_reason="stop")],
+            provider_name="anthropic",
+            default_model=model_id,
+        )
+        rt = _make_runtime(provider, budget=arcana.Budget(max_tokens=12_000, max_cost_usd=1.0))
+        async with rt.chat() as session:
+            gen = session.stream("Say BLUE.")
+            try:
+                async for ev in gen:
+                    if ev.event_type == StreamEventType.STEP_COMPLETE:
+                        break
+            finally:
+                await gen.aclose()
+            assert session.total_tokens == 555
+        assert rt.tokens_used == 555
+        assert math.isclose(rt.budget_used_usd, u_step.cost_for_model(model_id), rel_tol=1e-12)
+
+        # Mid-tool cancellation on BOTH run() and resume()
+        async def _run_cancel_case(is_resume: bool) -> None:
+            gate = asyncio.Event()
+
+            @arcana.tool(side_effect=SideEffect.READ)
+            async def slow_tool() -> str:
+                gate.set()
+                await asyncio.sleep(30)
+                return "never"
+
+            @arcana.tool(side_effect=SideEffect.READ)
+            def fast_tool() -> str:
+                return "ok"
+
+            u0 = TokenUsage(prompt_tokens=90, completion_tokens=10, total_tokens=100)
+            u1 = TokenUsage(prompt_tokens=290, completion_tokens=10, total_tokens=300)
+            p2 = _ScriptedProvider(
+                [
+                    LLMResponse(
+                        content="t0",
+                        tool_calls=[ToolCallRequest(id="a", name="fast_tool", arguments="{}")],
+                        usage=u0,
+                        model="kimi-for-coding",
+                        finish_reason="tool_calls",
+                    ),
+                    LLMResponse(
+                        content="t1",
+                        tool_calls=[ToolCallRequest(id="b", name="slow_tool", arguments="{}")],
+                        usage=u1,
+                        model="kimi-for-coding",
+                        finish_reason="tool_calls",
+                    ),
+                ],
+                provider_name="anthropic",
+                default_model="kimi-for-coding",
+            )
+            storage = SQLiteStorageBackend(tmp_path / f"cancel_{is_resume}.db")
+            try:
+                if is_resume:
+                    rt2 = _make_runtime(
+                        p2,
+                        tools=[fast_tool, slow_tool],
+                        budget=arcana.Budget(max_iterations=1, max_tokens=50_000),
+                        on_budget_exceeded="pause",
+                        storage=storage,
+                    )
+                    paused = await rt2.run("Run tools.", auto_route=False)
+                    assert rt2.tokens_used == 100
+                    task = asyncio.create_task(
+                        rt2.resume(paused.run_id, additional_budget=arcana.Budget(max_iterations=5))
+                    )
+                else:
+                    rt2 = _make_runtime(p2, tools=[fast_tool, slow_tool], storage=storage)
+                    task = asyncio.create_task(rt2.run("Run tools.", auto_route=False))
+
+                await asyncio.wait_for(gate.wait(), 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert rt2.tokens_used == 400
+                expected_cost = u0.cost_for_model("kimi-for-coding") + u1.cost_for_model(
+                    "kimi-for-coding"
+                )
+                assert math.isclose(rt2.budget_used_usd, expected_cost, rel_tol=1e-12)
+            finally:
+                await storage.close()
+
+        await _run_cancel_case(False)
+        await _run_cancel_case(True)
+
+    def test_byte_aware_and_high_entropy_estimator_covers_mixed_ascii_nonbmp(self) -> None:
+        """Codex B1 & M1: non-BMP, short hex, Base64, Hangul/Kana estimated conservatively."""
+        import base64
+        import hashlib
+
+        mixed_b = "\n".join(
+            f"x={hashlib.sha512(str(i).encode()).hexdigest()[:12]}|"
+            f"{base64.b64encode(hashlib.sha512(str(i).encode()).digest()[:24]).decode()}|"
+            + "".join(chr(0x20000 + ((i * 31 + j) % 2048)) for j in range(35))
+            for i in range(240)
+        )
+        ascii_b = "\n".join(
+            f"x={hashlib.sha512(str(i).encode()).hexdigest()[:12]}|"
+            f"{base64.b64encode(hashlib.sha512(str(i).encode()).digest()[:24]).decode()}|"
+            for i in range(450)
+        )
+        assert estimate_tokens(mixed_b) >= 40_000
+        assert estimate_tokens(ascii_b) >= 14_923
+        assert estimate_tokens("한국어테스트" * 100) >= 1_000
+        assert estimate_tokens("ひらがなテスト" * 100) >= 1_000
+
+    def test_window_clamp_enforces_tight_windows_and_preserves_large_full_window(self) -> None:
+        """Claude R3-P2-2 & N-P1-1: tight windows clamp strictly; 128k full window keeps 4096."""
+        cfg4 = ModelConfig(provider="anthropic", model_id="claude-sonnet-4-20250514", max_tokens=4096)
+        cfg16 = ModelConfig(provider="anthropic", model_id="kimi-for-coding", max_tokens=16384)
+
+        # 12k tight window: raw=9000, est=9720 -> 2280 (NOT 4096)
+        assert clamp_config_max_tokens(
+            cfg16, None, 9720, max_context_tokens=12_000, window_input_tokens=9000, response_reserve=4096
+        ).max_tokens == 2280
+        # 12k tight window overfilled: raw=11900, est=12852 -> 128 (NOT 4096)
+        assert clamp_config_max_tokens(
+            cfg4, None, 12852, max_context_tokens=12_000, window_input_tokens=11900, response_reserve=4096
+        ).max_tokens == 128
+        # Tiny window W=3000 < reserve=4096, raw=2500, est=2700 -> 300 (NOT 3000)
+        assert clamp_config_max_tokens(
+            cfg4, None, 2700, max_context_tokens=3_000, window_input_tokens=2500, response_reserve=4096
+        ).max_tokens == 300
+        # 128k full window where raw fits within W - reserve -> keeps 4096 even with huge calibrated est
+        assert clamp_config_max_tokens(
+            cfg4, None, 309_825, max_context_tokens=128_000, window_input_tokens=123_930, response_reserve=4096
+        ).max_tokens == 4096
+        # 128k window overfilled beyond W - reserve -> clamps to 128
+        assert clamp_config_max_tokens(
+            cfg16, None, 136_080, max_context_tokens=128_000, window_input_tokens=126_000, response_reserve=4096
+        ).max_tokens == 128
+
+    @pytest.mark.asyncio
+    async def test_claude5_pricing_and_concurrent_mcp_connect_guard(self) -> None:
+        """Claude R3-P2-4 & P3 #6."""
+        for model_id in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"):
+            cost, is_priced = estimate_usage_cost(
+                prompt_tokens=1000, completion_tokens=500, model_id=model_id
+            )
+            assert is_priced is True and cost > 0
+
+        # Concurrent duplicate MCPClient.connect rejects second call before spawning transport
+        client = MCPClient()
+        gate = asyncio.Event()
+
+        async def slow_connect() -> None:
+            gate.set()
+            await asyncio.sleep(0.05)
+
+        t1 = MagicMock()
+        t1.connect = slow_connect
+        t1.send = AsyncMock()
+        t1.close = AsyncMock()
+        t1.receive = AsyncMock(
+            side_effect=[
+                MCPMessage(id=1, result={"capabilities": {}}),
+                MCPMessage(id=2, result={"tools": []}),
+            ]
+        )
+        cfg = MCPServerConfig(name="race_srv", command="echo")
+        with patch("arcana.mcp.client._create_transport", return_value=t1) as cm:
+            first_task = asyncio.create_task(client.connect(cfg))
+            await asyncio.wait_for(gate.wait(), 5)
+            with pytest.raises(ValueError, match="already connected"):
+                await client.connect(cfg)
+            await first_task
+            assert cm.call_count == 1
+            await client.disconnect_all()

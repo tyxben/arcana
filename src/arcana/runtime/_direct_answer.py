@@ -57,7 +57,7 @@ def calibrate_token_ratio(
     last_raw_estimate: int,
     observed_prompt_tokens: int,
 ) -> float:
-    """Update observed provider tokenization density ratio (clamped to ``[1.08, 2.5]``).
+    """Update observed provider tokenization density ratio (clamped to ``[1.10, 2.5]``).
 
     Clamps high-density observations (e.g. CJK / dense code / hex at 1.7x-2.5x)
     instead of discarding them, while ignoring extreme synthetic mock ratios
@@ -66,7 +66,7 @@ def calibrate_token_ratio(
     if observed_prompt_tokens > 0 and last_raw_estimate >= 100:
         obs_ratio = observed_prompt_tokens / last_raw_estimate
         if 0.5 <= obs_ratio <= 6.0:
-            return min(2.5, max(1.08, obs_ratio * 1.05))
+            return min(2.5, max(1.10, obs_ratio * 1.05))
     return current_ratio
 
 
@@ -127,10 +127,10 @@ def estimate_preflight_input_tokens(
 
     Sums ``Message.token_count`` (which includes ``tool_calls`` names and
     arguments), tool schema cost, and per-message framing overhead, then scales
-    by any observed provider tokenization density ratio (clamped to ``[1.08, 2.5]``).
+    by any observed provider tokenization density ratio (clamped to ``[1.10, 2.5]``).
     """
     raw = estimate_raw_input_tokens(messages, tool_token_cost)
-    safe_ratio = max(1.08, min(2.5, calibration_ratio))
+    safe_ratio = max(1.10, min(2.5, calibration_ratio))
     return max(1, int(math.ceil(raw * safe_ratio)))
 
 
@@ -192,8 +192,11 @@ def clamp_config_max_tokens(
     safe_input = max(0, estimated_input_tokens)
     cap = config.max_tokens
 
-    # 1. Context window cap (keeps input + max_tokens within max_context_tokens
-    #    without crushing outputs below WorkingSetBuilder's response_reserve).
+    # 1. Context window cap: use calibrated safe_input so tight windows (e.g. 12K)
+    #    never send input + max_tokens > max_context_tokens. Only preserve
+    #    WorkingSetBuilder's response_reserve on large windows (>= 4x reserve) where
+    #    un-inflated window_input_tokens genuinely left reserve headroom (preventing
+    #    1.08x/calibration inflation from crushing 4096 down to 128 on full 128K/200K windows).
     if (
         isinstance(max_context_tokens, int)
         and not isinstance(max_context_tokens, bool)
@@ -204,15 +207,26 @@ def clamp_config_max_tokens(
             if isinstance(window_input_tokens, int) and not isinstance(window_input_tokens, bool)
             else safe_input
         )
-        window_room = max_context_tokens - win_input
-        reserve_floor = (
-            min(config.max_tokens, response_reserve, max_context_tokens)
+        window_room = max_context_tokens - safe_input
+        valid_reserve = (
+            response_reserve
             if isinstance(response_reserve, int)
             and not isinstance(response_reserve, bool)
             and response_reserve > 0
-            else min(config.max_tokens, max_context_tokens, _MIN_CLAMPED_OUTPUT_TOKENS)
+            else 0
         )
-        effective_window_cap = max(reserve_floor, window_room)
+        min_floor = min(config.max_tokens, max_context_tokens, _MIN_CLAMPED_OUTPUT_TOKENS)
+        if (
+            valid_reserve > 0
+            and max_context_tokens >= 4 * valid_reserve
+            and (max_context_tokens - win_input) >= (valid_reserve - 512)
+        ):
+            reserve_floor = min(config.max_tokens, valid_reserve, max_context_tokens)
+            effective_window_cap = max(reserve_floor, window_room)
+        elif window_room > 0:
+            effective_window_cap = window_room
+        else:
+            effective_window_cap = min_floor
         cap = min(cap, effective_window_cap)
 
     if budget_tracker is not None:
@@ -352,6 +366,80 @@ def run_preflight_budget_check(
         raise
 
 
+def check_post_turn_budget_overshoot(
+    budget_tracker: Any,
+    *,
+    on_budget_exceeded: str,
+    turn_index: int = 0,
+) -> BudgetExceededError | None:
+    """Return a BudgetExceededError if settled usage exceeded cost caps.
+
+    Checked only under ``on_budget_exceeded == "raise"``. Token ceilings are
+    enforced pre-flight before dispatching each call (preserving v1.4
+    backward-compatible ``AgentPool`` single-send semantics), while cost caps
+    are also verified immediately post-turn.
+    """
+    _ = turn_index
+    if budget_tracker is None or on_budget_exceeded != "raise":
+        return None
+    if hasattr(budget_tracker, "check_cost_budget"):
+        try:
+            budget_tracker.check_cost_budget()
+        except BudgetExceededError as exc:
+            return exc
+    else:
+        for tracker in _iter_tracker_chain(budget_tracker):
+            cap = getattr(tracker, "max_cost_usd", None)
+            if cap is not None and getattr(tracker, "cost_usd", 0.0) > cap:
+                return BudgetExceededError(
+                    f"Cost budget exceeded: spent ${tracker.cost_usd:.5f} "
+                    f"/ limit ${cap:.5f}.",
+                    budget_type="cost",
+                )
+    return None
+
+
+def settle_turn_usage(
+    state: AgentState,
+    usage: TokenUsage | None,
+    *,
+    budget_tracker: Any,
+    model_id: str | None,
+    observed_token_ratio: float,
+    last_preflight_raw_tokens: int,
+    on_budget_exceeded: str,
+    turn_index: int = 0,
+) -> tuple[AgentState, float, BudgetExceededError | None]:
+    """Settle billed LLM usage into state & budget tracker immediately upon response.
+
+    Returns ``(updated_state, updated_token_ratio, overshoot_exc)``. Invoking
+    this right after receiving the provider response (before ``step_complete``
+    yield or tool execution) guarantees early stream ``aclose()`` and mid-tool
+    cancellation never lose billed usage.
+    """
+    new_ratio = observed_token_ratio
+    overshoot_exc: BudgetExceededError | None = None
+    if usage is not None:
+        new_ratio = calibrate_token_ratio(
+            observed_token_ratio, last_preflight_raw_tokens, usage.prompt_tokens
+        )
+        turn_cost = usage.cost_for_model(model_id)
+        state = state.model_copy(
+            update={
+                "tokens_used": state.tokens_used + usage.total_tokens,
+                "cost_usd": state.cost_usd + turn_cost,
+            }
+        )
+        if budget_tracker is not None:
+            budget_tracker.add_usage(usage, model_id=model_id)
+            overshoot_exc = check_post_turn_budget_overshoot(
+                budget_tracker,
+                on_budget_exceeded=on_budget_exceeded,
+                turn_index=turn_index,
+            )
+    return state, new_ratio, overshoot_exc
+
+
 def normalize_zero_usage_response(response: LLMResponse) -> LLMResponse:
     """Estimate completion tokens when a provider reports 0 usage for non-empty content."""
     if response.usage and response.usage.total_tokens == 0 and response.content:
@@ -454,11 +542,12 @@ async def run_direct_answer_stream(
 
         agent.budget_tracker.check_budget()
         sys_text = agent.system_prompt or "You are a helpful assistant."
-        est_input_tokens = (
+        raw_direct_tokens = (
             estimate_tokens(sys_text)
             + estimate_tokens(goal)
             + 2 * _PER_MESSAGE_FRAMING_TOKENS
         )
+        est_input_tokens = max(1, int(math.ceil(raw_direct_tokens * 1.10)))
         tiny_turn0 = _is_tiny_turn0_token_cap(agent.budget_tracker, turn_index=0)
         reserved_out = 0 if tiny_turn0 else min(config.max_tokens, _MIN_CLAMPED_OUTPUT_TOKENS)
         run_preflight_budget_check(
@@ -479,7 +568,7 @@ async def run_direct_answer_stream(
             agent.budget_tracker,
             est_input_tokens,
             max_context_tokens=b_obj.total_window if b_obj is not None else None,
-            window_input_tokens=est_input_tokens,
+            window_input_tokens=raw_direct_tokens,
             response_reserve=b_obj.response_reserve if b_obj is not None else None,
             model_id=config.model_id,
         )
@@ -582,6 +671,13 @@ async def run_direct_answer_stream(
                 f"/ limit ${agent.budget_tracker.max_cost_usd:.5f}.",
                 budget_type="cost",
             )
+        overshoot = check_post_turn_budget_overshoot(
+            agent.budget_tracker,
+            on_budget_exceeded=agent._on_budget_exceeded,
+            turn_index=0,
+        )
+        if overshoot is not None:
+            raise overshoot
 
     yield agent._events.emit_step_complete(run_id=run_id, content=answer)
     yield agent._events.emit_run_complete(run_id=run_id, state=state)

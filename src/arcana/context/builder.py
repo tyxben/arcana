@@ -125,6 +125,7 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         # so empty/failed LLM summaries still charge their real token spend.
         self._last_compression_usage: Any = None
         self._last_compression_model_id: str | None = None
+        self._token_calibration_ratio: float = 1.0
         self._pending_compression_usages: list[tuple[Any, str | None]] = []
 
         # Track whether memory has been injected into system prompt
@@ -685,6 +686,7 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         turn: int = 0,
         trace_ctx: Any = None,
         budget_tracker: Any = None,
+        token_calibration_ratio: float = 1.0,
     ) -> list[Message]:
         """Async version of build_conversation_context.
 
@@ -700,6 +702,7 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         # Reset compression usage/model; set only if an LLM summarization runs.
         self._last_compression_usage = None
         self._last_compression_model_id = None
+        self._token_calibration_ratio = max(1.0, float(token_calibration_ratio))
         prep = self._prepare_conversation_turn(
             messages,
             memory_context=memory_context,
