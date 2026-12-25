@@ -6,11 +6,12 @@
 - `18_provider_switching.py` -- DeepSeek / OpenAI / Anthropic switching
 
 ## Runtime (Recommended)
+- `21_budget_pause_resume_showcase.py` -- **Zero-API-key showcase**: cache-aware USD budget pause, SQLite cross-restart `resume(..., response_format=...)`, and unified JSONL trace (supports `--live`)
+- `19_durable_sqlite_pause_resume.py` -- Durable SQLite budget pause & cross-restart resume
+- `20_safe_tools_and_skill_evolution.py` -- SubprocessBackend secret isolation, guardrails, and offline SKILL.md evolution
 - `08_fastapi_integration.py` -- Web service integration
 - `09_multi_agent.py` -- Multi-agent collaboration
 - `10_tool_with_runtime.py` -- Runtime with custom tools
-- `19_durable_sqlite_pause_resume.py` -- Durable SQLite budget pause & cross-restart resume
-- `20_safe_tools_and_skill_evolution.py` -- SubprocessBackend secret isolation, guardrails, and offline SKILL.md evolution
 
 ## Interactive
 - `13_interactive_chat.py` -- Multi-turn chat with context and tools
