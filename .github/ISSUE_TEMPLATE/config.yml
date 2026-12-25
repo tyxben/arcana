@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Questions & Production Use Cases)
+    url: https://github.com/tyxben/arcana/discussions
+    about: Ask questions, share production setups, or discuss architecture & roadmap.
+  - name: Documentation
+    url: https://tyxben.github.io/arcana/
+    about: Quick start, configuration reference, providers, and stability policy.

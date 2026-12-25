@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a bug in budget enforcement, pause/resume, MCP, providers, or runtime behavior
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Arcana & Python version
+      placeholder: "e.g. arcana-agent==1.5.0, Python 3.12, anthropic==2.20.0"
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider / Model (if applicable)
+      placeholder: "e.g. anthropic / claude-sonnet-4-6, deepseek, kimi, ollama"
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Code snippet or trace timeline (remember to redact API keys).
+      render: python
+    validations:
+      required: true

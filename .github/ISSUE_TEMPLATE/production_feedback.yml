@@ -1,0 +1,23 @@
+name: Production Pain Point / Feature Request
+description: Share a real production bottleneck (budget caps, context limits, MCP, multi-provider) or propose a v1.5.x improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: context
+    attributes:
+      label: What are you building with Arcana?
+      description: Brief description of your workload (turns per run, models used, tool/MCP setup).
+    validations:
+      required: true
+  - type: textarea
+    id: pain
+    attributes:
+      label: What bottleneck or missing capability did you hit?
+      description: Concrete failure mode, cost/window issue, or API gap.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Ideal behavior or API
+      description: Optional sketch of how you'd like it to work.
