@@ -236,23 +236,27 @@ Runtime methods also include:
 
 ## Constitution
 
-`CONSTITUTION.md` -- v3.7, **nine principles** plus the **four prohibitions**
+`CONSTITUTION.md` -- v3.8, **nine principles** plus the **four prohibitions**
 (No Premature Structuring · No Controllability Theater · No Context Hoarding ·
 No Mechanical Retry). Defines the division of responsibility between LLM,
-runtime, and user, the contributor compact, and (Chapter VI added in v3.3)
-the binding stability promise that the v1.0.0+ public surface enumerated in
-`specs/v1.0.0-stability.md` §1 follows strict semver. v3.5 added mandatory
-context provenance, no silent semantic downgrade, and passive cognitive
-surfacing only as labeled evidence after opt-in. v3.6 (2026-05-27) adds the
-protocol/safety boundary: MCP, connectors, A2A, browser/computer-use, and
-future remote protocols are capability transports, not trust boundaries;
-guardrails are boundaries, not hidden workflows; evals are release evidence,
-not runtime governance. v3.7 (2026-12-02) ratifies Amendment 6 (self-evolution
-boundaries): evolution loops operate offline on cited evidence, verify patches
-in sandboxes with rollback pointers, never mutate running state in place, and
-always require human approval for authority-touching changes. The PR-level
-constitutional checklist lives at `.github/pull_request_template.md` and a
-full set of runtime-enforced invariants lives at
+runtime, and user, the contributor compact, and (Chapter VI added in v3.3,
+expanded to the four-tier `Stable` / `Stable-Deprecated` / `Experimental` /
+`Internal` model in v3.8 via Amendment 7 Part 1) the binding stability promise
+that the v1.0.0+ public surface enumerated in `specs/v1.0.0-stability.md` §1
+follows strict semver. v3.5 added mandatory context provenance, no silent
+semantic downgrade, and passive cognitive surfacing only as labeled evidence
+after opt-in. v3.6 (2026-05-27) adds the protocol/safety boundary: MCP,
+connectors, A2A, browser/computer-use, and future remote protocols are
+capability transports, not trust boundaries; guardrails are boundaries, not
+hidden workflows; evals are release evidence, not runtime governance. v3.7
+(2026-12-02) ratifies Amendment 6 (self-evolution boundaries): evolution loops
+operate offline on cited evidence, verify patches in sandboxes with rollback
+pointers, never mutate running state in place, and always require human
+approval for authority-touching changes. v3.8 (2026-12-28) ratifies Amendment 7
+Part 1 (four-tier stability model) while splitting the unimplemented `ledger`
+primitive into Draft Amendment 8. The PR-level constitutional checklist lives
+at `.github/pull_request_template.md` and a full set of runtime-enforced
+invariants lives at
 `tests/test_constitutional_invariants.py`.
 
 ## Project Status

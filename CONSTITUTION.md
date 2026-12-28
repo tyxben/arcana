@@ -1,6 +1,6 @@
 # The Arcana Constitution
 
-**Version: 3.7** — see [Revision History](#revision-history)
+**Version: 3.8** — see [Revision History](#revision-history)
 
 This is not a style guide. This is the architectural law of Arcana. Every line of code, every PR, every design decision must answer to this document.
 
@@ -176,7 +176,7 @@ A cognitive primitive in the tool list is a door the LLM may open; it is not a c
 
 Passive monitoring is permitted only after two opt-ins: the user enabled the primitive, and the LLM explicitly armed it by calling the primitive. For example, an `anchor` service may later surface a possible contradiction to the LLM because the LLM asked the runtime to watch that assumption. Such output must be labeled as framework-authored evidence, never as instruction, verdict, automatic correction, or hidden state mutation. The LLM decides whether the evidence matters.
 
-Implementation status is not implied by this principle. As of v3.6, `recall`, `pin`, and `unpin` are implemented runtime services. `branch`, `anchor`, and `hint` remain roadmap primitives until their contracts and tests ship.
+Implementation status is not implied by this principle. As of v3.8, `recall`, `pin`, and `unpin` are implemented runtime services. `branch`, `anchor`, and `hint` remain roadmap primitives until their contracts and tests ship. (A proposed `ledger` primitive is tracked separately in Draft Amendment 8 and is not yet ratified.)
 
 See `specs/constitution-amendment-1-cognitive-primitives.md` for the full argument and `specs/v0.7.0-cognitive-primitives.md` for the first implementation.
 
@@ -282,7 +282,12 @@ If the answer is "constraining it because we don't trust it" -- that is a violat
 
 The Four Prohibitions are behavioral promises. The Nine Principles are design promises. Stability is the evolution promise: how the public surface of this project changes over time, and what users can rely on across releases.
 
-From v1.0.0 onward, the names enumerated in `specs/v1.0.0-stability.md` §1 follow strict semver — rename, removal, or signature-breaking change is a major version bump, never a minor or patch. Any planned removal of a stable name first ships with a `DeprecationWarning` for at least one minor release, with the successor name and migration recipe live in the same release that adds the deprecation.
+Arcana classifies every surface into one of four stability tiers (ratified in Amendment 7):
+
+- **Stable**: From v1.0.0 onward, the names enumerated in `specs/v1.0.0-stability.md` §1 follow strict semver — rename, removal, or signature-breaking change is a major version bump (`X.0.0`), never a minor or patch. Any planned removal of a stable name first ships with a `DeprecationWarning` for at least one minor release, with the successor name and migration recipe live in the same release that adds the deprecation.
+- **Stable-Deprecated**: Remains under the `Stable` promise until the next major bump, with an active `DeprecationWarning` and documented migration path.
+- **Experimental**: Opt-in or incubating user-facing modules explicitly enumerated in `specs/v1.0.0-stability.md` §2.2. May change signature, graduate to `Stable`, or move out of core in a **minor** release (`1.X.0`), subject to: (1) mandatory CHANGELOG documentation with migration notes on graduation or extraction; (2) advance `DeprecationWarning` for at least one minor release before removal or extraction whenever documented in user guides (recommended otherwise); and (3) explicit tier recording in `specs/v1.0.0-stability.md` upon graduation to `Stable`.
+- **Internal**: No stability promise; may change or move without notice across releases.
 
 This is not a contributor convenience. It is a binding promise to user code that imports from the stable surface. Self-evolution loops cannot bypass this contract: any proposed change affecting the v1.0.0+ stable surface remains subject to explicit versioning and deprecation discipline.
 
@@ -291,6 +296,8 @@ The user-facing distillation lives in [`docs/guide/stability.md`](docs/guide/sta
 ---
 
 ## Revision History
+
+- **v3.8** (2026-12-28) — Ratify Amendment 7 Part 1 (Four-Tier Stability Model, codifying `Stable`, `Stable-Deprecated`, `Experimental`, and `Internal` in Chapter VI) after verifying active `v1.4.0+` `DeprecationWarning` coverage and tier enumerations across `specs/v1.0.0-stability.md` and `docs/guide/stability.md`. Update Principle 9 status note to v3.8; defer the unimplemented `ledger` cognitive primitive to Draft Amendment 8 (`specs/constitution-amendment-8-task-ledger.md`) so the Constitution never claims unshipped runtime services. See `specs/constitution-amendment-7-stability-tiers-and-ledger.md`.
 
 - **v3.7** (2026-12-02) — Ratify Amendment 6 (Self-Evolution and Runtime Mutation Boundaries) after landing and verifying the `EvolutionProposal`/`EvidenceBundle`/`PromotionRecord` contracts, `SkillLifecycleState` integrity checks, and self-evolution safety eval suite. Codifies six design laws: proposal before mutation, evidence before acceptance, human approval for authority surfaces, sandbox before merge, rollback evidence, and no self-preservation, plus Chapter VI stability enforcement for evolved changes. See `specs/constitution-amendment-6-self-evolution-boundaries.md`.
 - **v3.6** (2026-05-27) — Incorporate 2025-2026 agent-platform trends without adopting their workflow assumptions: MCP/connectors as capability transports, A2A-style interoperability as addressable communication rather than topology, guardrails as boundaries rather than hidden planners, and evals as release evidence rather than runtime governance. See `specs/constitution-amendment-5-agent-protocols-and-safety.md`.

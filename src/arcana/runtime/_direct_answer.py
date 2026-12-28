@@ -179,6 +179,7 @@ def clamp_config_max_tokens(
     window_input_tokens: int | None = None,
     response_reserve: int | None = None,
     model_id: str | None = None,
+    clamp_out: dict[str, Any] | None = None,
 ) -> ModelConfig:
     """Clamp per-call ``ModelConfig.max_tokens`` to window, token, and cost headroom.
 
@@ -190,9 +191,13 @@ def clamp_config_max_tokens(
     3. Remaining USD cost budget across ``budget_tracker`` and its parent chain,
        converted to output tokens via the model's output rate after subtracting
        worst-case uncached input cost.
+
+    When ``clamp_out`` is supplied and clamping occurs, it is populated with
+    structured evidence (Principle 6 Corollary — No Silent Semantic Downgrade).
     """
     safe_input = max(0, estimated_input_tokens)
     cap = config.max_tokens
+    reasons: list[str] = []
 
     # 1. Context window cap: use calibrated safe_input so tight windows (e.g. 12K)
     #    never send input + max_tokens > max_context_tokens. Only preserve
@@ -233,7 +238,9 @@ def clamp_config_max_tokens(
             effective_window_cap = raw_room
         else:
             effective_window_cap = min_floor
-        cap = min(cap, effective_window_cap)
+        if effective_window_cap < cap:
+            reasons.append("context_window")
+            cap = effective_window_cap
 
     if budget_tracker is not None:
         effective_model_id = model_id or config.model_id or None
@@ -247,8 +254,11 @@ def clamp_config_max_tokens(
                 token_rooms.append(rem - safe_input)
         if token_rooms:
             min_token_room = min(token_rooms)
-            if min_token_room > 0:
-                cap = min(cap, min_token_room)
+            token_floor = min(config.max_tokens, _MIN_CLAMPED_OUTPUT_TOKENS)
+            effective_token_cap = min_token_room if min_token_room > 0 else token_floor
+            if effective_token_cap < cap:
+                reasons.append("token_budget")
+                cap = effective_token_cap
 
         # 3. Cost budget cap across tracker + parent chain
         cost_rems: list[float] = []
@@ -270,23 +280,109 @@ def clamp_config_max_tokens(
             )
             if out_rate > 0:
                 cost_for_output = min(cost_rems) - est_input_cost
+                cost_floor = min(config.max_tokens, _MIN_CLAMPED_OUTPUT_TOKENS)
                 if cost_for_output > 0:
                     cost_room = int((cost_for_output * 1_000_000) / out_rate)
-                    if cost_room > 0:
-                        cap = min(cap, cost_room)
+                    effective_cost_cap = cost_room if cost_room > 0 else cost_floor
+                else:
+                    effective_cost_cap = cost_floor
+                if effective_cost_cap < cap:
+                    reasons.append("cost_budget")
+                    cap = effective_cost_cap
 
     cap = max(1, cap)
     if cap < config.max_tokens:
+        eff_model = model_id or config.model_id
         logger.info(
-            "Clamped model max_tokens from %d to %d (model=%s, window=%s, est_input=%d)",
+            "Clamped model max_tokens from %d to %d (model=%s, window=%s, est_input=%d, reasons=%s)",
             config.max_tokens,
             cap,
-            model_id or config.model_id,
+            eff_model,
             max_context_tokens,
             safe_input,
+            reasons,
         )
+        if clamp_out is not None:
+            clamp_out.clear()
+            clamp_out.update(
+                {
+                    "requested_max_tokens": config.max_tokens,
+                    "effective_max_tokens": cap,
+                    "reasons": list(reasons),
+                    "model_id": eff_model,
+                    "max_context_tokens": max_context_tokens,
+                    "estimated_input_tokens": safe_input,
+                }
+            )
         return config.model_copy(update={"max_tokens": cap})
     return config
+
+
+def resolve_agent_model_config(agent: ConversationAgent) -> ModelConfig:
+    """Resolve effective ``ModelConfig`` for ``ConversationAgent`` LLM calls."""
+    if agent.model_config:
+        return agent.model_config
+    provider_name = agent.gateway.default_provider or "deepseek"
+    provider = agent.gateway.get(provider_name)
+    model_id: str | None = None
+    if provider and hasattr(provider, "default_model"):
+        dm = provider.default_model
+        if isinstance(dm, str) and dm:
+            model_id = dm
+    if not model_id:
+        raise ValueError(
+            f"No default model configured for provider '{provider_name}'. "
+            "Pass model_config explicitly or register a provider with a default_model."
+        )
+    overrides: dict[str, Any] = {}
+    if agent._default_timeout_ms is not None:
+        overrides["timeout_ms"] = agent._default_timeout_ms
+    if agent._default_max_tokens is not None:
+        overrides["max_tokens"] = agent._default_max_tokens
+    else:
+        from arcana.utils.models import default_max_tokens_for
+
+        reasoning_mt = default_max_tokens_for(model_id)
+        if reasoning_mt is not None:
+            overrides["max_tokens"] = reasoning_mt
+    return ModelConfig(provider=provider_name, model_id=model_id, **overrides)
+
+
+def emit_max_tokens_clamp_trace(
+    trace_writer: Any,
+    *,
+    run_id: str,
+    step: int,
+    clamp_info: dict[str, Any],
+    parent_step_id: str | None = None,
+    phase: str = "direct_answer",
+) -> None:
+    """Record structured ``STATE_CHANGE`` trace evidence when ``max_tokens`` is clamped.
+
+    Uses ``EventType.STATE_CHANGE`` (never a synthetic ``EventType.TURN``) so
+    downstream turn counters (e.g. ``arcana trace flow``) never see phantom
+    turns, while Principle 6 semantic-downgrade evidence is preserved even if
+    the provider call subsequently raises.
+    """
+    if trace_writer is None or not clamp_info:
+        return
+    from arcana.contracts.trace import EventType, TraceEvent
+
+    trace_writer.write(
+        TraceEvent(
+            run_id=run_id,
+            parent_step_id=parent_step_id,
+            event_type=EventType.STATE_CHANGE,
+            model=clamp_info.get("model_id"),
+            metadata={
+                "kind": "max_tokens_clamped",
+                "step": step,
+                "phase": phase,
+                "max_tokens_clamp": dict(clamp_info),
+                "semantic_downgrades": ["max_tokens_clamped"],
+            },
+        )
+    )
 
 
 def _find_cost_limited_tracker(budget_tracker: Any, est_cost: float = 0.0) -> Any:
@@ -385,13 +481,15 @@ def check_post_turn_budget_overshoot(
     *,
     on_budget_exceeded: str,
     turn_index: int = 0,
+    include_tokens: bool = False,
 ) -> BudgetExceededError | None:
-    """Return a BudgetExceededError if settled usage exceeded cost caps.
+    """Return a BudgetExceededError if settled usage exceeded cost (or token) caps.
 
-    Checked only under ``on_budget_exceeded == "raise"``. Token ceilings are
-    enforced pre-flight before dispatching each call (preserving v1.4
-    backward-compatible ``AgentPool`` single-send semantics), while cost caps
-    are also verified immediately post-turn.
+    Checked only under ``on_budget_exceeded == "raise"``. By default checks cost
+    caps immediately post-turn while preserving v1.4 ``AgentPool`` single-send
+    plain-text completion semantics; when ``include_tokens=True`` (before
+    dispatching additional tools or a structured-output finalizer), also blocks
+    further execution if ``tokens_used`` already exceeds ``max_tokens``.
     """
     _ = turn_index
     if budget_tracker is None or on_budget_exceeded != "raise":
@@ -409,6 +507,19 @@ def check_post_turn_budget_overshoot(
                     f"Cost budget exceeded: spent ${tracker.cost_usd:.5f} "
                     f"/ limit ${cap:.5f}.",
                     budget_type="cost",
+                )
+    if include_tokens:
+        for tracker in _iter_tracker_chain(budget_tracker):
+            tok_cap = getattr(tracker, "max_tokens", None)
+            if (
+                isinstance(tok_cap, int)
+                and not isinstance(tok_cap, bool)
+                and getattr(tracker, "tokens_used", 0) > tok_cap
+            ):
+                return BudgetExceededError(
+                    f"Token budget exceeded: used {tracker.tokens_used} "
+                    f"/ limit {tok_cap}.",
+                    budget_type="tokens",
                 )
     return None
 
@@ -577,6 +688,7 @@ async def run_direct_answer_stream(
             if hasattr(agent, "_context_builder")
             else None
         )
+        direct_clamp: dict[str, Any] = {}
         config = clamp_config_max_tokens(
             config,
             agent.budget_tracker,
@@ -585,7 +697,16 @@ async def run_direct_answer_stream(
             window_input_tokens=raw_direct_tokens,
             response_reserve=b_obj.response_reserve if b_obj is not None else None,
             model_id=config.model_id,
+            clamp_out=direct_clamp,
         )
+        if direct_clamp:
+            emit_max_tokens_clamp_trace(
+                agent.trace_writer,
+                run_id=run_id,
+                step=1,
+                clamp_info=direct_clamp,
+                phase="direct_answer",
+            )
         agent.budget_tracker.consume_iteration()
 
     executor = DirectExecutor()

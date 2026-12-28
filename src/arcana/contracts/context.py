@@ -194,14 +194,14 @@ class ContextStrategy(BaseModel):
     # successful tool outputs exceeding this character threshold are kept
     # verbatim in the turn log (accessible via recall(ref="tN#cM")) while the
     # active conversation message stores a compact head+tail inline preview.
-    # Default None (disabled) in v1.4.0; default-on evaluation slated for v1.5.0.
+    # Default None (disabled); opt-in while default-on evaluation continues.
     tool_result_spill_chars: int | None = None
     tool_result_spill_preview_chars: int = 800
 
     # Prefix-cache-preserving LLM compaction (v1.4.0 opt-in, DSH-inspired):
     # When True (and prefix has no tool-call blocks lacking tool definitions),
     # replays the warm conversation prefix and appends the compaction prompt at
-    # the tail. Default False in v1.4.0; default-on evaluation slated for v1.5.0.
+    # the tail. Default False (opt-in) while default-on evaluation continues.
     prefix_cache_compaction: bool = False
 
 

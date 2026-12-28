@@ -1,11 +1,12 @@
 # Constitution Amendment 7 — Experimental Stability Tier and Task Ledger Primitive
 
-**Status**: Draft (2026-12-07 — proposed during v1.4.0; awaiting ratification prior to v1.5.0)
+**Status**: Ratified (Part 1 — Four-Tier Stability Model merged into `CONSTITUTION.md` v3.8 on 2026-12-28). Part 2 (`ledger` cognitive primitive) was split out and deferred to Draft Amendment 8 (`specs/constitution-amendment-8-task-ledger.md`) pending M3 implementation and verification.
 **Modifies**:
-- `CONSTITUTION.md` — Principle 9 (Cognitive Primitives as Services) and Chapter VI (Stability Commitments)
-- `specs/v1.0.0-stability.md` — §5 (Versioning policy) and §6 (Deprecation policy)
+- `CONSTITUTION.md` — Chapter VI (Stability Commitments)
+- `specs/v1.0.0-stability.md` — §2.2, §5 (Versioning policy), and §6 (Deprecation policy)
 **Cross-references**:
-- `specs/architecture-convergence-plan.md` (Rev 4.1, §5 Step 2 & Appendix A)
+- `specs/architecture-convergence-plan.md` (Rev 4.2, §5 Step 2 & Appendix A)
+- `specs/constitution-amendment-8-task-ledger.md` (Draft — deferred `ledger` primitive)
 - `specs/memory-design.md` (§4.3 M3 Task Ledger)
 
 ---
@@ -81,14 +82,10 @@ decision.
 
 ---
 
-## 3. Ratification Criteria
+## 3. Ratification Record (2026-12-28)
 
-Before merging this amendment into `CONSTITUTION.md` (v3.8):
-
-1. All `v1.4.0` `DeprecationWarning`s for `arcana.rag.*`,
-   `arcana.experimental.subagents`, and legacy `arcana.memory` submodules are
-   live and tested.
-2. Maintainer review confirms `Runtime(memory=...)` tier placement
-   (`Experimental` vs `Stable`, see `architecture-convergence-plan.md` §7.2 #3).
-3. M3 (`ledger`) design in `specs/memory-design.md` §4.3 is accepted before
-   implementation in `v1.5.0`.
+1. **Part 1 (Four-Tier Stability Model) — RATIFIED into `CONSTITUTION.md` v3.8**:
+   - All `v1.4.0+` `DeprecationWarning`s for `arcana.rag.*`, `arcana.experimental.subagents`, and legacy `arcana.memory` submodules are live and tested (`tests/test_deprecations_and_graph_v14.py`).
+   - `Runtime(memory=...)` / `RunMemoryStore`, `arcana.experimental.*`, and `arcana.rag.*` are explicitly enumerated in `specs/v1.0.0-stability.md` §2.2 and `docs/guide/stability.md`.
+2. **Part 2 (`ledger` Cognitive Primitive) — DEFERRED to Draft Amendment 8**:
+   - Following Arcana's ratification discipline (same standard applied to Amendment 6), `ledger` is not ratified into Principle 9 until its contracts, checkpoint persistence, L0 rendering, trace events, and constitutional invariant tests actually land. Tracked in `specs/constitution-amendment-8-task-ledger.md`.

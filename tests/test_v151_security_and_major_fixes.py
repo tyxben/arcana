@@ -740,25 +740,28 @@ class TestMajorFixesM1M2AndRuntime:
         assert clamped.max_tokens == 2_000
         assert any("Clamped model max_tokens from 8192 to 2000" in r.message for r in caplog.records)
 
-        # 5. Checkpoint persists & restores _observed_token_ratio
-        fake_agent = MagicMock()
-        fake_agent.model_config = cfg
-        fake_agent.system_prompt = "sys"
-        fake_agent.max_turns = 10
-        fake_agent._auto_route = True
-        fake_agent._explicit_skills = []
-        fake_agent._tool_gateway = None
-        fake_agent._response_format_schema = None
-        fake_agent._has_max_context_tokens_override = False
-        fake_agent._observed_token_ratio = 0.54
-        snap = build_run_config_snapshot(fake_agent)
+        # 5. Checkpoint persists & restores _observed_token_ratio via real ConversationAgent
+        from arcana.runtime.conversation import ConversationAgent
+
+        real_agent = ConversationAgent(
+            gateway=MagicMock(),
+            model_config=cfg,
+            system_prompt="sys",
+            max_turns=10,
+            auto_route=True,
+        )
+        real_agent._observed_token_ratio = 0.54
+        snap = build_run_config_snapshot(real_agent)
         assert snap["observed_token_ratio"] == pytest.approx(0.54)
 
-        restored_agent = MagicMock()
-        restored_agent._observed_token_ratio = 1.10
-        restored_agent._cognitive_handler = CognitiveHandler(enabled=set())
-        restored_agent._context_builder = MagicMock()
-        restored_agent._build_initial_messages = lambda g: []
+        restored_agent = ConversationAgent(
+            gateway=MagicMock(),
+            model_config=cfg,
+            system_prompt="sys",
+            max_turns=10,
+            auto_route=True,
+        )
+        assert restored_agent._observed_token_ratio != pytest.approx(0.54)
         saved_state = AgentState(
             run_id="r-ratio",
             goal="g",

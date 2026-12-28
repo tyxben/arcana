@@ -697,6 +697,51 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         cache_read_cost_per_1m=0.10,
         cache_write_cost_per_1m=1.25,
     ),
+    "claude-3-opus-": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=15.00,
+        output_cost_per_1m=75.00,
+        cache_read_cost_per_1m=1.50,
+        cache_write_cost_per_1m=18.75,
+    ),
+    "claude-3-5-sonnet-": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=3.00,
+        output_cost_per_1m=15.00,
+        cache_read_cost_per_1m=0.30,
+        cache_write_cost_per_1m=3.75,
+    ),
+    "claude-3-sonnet-": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=3.00,
+        output_cost_per_1m=15.00,
+        cache_read_cost_per_1m=0.30,
+        cache_write_cost_per_1m=3.75,
+    ),
+    "claude-3-5-haiku-": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=0.80,
+        output_cost_per_1m=4.00,
+        cache_read_cost_per_1m=0.08,
+        cache_write_cost_per_1m=1.00,
+    ),
+    "claude-3-haiku-": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=0.25,
+        output_cost_per_1m=1.25,
+        cache_read_cost_per_1m=0.03,
+        cache_write_cost_per_1m=0.30,
+    ),
     "claude-": ModelCapabilities(
         is_reasoning=False,
         supports_temperature=True,
@@ -717,39 +762,66 @@ _CLOUD_VENDOR_PREFIX_RE = re.compile(
 _FALLBACK_REASONING_MARKERS = ("reasoner", "reasoning", "thinking", "-z1", "deepseek-r1", "qwq")
 
 
+# Track caller-registered prefixes separately so explicit runtime overrides via
+# register_model_capabilities() always take precedence over built-in fallbacks.
+_CALLER_REGISTERED_KEYS: set[str] = set()
+
+
 def register_model_capabilities(prefix: str, capabilities: ModelCapabilities) -> None:
     """Register or override capabilities for a model ID or prefix."""
-    MODEL_CAPABILITIES[prefix.lower()] = capabilities
+    key = prefix.lower()
+    MODEL_CAPABILITIES[key] = capabilities
+    _CALLER_REGISTERED_KEYS.add(key)
+
+
+def _match_in_mapping(
+    candidates: tuple[str, ...], keys: set[str] | dict[str, ModelCapabilities]
+) -> ModelCapabilities | None:
+    for candidate in candidates:
+        if candidate in keys and candidate in MODEL_CAPABILITIES:
+            return MODEL_CAPABILITIES[candidate]
+    for candidate in candidates:
+        best_prefix = ""
+        best_caps: ModelCapabilities | None = None
+        for prefix in keys:
+            if (
+                prefix in MODEL_CAPABILITIES
+                and candidate.startswith(prefix)
+                and len(prefix) > len(best_prefix)
+            ):
+                best_prefix = prefix
+                best_caps = MODEL_CAPABILITIES[prefix]
+        if best_caps is not None:
+            return best_caps
+    return None
 
 
 def get_model_capabilities(model_id: str) -> ModelCapabilities:
     """Look up ``ModelCapabilities`` for ``model_id``.
 
-    Strips provider namespace prefixes (e.g. ``openai/gpt-5`` -> ``gpt-5``)
-    and matches the longest prefix entry in :data:`MODEL_CAPABILITIES`.
+    Caller-registered overrides via :func:`register_model_capabilities` always
+    take precedence over built-in entries (checked on raw ID, namespace-stripped
+    tail, and cloud/Bedrock-stripped name before built-in fallbacks).
     """
     if not isinstance(model_id, str) or not model_id:
         return _DEFAULT_CAPABILITIES
 
-    base = model_id.strip().lower().rsplit("/", 1)[-1]
-    base = _CLOUD_VENDOR_PREFIX_RE.sub("", base)
+    raw = model_id.strip().lower()
+    tail = raw.rsplit("/", 1)[-1]
+    stripped = _CLOUD_VENDOR_PREFIX_RE.sub("", tail)
+    candidates = (raw, tail, stripped)
 
-    # Exact match first
-    if base in MODEL_CAPABILITIES:
-        return MODEL_CAPABILITIES[base]
+    if _CALLER_REGISTERED_KEYS:
+        caller_hit = _match_in_mapping(candidates, _CALLER_REGISTERED_KEYS)
+        if caller_hit is not None:
+            return caller_hit
 
-    # Longest prefix match
-    best_prefix = ""
-    best_caps: ModelCapabilities | None = None
-    for prefix, caps in MODEL_CAPABILITIES.items():
-        if base.startswith(prefix) and len(prefix) > len(best_prefix):
-            best_prefix = prefix
-            best_caps = caps
-    if best_caps is not None:
-        return best_caps
+    builtin_hit = _match_in_mapping(candidates, MODEL_CAPABILITIES)
+    if builtin_hit is not None:
+        return builtin_hit
 
     # Fallback heuristic for unlisted custom reasoning variants
-    if any(marker in base for marker in _FALLBACK_REASONING_MARKERS):
+    if any(marker in stripped for marker in _FALLBACK_REASONING_MARKERS):
         return ModelCapabilities(
             is_reasoning=True,
             default_max_tokens=DEFAULT_REASONING_MAX_TOKENS,

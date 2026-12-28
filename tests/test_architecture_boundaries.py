@@ -193,17 +193,11 @@ def test_facade_and_internal_session_modules_obey_layering() -> None:
     """Redline 3: facade & extracted internal modules never reverse-import sdk/runtime_core."""
     violations: list[str] = []
 
-    # None of these may import sdk at runtime.
-    no_sdk_files = (
-        "runtime_core.py",
-        "_session.py",
-        "_chat_session.py",
-        "_agent_factory.py",
-        "_provider_setup.py",
-        "_orchestration.py",
-        "_config.py",
-        "_content.py",
+    # None of these may import sdk at runtime (including ALL top-level internal _*.py modules).
+    top_level_internals = tuple(
+        sorted(p.name for p in SRC_ROOT.glob("_*.py") if p.name != "__init__.py")
     )
+    no_sdk_files = ("runtime_core.py", *top_level_internals)
     for fname in no_sdk_files:
         path = SRC_ROOT / fname
         for lineno, target in _collect_arcana_imports(path, include_type_checking=False):
@@ -211,16 +205,7 @@ def test_facade_and_internal_session_modules_obey_layering() -> None:
                 violations.append(f"{fname}:{lineno} reverse-imports arcana.sdk")
 
     # Extracted internal modules must never reverse-import runtime_core at runtime.
-    no_runtime_core_files = (
-        "_session.py",
-        "_chat_session.py",
-        "_agent_factory.py",
-        "_provider_setup.py",
-        "_orchestration.py",
-        "_config.py",
-        "_content.py",
-    )
-    for fname in no_runtime_core_files:
+    for fname in top_level_internals:
         path = SRC_ROOT / fname
         for lineno, target in _collect_arcana_imports(path, include_type_checking=False):
             if target == "runtime_core":
@@ -342,3 +327,31 @@ else:
         )
     }
     assert all_targets == {"runtime_core", "sdk", "_session", "eval"}
+
+
+def test_no_source_module_exceeds_line_ceiling() -> None:
+    """Whole-repo decomposition guard: no module under ``src/arcana/`` may exceed 1,150 lines."""
+    max_lines = 1150
+    violations: list[str] = []
+    for path in sorted(SRC_ROOT.rglob("*.py")):
+        line_count = len(path.read_text(encoding="utf-8").splitlines())
+        if line_count > max_lines:
+            rel = path.relative_to(SRC_ROOT)
+            violations.append(f"{rel}: {line_count} lines (limit {max_lines})")
+    assert not violations, _format_violations(violations)
+
+
+def test_checkpoint_helper_has_zero_private_agent_attribute_accesses() -> None:
+    """Phase 4 guard: ``_conversation_checkpoint.py`` communicates only via host methods."""
+    ckpt_path = SRC_ROOT / "runtime" / "_conversation_checkpoint.py"
+    tree = ast.parse(ckpt_path.read_text(encoding="utf-8"), filename=str(ckpt_path))
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "agent"
+            and node.attr.startswith("_")
+        ):
+            violations.append(f"_conversation_checkpoint.py:{node.lineno} accesses agent.{node.attr}")
+    assert not violations, _format_violations(violations)

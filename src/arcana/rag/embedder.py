@@ -41,8 +41,8 @@ class OpenAIEmbedder(Embedder):
         model_name: str = "text-embedding-ada-002",
     ) -> None:
         warnings.warn(
-            "OpenAIEmbedder (arcana.rag) is classified as Experimental in v1.4.0 and "
-            "scheduled to move out of core (earliest v1.5.0 following Amendment 7).",
+            "OpenAIEmbedder (arcana.rag) is classified as Experimental (Constitution v3.8 "
+            "Chapter VI) and scheduled to move out of core in v1.6.0+.",
             DeprecationWarning,
             stacklevel=2,
         )
@@ -85,8 +85,8 @@ class MockEmbedder(Embedder):
 
     def __init__(self, dimensions: int = 128) -> None:
         warnings.warn(
-            "MockEmbedder (arcana.rag) is classified as Experimental in v1.4.0 and "
-            "scheduled to move out of core (earliest v1.5.0 following Amendment 7).",
+            "MockEmbedder (arcana.rag) is classified as Experimental (Constitution v3.8 "
+            "Chapter VI) and scheduled to move out of core in v1.6.0+.",
             DeprecationWarning,
             stacklevel=2,
         )

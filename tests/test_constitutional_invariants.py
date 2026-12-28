@@ -1655,3 +1655,280 @@ class TestPinnedContextFidelity:
         assert expired_id is not None
         assert handler.pin_state.find_by_id(expired_id) is not None
         assert handler.pin_state.find_by_id(pins[1].pin_id or "") is None
+
+
+# ---------------------------------------------------------------------------
+# Principle 6 Corollary — max_tokens clamp leaves structured trace evidence
+# ---------------------------------------------------------------------------
+
+
+class TestMaxTokensClampTraceEvidence:
+    """Clamping caller max_tokens must leave auditable trace evidence (Principle 6)."""
+
+    @pytest.mark.asyncio
+    async def test_turn_loop_max_tokens_clamp_recorded_in_trace(self, tmp_path) -> None:
+        from arcana.contracts.llm import LLMRequest, LLMResponse, ModelConfig, TokenUsage
+        from arcana.runtime.conversation import ConversationAgent
+        from arcana.trace.reader import TraceReader
+        from arcana.trace.writer import TraceWriter
+
+        seen_max_tokens: list[int] = []
+
+        class _Gateway:
+            default_provider = "mock"
+
+            def get(self, name: str) -> object | None:
+                return None
+
+            async def generate(
+                self, request: LLMRequest, config: ModelConfig, trace_ctx: object | None = None
+            ) -> LLMResponse:
+                seen_max_tokens.append(config.max_tokens)
+                return LLMResponse(
+                    content="ok",
+                    finish_reason="stop",
+                    usage=TokenUsage(prompt_tokens=20, completion_tokens=5, total_tokens=25),
+                    model="mock-model",
+                )
+
+        tw = TraceWriter(trace_dir=str(tmp_path))
+        agent = ConversationAgent(
+            gateway=_Gateway(),  # type: ignore[arg-type]
+            model_config=ModelConfig(provider="mock", model_id="mock-model", max_tokens=4096),
+            trace_writer=tw,
+            context_window=600,
+            auto_route=False,
+        )
+        state = await agent.run("Hello world")
+
+        assert seen_max_tokens and seen_max_tokens[0] < 4096
+        events = TraceReader(trace_dir=tmp_path).read_events(state.run_id)
+        turn_events = [e for e in events if e.event_type == EventType.TURN]
+        assert turn_events, "expected TURN trace event"
+        clamp_meta = turn_events[0].metadata.get("max_tokens_clamp")
+        assert isinstance(clamp_meta, dict)
+        assert clamp_meta["requested_max_tokens"] == 4096
+        assert clamp_meta["effective_max_tokens"] == seen_max_tokens[0]
+        assert "context_window" in clamp_meta["reasons"]
+        assert "max_tokens_clamped" in turn_events[0].metadata.get("semantic_downgrades", [])
+
+    @pytest.mark.asyncio
+    async def test_direct_answer_max_tokens_clamp_recorded_in_trace(self, tmp_path) -> None:
+        from arcana.contracts.llm import LLMRequest, LLMResponse, ModelConfig, TokenUsage
+        from arcana.gateway.budget import BudgetTracker
+        from arcana.routing.classifier import RuleBasedClassifier
+        from arcana.runtime.conversation import ConversationAgent
+        from arcana.trace.reader import TraceReader
+        from arcana.trace.writer import TraceWriter
+
+        seen_max_tokens: list[int] = []
+
+        class _Gateway:
+            default_provider = "mock"
+
+            def get(self, name: str) -> object | None:
+                return None
+
+            async def generate(
+                self, request: LLMRequest, config: ModelConfig, trace_ctx: object | None = None
+            ) -> LLMResponse:
+                seen_max_tokens.append(config.max_tokens)
+                return LLMResponse(
+                    content="4",
+                    finish_reason="stop",
+                    usage=TokenUsage(prompt_tokens=20, completion_tokens=5, total_tokens=25),
+                    model="mock-model",
+                )
+
+        tw = TraceWriter(trace_dir=str(tmp_path))
+        agent = ConversationAgent(
+            gateway=_Gateway(),  # type: ignore[arg-type]
+            model_config=ModelConfig(provider="mock", model_id="mock-model", max_tokens=4096),
+            budget_tracker=BudgetTracker(max_tokens=500),
+            trace_writer=tw,
+            intent_classifier=RuleBasedClassifier(),
+            auto_route=True,
+        )
+        state = await agent.run("What is 2 + 2?")
+
+        assert seen_max_tokens and seen_max_tokens[0] < 4096
+        events = TraceReader(trace_dir=tmp_path).read_events(state.run_id)
+        clamp_events = [
+            e for e in events
+            if e.event_type == EventType.STATE_CHANGE
+            and e.metadata.get("kind") == "max_tokens_clamped"
+        ]
+        assert clamp_events, "direct-answer clamp must emit structured STATE_CHANGE trace evidence"
+        assert clamp_events[0].metadata["max_tokens_clamp"]["requested_max_tokens"] == 4096
+        assert clamp_events[0].metadata["max_tokens_clamp"]["effective_max_tokens"] == seen_max_tokens[0]
+        assert "max_tokens_clamped" in clamp_events[0].metadata.get("semantic_downgrades", [])
+        # Must NOT emit synthetic TURN events that inflate turn counters.
+        assert not [e for e in events if e.event_type == EventType.TURN]
+
+    @pytest.mark.asyncio
+    async def test_failed_provider_call_still_records_max_tokens_clamp_evidence(
+        self, tmp_path
+    ) -> None:
+        from arcana.contracts.llm import LLMRequest, LLMResponse, ModelConfig
+        from arcana.gateway.budget import BudgetTracker
+        from arcana.runtime.conversation import ConversationAgent
+        from arcana.trace.reader import TraceReader
+        from arcana.trace.writer import TraceWriter
+
+        class _FailingGateway:
+            default_provider = "mock"
+
+            def get(self, name: str) -> object | None:
+                return None
+
+            async def generate(
+                self, request: LLMRequest, config: ModelConfig, trace_ctx: object | None = None
+            ) -> LLMResponse:
+                raise RuntimeError("provider 400")
+
+        tw = TraceWriter(trace_dir=str(tmp_path))
+        agent = ConversationAgent(
+            gateway=_FailingGateway(),  # type: ignore[arg-type]
+            model_config=ModelConfig(provider="mock", model_id="mock-model", max_tokens=4096),
+            budget_tracker=BudgetTracker(max_tokens=2000),
+            trace_writer=tw,
+            auto_route=False,
+        )
+        with pytest.raises(RuntimeError, match="provider 400"):
+            await agent.run("Trigger failing provider")
+
+        run_ids = tw.list_runs()
+        assert run_ids
+        events = TraceReader(trace_dir=tmp_path).read_events(run_ids[0])
+        clamp_events = [
+            e for e in events
+            if e.event_type == EventType.STATE_CHANGE
+            and e.metadata.get("kind") == "max_tokens_clamped"
+        ]
+        assert clamp_events, "clamp evidence must reach trace even when provider raises"
+        assert clamp_events[0].metadata["max_tokens_clamp"]["requested_max_tokens"] == 4096
+        assert clamp_events[0].metadata["max_tokens_clamp"]["effective_max_tokens"] < 4096
+
+
+# ---------------------------------------------------------------------------
+# Principle 3 & Chapter IV — MCP & per-session tool swaps preserve boundaries
+# ---------------------------------------------------------------------------
+
+
+class TestAuthorityMonotonicAcrossMCPAndToolSwap:
+    """connect_mcp() and per-session tool swaps never drop guardrails or sandbox backend."""
+
+    @pytest.mark.asyncio
+    async def test_connect_mcp_uses_authority_gateway_factory(self) -> None:
+        from arcana.contracts.guardrail import GuardrailAction, GuardrailDecision
+        from arcana.runtime_core import Runtime, RuntimeConfig
+
+        async def _require_approval(req):
+            return GuardrailDecision(
+                guardrail_name="gate",
+                action=GuardrailAction.REQUIRE_APPROVAL,
+                reason="needs approval",
+            )
+
+        rt = Runtime(
+            providers={"ollama": ""},
+            guardrails=[_require_approval],
+            mcp_servers=[{"name": "fs", "command": "echo"}],
+            config=RuntimeConfig(default_provider="ollama"),
+        )
+        assert rt._tool_gateway is None
+
+        mock_client = MagicMock()
+        mock_client.get_all_tools.return_value = []
+        with patch("arcana.mcp.setup.setup_mcp_tools", new=AsyncMock(return_value=mock_client)):
+            await rt.connect_mcp()
+
+        assert rt._tool_gateway is not None
+        assert len(rt._tool_gateway.guardrails) == 1
+        assert (
+            rt._tool_gateway.guardrail_confirmation_callback
+            is rt._authority.guardrail_approval_callback
+        )
+
+    @pytest.mark.asyncio
+    async def test_replace_tools_preserves_sandbox_backend_guardrails_and_policy(self) -> None:
+        import arcana
+        from arcana.contracts.guardrail import GuardrailAction, GuardrailDecision
+        from arcana.runtime_core import Runtime, RuntimeConfig
+
+        @arcana.tool(side_effect="read")
+        def base_tool(x: str) -> str:
+            return x
+
+        @arcana.tool(side_effect="write")
+        def child_tool(x: str) -> str:
+            return x
+
+        async def _block_guardrail(req):
+            return GuardrailDecision(
+                guardrail_name="parent_block",
+                action=GuardrailAction.BLOCK,
+                reason="blocked by parent",
+            )
+
+        sentinel_backend = object()
+        deny_writes = PermissionPolicy(
+            rules=[
+                PermissionRule(
+                    action=PermissionAction.DENY,
+                    reason="no writes",
+                    match=PermissionMatch(side_effects=[SideEffect.WRITE]),
+                )
+            ]
+        )
+        rt = Runtime(
+            providers={"ollama": ""},
+            tools=[base_tool],
+            guardrails=[_block_guardrail],
+            permission_policy=deny_writes,
+            config=RuntimeConfig(default_provider="ollama"),
+        )
+        assert rt._tool_gateway is not None
+        rt._tool_gateway.backend = sentinel_backend  # type: ignore[assignment]
+
+        async with rt.collaborate() as pool:
+            child_chat = pool.add("child", tools=[child_tool])
+            child_gw = child_chat._resolve_tool_gateway()
+        assert child_gw is not None
+        assert child_gw.registry.list_tools() == ["child_tool"]
+        assert child_gw.backend is sentinel_backend, "replace_tools dropped parent sandbox backend!"
+        assert len(child_gw.guardrails) == 1, "replace_tools dropped parent guardrails!"
+        res = await child_gw.call(ToolCall(id="1", name="child_tool", arguments={"x": "hi"}))
+        assert res.success is False
+        assert res.error is not None
+        assert res.error.category == ToolErrorCategory.PERMISSION
+
+
+# ---------------------------------------------------------------------------
+# Chapter VI — Constitution v3.8 & stability governance consistency
+# ---------------------------------------------------------------------------
+
+
+class TestConstitutionV38GovernanceConsistency:
+    """Constitution v3.8, Amendment 7/8 records, and stability docs stay aligned."""
+
+    def test_constitution_v38_ratifies_experimental_tier_and_defers_ledger(self) -> None:
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        const = (root / "CONSTITUTION.md").read_text(encoding="utf-8")
+        a7 = (root / "specs" / "constitution-amendment-7-stability-tiers-and-ledger.md").read_text(
+            encoding="utf-8"
+        )
+        a8 = (root / "specs" / "constitution-amendment-8-task-ledger.md").read_text(
+            encoding="utf-8"
+        )
+        stab = (root / "specs" / "v1.0.0-stability.md").read_text(encoding="utf-8")
+
+        assert "**Version: 3.8**" in const
+        assert "**Experimental**:" in const
+        assert "As of v3.8," in const
+        assert "**Status**: Ratified" in a7
+        assert "**Status**: Draft" in a8
+        assert "Draft Amendment 7 not yet ratified" not in stab
+

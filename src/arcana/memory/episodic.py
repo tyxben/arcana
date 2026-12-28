@@ -31,7 +31,7 @@ class EpisodicMemoryStore:
     ) -> None:
         warnings.warn(
             "EpisodicMemoryStore (arcana.memory.episodic) is internal/deprecated as of "
-            "v1.4.0 and scheduled for removal (earliest v1.5.0 following Amendment 7). "
+            "v1.4.0 and scheduled for removal in v1.6.0+ (Constitution v3.8 Chapter VI). "
             "Use Runtime(memory=True) / RunMemoryStore for cross-run memory.",
             DeprecationWarning,
             stacklevel=2,

@@ -1,8 +1,13 @@
-"""Internal checkpoint, budget-pause, and resume helpers for ConversationAgent."""
+"""Internal checkpoint, budget-pause, and resume helpers for ConversationAgent.
+
+Communicates exclusively through ``ConversationAgent``'s explicit checkpoint
+host methods (zero direct ``agent._*`` private-attribute reaches).
+"""
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from arcana.contracts.llm import Message, MessageRole
@@ -27,6 +32,8 @@ logger = logging.getLogger(__name__)
 # Re-exported for internal consumers that inspect private message metadata keys.
 __all__ = [
     "_PRIVATE_MESSAGE_KEYS",
+    "CheckpointPolicy",
+    "CheckpointSnapshotInputs",
     "build_run_config_snapshot",
     "build_run_log_header",
     "ensure_run_log",
@@ -38,6 +45,45 @@ __all__ = [
     "should_checkpoint",
     "sync_checkpoint_working_memory",
 ]
+
+
+@dataclass(frozen=True)
+class CheckpointPolicy:
+    """Explicit checkpoint trigger configuration exported by ``ConversationAgent``."""
+
+    checkpoint_on_error: bool
+    checkpoint_interval: int
+    budget_thresholds: tuple[float, ...]
+    last_budget_ratio: float
+
+
+@dataclass(frozen=True)
+class CheckpointSnapshotInputs:
+    """Typed snapshot metadata bundle exported by ``ConversationAgent``."""
+
+    run_id: str
+    provider: str
+    model_id: str
+    temperature: float | None
+    max_tokens: int
+    timeout_ms: int | None
+    system_prompt: str | None
+    max_turns: int
+    auto_route: bool
+    explicit_skills: tuple[str, ...]
+    loaded_skills: tuple[str, ...]
+    bound_tools: tuple[str, ...]
+    strategy_mode: str
+    cognitive_primitives: tuple[str, ...]
+    response_format_schema: dict[str, Any] | None
+    has_max_context_tokens_override: bool
+    max_context_tokens_override: int | None
+    observed_token_ratio: float | None
+    current_turn: int
+    pin_state: Any
+    has_compactions_api: bool
+    compactions_state: dict[str, Any] | None
+    has_per_run_confirmation_handler: bool = False
 
 
 def serialize_messages(messages: list[Message]) -> list[dict[str, Any]]:
@@ -63,13 +109,14 @@ def should_checkpoint(
     assessment: TurnAssessment,
 ) -> str | None:
     """Decide whether to checkpoint. Returns reason string or None."""
-    if agent._checkpoint_on_error and assessment.failed:
+    policy = agent.checkpoint_policy()
+    if policy.checkpoint_on_error and assessment.failed:
         return "error"
 
     if (
-        agent._checkpoint_interval > 0
+        policy.checkpoint_interval > 0
         and state.current_step > 0
-        and state.current_step % agent._checkpoint_interval == 0
+        and state.current_step % policy.checkpoint_interval == 0
     ):
         return "interval"
 
@@ -77,121 +124,64 @@ def should_checkpoint(
         total = agent.budget_tracker.max_cost_usd or 0
         if total > 0:
             ratio = agent.budget_tracker.cost_usd / total
-            for threshold in agent._checkpoint_budget_thresholds:
-                if agent._last_checkpoint_budget_ratio < threshold <= ratio:
-                    agent._last_checkpoint_budget_ratio = ratio
+            for threshold in policy.budget_thresholds:
+                if policy.last_budget_ratio < threshold <= ratio:
+                    agent.record_checkpoint_budget_ratio(ratio)
                     return "budget"
 
     return None
 
 
-def _collect_loaded_skills(agent: ConversationAgent) -> tuple[str, ...]:
-    """Collect active/loaded skill names from ``agent._context_builder``."""
-    names: list[str] = []
-    cb = getattr(agent, "_context_builder", None)
-    if cb is not None:
-        explicit = getattr(cb, "_explicit_skills", None)
-        if isinstance(explicit, (list, tuple)):
-            names.extend(s for s in explicit if isinstance(s, str) and s)
-        selections = getattr(cb, "_last_skill_selections", None)
-        if not selections:
-            last_decision = getattr(cb, "last_decision", None)
-            selections = (
-                getattr(last_decision, "skill_selections", None)
-                if last_decision is not None
-                else None
-            )
-        if isinstance(selections, (list, tuple)):
-            for rec in selections:
-                rec_name = getattr(rec, "name", None)
-                if isinstance(rec_name, str) and rec_name:
-                    names.append(rec_name)
-        last_report = getattr(cb, "last_report", None)
-        if last_report is not None:
-            report_skills = getattr(last_report, "skills_loaded", None)
-            if isinstance(report_skills, (list, tuple)):
-                names.extend(s for s in report_skills if isinstance(s, str) and s)
-    return tuple(sorted(set(names)))
-
-
 def build_run_log_header(agent: ConversationAgent, run_id: str) -> _RunLogHeader:
     """Build the immutable ``_RunLogHeader`` provenance record for a run."""
-    provider = ""
-    model_id = ""
-    try:
-        effective_cfg = agent._resolve_model_config()
-        provider = effective_cfg.provider
-        model_id = effective_cfg.model_id
-    except Exception:  # noqa: BLE001 — tolerate bare mock gateways in unit tests
-        if agent.model_config is not None:
-            provider = agent.model_config.provider
-            model_id = agent.model_config.model_id
-
-    tools_bound = (
-        tuple(sorted(agent.tool_gateway.registry.list_tools()))
-        if agent.tool_gateway is not None
-        else ()
-    )
-    skills_loaded = _collect_loaded_skills(agent)
-
-    strategy = getattr(agent._context_builder, "_strategy", None)
-    strategy_mode = str(getattr(strategy, "mode", "adaptive"))
-    cognitive_primitives = sorted(
-        p
-        for p in (getattr(agent._cognitive_handler, "enabled", set()) or set())
-        if isinstance(p, str)
-    )
+    inputs = agent.export_checkpoint_inputs(run_id=run_id)
     config_digest = compute_config_digest(
-        system_prompt=agent.system_prompt or "",
-        strategy_mode=strategy_mode,
-        cognitive_primitives=cognitive_primitives,
-        response_format_schema=agent._response_format_schema,
+        system_prompt=inputs.system_prompt or "",
+        strategy_mode=inputs.strategy_mode,
+        cognitive_primitives=inputs.cognitive_primitives,
+        response_format_schema=inputs.response_format_schema,
     )
     return _RunLogHeader(
         run_id=run_id,
-        provider=provider,
-        model_id=model_id,
-        tools_bound=tools_bound,
-        skills_loaded=skills_loaded,
+        provider=inputs.provider,
+        model_id=inputs.model_id,
+        tools_bound=inputs.bound_tools,
+        skills_loaded=inputs.loaded_skills,
         config_digest=config_digest,
     )
 
 
 def ensure_run_log(agent: ConversationAgent, run_id: str) -> _RunLog:
-    """Return ``agent._run_log``, initializing it lazily if absent or for another run."""
-    if agent._run_log is None or (run_id and agent._run_log.header.run_id != run_id):
-        agent._run_log = _RunLog(header=build_run_log_header(agent, run_id))
-    return agent._run_log
+    """Return the agent's ``_RunLog``, initializing and attaching it lazily if absent."""
+    existing = agent.get_run_log()
+    if existing is None or (run_id and existing.header.run_id != run_id):
+        existing = _RunLog(header=build_run_log_header(agent, run_id))
+        agent.set_run_log(existing)
+    return existing
 
 
 def build_run_config_snapshot(agent: ConversationAgent) -> dict[str, Any]:
     """Build the ``_arcana_run_config`` snapshot persisted in checkpoints."""
-    effective_cfg = agent._resolve_model_config()
-    explicit_skills = list(getattr(agent._context_builder, "_explicit_skills", []) or [])
-    bound_tools = (
-        sorted(agent.tool_gateway.registry.list_tools())
-        if agent.tool_gateway is not None
-        else []
-    )
+    inputs = agent.export_checkpoint_inputs()
     snapshot: dict[str, Any] = {
-        "provider": effective_cfg.provider,
-        "model_id": effective_cfg.model_id,
-        "temperature": effective_cfg.temperature,
-        "max_tokens": effective_cfg.max_tokens,
-        "timeout_ms": effective_cfg.timeout_ms,
-        "system_prompt": agent.system_prompt,
-        "max_turns": agent.max_turns,
-        "auto_route": agent._auto_route,
-        "skills": explicit_skills,
-        "tools": bound_tools,
+        "provider": inputs.provider,
+        "model_id": inputs.model_id,
+        "temperature": inputs.temperature,
+        "max_tokens": inputs.max_tokens,
+        "timeout_ms": inputs.timeout_ms,
+        "system_prompt": inputs.system_prompt,
+        "max_turns": inputs.max_turns,
+        "auto_route": inputs.auto_route,
+        "skills": list(inputs.explicit_skills),
+        "tools": list(inputs.bound_tools),
     }
-    if agent._response_format_schema is not None:
-        snapshot["response_format_schema"] = agent._response_format_schema
-    if getattr(agent, "_has_max_context_tokens_override", False):
-        snapshot["max_context_tokens"] = getattr(
-            agent, "_max_context_tokens_override", None
-        )
-    obs_ratio = getattr(agent, "_observed_token_ratio", None)
+    if inputs.response_format_schema is not None:
+        snapshot["response_format_schema"] = inputs.response_format_schema
+    if inputs.has_max_context_tokens_override:
+        snapshot["max_context_tokens"] = inputs.max_context_tokens_override
+    if inputs.has_per_run_confirmation_handler:
+        snapshot["has_per_run_confirmation_handler"] = True
+    obs_ratio = inputs.observed_token_ratio
     if isinstance(obs_ratio, (int, float)) and not isinstance(obs_ratio, bool) and obs_ratio > 0:
         snapshot["observed_token_ratio"] = float(obs_ratio)
     return snapshot
@@ -211,27 +201,20 @@ def sync_checkpoint_working_memory(
     legacy compatibility keys (``_arcana_run_config``, ``_arcana_pins``,
     ``_arcana_compactions``) stay 100% consistent without duplicated code.
     """
-    resolved_run_id = run_id or (
-        agent._run_log.header.run_id
-        if agent._run_log is not None
-        else (agent._state.run_id if agent._state is not None else "")
-    )
-    run_log = ensure_run_log(agent, resolved_run_id)
-    turn = agent._current_turn if agent._current_turn >= 1 else None
+    inputs = agent.export_checkpoint_inputs(run_id=run_id)
+    run_log = ensure_run_log(agent, inputs.run_id)
+    turn = inputs.current_turn if inputs.current_turn >= 1 else None
 
     # Record any active skills selected during context building onto the header.
-    run_log.with_skills_loaded(_collect_loaded_skills(agent))
+    run_log.with_skills_loaded(inputs.loaded_skills)
 
     # Reconcile messages, pins, and compactions idempotently into _RunLog.
     if messages is not None:
         run_log.sync_from_messages(messages)
-    run_log.sync_pin_state(agent._cognitive_handler.pin_state, turn=turn)
+    run_log.sync_pin_state(inputs.pin_state, turn=turn)
 
-    has_compactions_api = hasattr(agent._context_builder, "export_compactions")
-    if has_compactions_api:
-        comp_state = agent._context_builder.export_compactions()
-        if isinstance(comp_state, dict):
-            run_log.sync_compactions(comp_state, turn=turn)
+    if inputs.has_compactions_api and isinstance(inputs.compactions_state, dict):
+        run_log.sync_compactions(inputs.compactions_state, turn=turn)
 
     updated_wm: dict[str, Any] = {
         **working_memory,
@@ -252,7 +235,7 @@ def sync_checkpoint_working_memory(
         projected_comp.get("ops") or projected_comp.get("committed_prune_boundary")
     ):
         updated_wm["_arcana_compactions"] = projected_comp
-    elif has_compactions_api:
+    elif inputs.has_compactions_api:
         updated_wm.pop("_arcana_compactions", None)
 
     return updated_wm
@@ -262,7 +245,7 @@ def restore_conversation_from_checkpoint(
     agent: ConversationAgent,
     saved_state: AgentState,
 ) -> list[Message]:
-    """Restore ``agent._run_log``, messages, recall log, compactions, and pins.
+    """Restore ``_RunLog``, messages, recall source, compactions, and pins.
 
     Restores from ``working_memory["_arcana_run_log"]`` when present and falls
     back cleanly to ``_RunLog.from_legacy_state(saved_state)`` for v1.3/v1.4
@@ -275,32 +258,13 @@ def restore_conversation_from_checkpoint(
     else:
         run_log = _RunLog.from_legacy_state(saved_state)
 
-    agent._run_log = run_log
-
     messages = run_log.project_messages()
     if not messages:
         messages = restore_messages(saved_state.messages)
         if messages:
             run_log.sync_from_messages(messages)
-    if not messages:
-        messages = agent._build_initial_messages(goal)
-        run_log.sync_from_messages(messages)
 
-    # Rebuild CognitiveHandler._turn_log from _RunLog's pure projection (which
-    # substitutes _verbatim_content for spilled tool calls) so `recall` works
-    # for pre-pause turns even when `trace_include_prompt_snapshots=False`.
-    projected_turns = run_log.project_turn_log()
-    if projected_turns:
-        for t_num in sorted(projected_turns):
-            agent._cognitive_handler.record_turn(t_num, projected_turns[t_num])
-    else:
-        agent._cognitive_handler.rebuild_turn_log_from_messages(messages)
-
-    agent._context_builder.set_goal(goal)
-    agent._last_checkpoint_budget_ratio = 0.0
-
-    # Restore observed provider tokenization ratio so resumed runs behave
-    # deterministically with the same pre-flight calibration as pre-pause.
+    observed_ratio: float | None = None
     saved_cfg = saved_state.working_memory.get("_arcana_run_config")
     if isinstance(saved_cfg, dict):
         saved_ratio = saved_cfg.get("observed_token_ratio")
@@ -309,24 +273,16 @@ def restore_conversation_from_checkpoint(
             and not isinstance(saved_ratio, bool)
             and 0.25 <= float(saved_ratio) <= 2.5
         ):
-            agent._observed_token_ratio = float(saved_ratio)
+            observed_ratio = float(saved_ratio)
 
-    # Restore committed compaction projections & prune watermark so resumed
-    # runs keep the exact prefix projection active before pause.
-    restored_compactions = run_log.project_compactions()
-    if isinstance(restored_compactions, dict) and hasattr(
-        agent._context_builder, "restore_compactions"
-    ):
-        agent._context_builder.restore_compactions(restored_compactions)
-
-    # Restore persisted PinState by folding append-only pin/unpin facts so
-    # pinned content survives resume and unpinned entries can never resurrect.
-    restored_pins = run_log.project_pin_state()
-    agent._cognitive_handler.pin_state = restored_pins
-    if hasattr(agent._context_builder, "set_pin_state"):
-        agent._context_builder.set_pin_state(restored_pins)
-
-    return messages
+    return agent.apply_restored_checkpoint(
+        run_log=run_log,
+        goal=goal,
+        messages=messages,
+        observed_token_ratio=observed_ratio,
+        compactions=run_log.project_compactions(),
+        pin_state=run_log.project_pin_state(),
+    )
 
 
 async def pause_for_budget(
@@ -364,8 +320,9 @@ async def pause_for_budget(
             "working_memory": updated_wm,
         }
     )
-    if agent._state_manager:
-        await agent._state_manager.checkpoint(
+    state_manager = agent.state_manager
+    if state_manager:
+        await state_manager.checkpoint(
             state, TraceContext(run_id=state.run_id), reason="budget_paused"
         )
     else:  # pragma: no cover - Session wires a manager when pause is on
@@ -384,20 +341,21 @@ async def resume_conversation(
 ) -> AgentState:
     """Resume execution from the latest verified checkpoint for ``run_id``.
 
-    Delegates directly into ``agent._run_turn_loop`` (the exact same 13-step
+    Delegates directly into ``agent.run_resumed_loop`` (the exact same 13-step
     loop used by ``astream()``) so resumed runs get identical periodic/error/
     budget checkpointing, ``turn_start``/``turn_end`` hooks, ``TURN`` trace
     events, spin-loop observations, tool failure diagnostics, and ``last_error``
     propagation.
     """
-    if not agent._state_manager:
+    state_manager = agent.state_manager
+    if not state_manager:
         raise RuntimeError("Cannot resume without a state_manager.")
 
-    snapshot = await agent._state_manager.load_snapshot(run_id)
+    snapshot = await state_manager.load_snapshot(run_id)
     if snapshot is None:
         raise ValueError(f"No checkpoint found for run '{run_id}'.")
 
-    agent._state_manager.verify_snapshot(snapshot)
+    state_manager.verify_snapshot(snapshot)
 
     saved_state = snapshot.state
     goal = saved_state.goal or ""
@@ -414,7 +372,7 @@ async def resume_conversation(
     effective_max_turns = max_turns or agent.max_turns
     remaining = effective_max_turns - saved_state.current_step
     if remaining <= 0:
-        agent._state = saved_state
+        agent.set_state(saved_state)
         return saved_state
 
     state = saved_state.model_copy(
@@ -425,34 +383,9 @@ async def resume_conversation(
         }
     )
 
-    active_tools: list[dict[str, Any]] | None
-    if agent._lazy_registry:
-        agent._lazy_registry.reset()
-        agent._lazy_registry.select_initial_tools(goal)
-        active_tools = agent._lazy_registry.to_openai_tools() or []
-        active_tools.append(agent._ask_user_tool_schema())
-        active_tools.extend(agent._cognitive_tool_schemas())
-        tool_token_cost = (
-            agent._lazy_registry.tool_token_estimate
-            + agent._ask_user_token_cost
-            + agent._cognitive_token_cost
-        )
-    else:
-        active_tools = agent._get_current_tools()
-        tool_token_cost = agent._estimate_tool_tokens(active_tools)
-
-    async for _event in agent._run_turn_loop(
+    return await agent.run_resumed_loop(
         state=state,
         messages=messages,
         goal=goal,
-        active_tools=active_tools,
-        tool_token_cost=tool_token_cost,
-        turn_offset=saved_state.current_step,
         max_iterations=remaining,
-        is_resume=True,
-        use_streaming=False,
-    ):
-        pass
-
-    assert agent._state is not None
-    return agent._state
+    )

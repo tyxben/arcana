@@ -258,7 +258,7 @@ class ChatSession:
         # (the stable conversation handle); per-turn run_ids ride on the
         # turn_start/turn_end events. Emission is fail-open via _EventBus.
         events = self._runtime._events
-        await events.emit("run_start", run_id=self._session_id, goal=message)
+        await events.emit_run_start(run_id=self._session_id, goal=message)
 
         agent: Any = None
         rolled_up = False
@@ -356,7 +356,9 @@ class ChatSession:
                     parsed_model = None
                     stop_reason = "failed"
 
-            # 5. Update persistent state from agent's final messages & cognitive log
+            # 5. Update persistent state from agent's final messages & cognitive log.
+            # Commit pins alongside committed messages so conversation history and
+            # PinState stay truthful (both are rolled back on raised exceptions).
             self._messages = agent.final_messages
             self._sync_cognitive_state_from_agent(agent, answer=answer)
 
@@ -412,11 +414,10 @@ class ChatSession:
             # a user turn with no assistant reply and duplicate it on retry.
             if self._messages and self._messages[-1] is user_message:
                 self._messages.pop()
-            await events.emit("error", run_id=self._session_id, error=exc)
+            await events.emit_run_error(run_id=self._session_id, error=exc)
             raise
 
-        await events.emit(
-            "run_end",
+        await events.emit_run_end(
             run_id=self._session_id,
             result=response,
             stats=RunEndStats(
@@ -500,8 +501,8 @@ class ChatSession:
                         rolled_up = True
             if self._messages and self._messages[-1] is user_message:
                 self._messages.pop()
-            await self._runtime._events.emit(
-                "error", run_id=self._session_id, error=exc
+            await self._runtime._events.emit_run_error(
+                run_id=self._session_id, error=exc
             )
             raise
 
@@ -619,11 +620,19 @@ class ChatSession:
             pin_state = getattr(handler, "pin_state", None)
             if isinstance(pin_state, PinState):
                 self._pin_state = pin_state.model_copy(deep=True)
-            turn_log = getattr(handler, "_turn_log", None)
-            if isinstance(turn_log, list):
-                for idx, turn_msgs in enumerate(turn_log, start=1):
-                    if turn_msgs:
-                        self._session_turn_log[idx] = list(turn_msgs)
+            export_fn = getattr(handler, "export_turn_log", None)
+            if callable(export_fn):
+                exported = export_fn()
+                if isinstance(exported, dict):
+                    for idx, turn_msgs in exported.items():
+                        if turn_msgs:
+                            self._session_turn_log[idx] = list(turn_msgs)
+            else:
+                turn_log = getattr(handler, "_turn_log", None)
+                if isinstance(turn_log, list):
+                    for idx, turn_msgs in enumerate(turn_log, start=1):
+                        if turn_msgs:
+                            self._session_turn_log[idx] = list(turn_msgs)
             max_turn_fn = getattr(handler, "max_turn", None)
             handler_max = max_turn_fn() if callable(max_turn_fn) else 0
             if isinstance(handler_max, int) and not isinstance(handler_max, bool):

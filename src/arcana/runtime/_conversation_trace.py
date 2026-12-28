@@ -129,6 +129,10 @@ def trace_turn(
         state,
         include_turn_content=agent._trace_include_turn_content,
     )
+    clamp_info = getattr(agent, "_last_max_tokens_clamp", None)
+    if isinstance(clamp_info, dict) and clamp_info:
+        metadata["max_tokens_clamp"] = dict(clamp_info)
+        metadata["semantic_downgrades"] = ["max_tokens_clamped"]
     agent.trace_writer.write(
         TraceEvent(
             run_id=state.run_id,

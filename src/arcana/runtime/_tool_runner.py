@@ -29,6 +29,16 @@ from arcana.contracts.llm import Message, MessageRole, ToolCallRequest
 from arcana.contracts.state import AgentState
 from arcana.contracts.streaming import StreamEvent
 from arcana.contracts.tool import ASK_USER_TOOL_NAME, ToolCall, ToolResult
+from arcana.runtime._recall_budget import (
+    _MIN_TOOL_RESULT_CHARS as _MIN_TOOL_RESULT_CHARS,
+)
+from arcana.runtime._recall_budget import (
+    _fit_recall_json_within_limit as _fit_recall_json_within_limit,
+)
+from arcana.runtime._recall_budget import (
+    budget_tool_result_content,
+    resolve_tool_result_budget,
+)
 
 if TYPE_CHECKING:
     from arcana.contracts.trace import TraceContext
@@ -37,393 +47,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("arcana.runtime.conversation")
 
-# Minimum characters for tool result truncation (safety floor).
-_MIN_TOOL_RESULT_CHARS = 8000
-
 # Consecutive identical error signatures for a tool before injecting a
 # circuit-breaker diagnostic observation (internal constant; no public knob).
 _ERROR_SIGNATURE_THRESHOLD = 3
-
-
-def _fit_recall_json_within_limit(
-    raw_output: str,
-    max_chars: int,
-    *,
-    target_index: int | None = None,
-) -> str:
-    """Trim a ``recall`` JSON payload so its serialized length stays ``<= max_chars``.
-
-    Unlike plain string slicing (which breaks JSON when dense newlines, quotes,
-    or backslashes expand under ``json.dumps``), this helper binary-searches
-    message content lengths against the actual serialized JSON length so the
-    returned tool message is always valid JSON within ``max_chars``.
-
-    When the payload comes from chunked ``handle_recall()``, ``returned_range``,
-    ``next_offset``, and ``note`` are updated to match the trimmed prefix so a
-    subsequent ``recall(offset=next_offset)`` resumes without skipping bytes.
-    """
-    if len(raw_output) <= max_chars:
-        return raw_output
-    try:
-        payload = json.loads(raw_output)
-    except (json.JSONDecodeError, TypeError):
-        return raw_output[:max_chars] + f"\n[truncated: {len(raw_output)} chars total]"
-
-    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
-        return raw_output[:max_chars] + f"\n[truncated: {len(raw_output)} chars total]"
-
-    payload["truncated"] = True
-    msgs = payload["messages"]
-
-    raw_range = payload.get("returned_range")
-    stored_val = payload.get("stored_chars")
-    total_val = payload.get("total_chars")
-    stored_chars: int | None = (
-        stored_val
-        if isinstance(stored_val, int) and not isinstance(stored_val, bool)
-        else None
-    )
-    total_chars: int | None = (
-        total_val
-        if isinstance(total_val, int) and not isinstance(total_val, bool)
-        else None
-    )
-    chunk_range: tuple[int, int] | None = None
-    if (
-        isinstance(raw_range, list)
-        and len(raw_range) == 2
-        and isinstance(raw_range[0], int)
-        and not isinstance(raw_range[0], bool)
-        and isinstance(raw_range[1], int)
-        and not isinstance(raw_range[1], bool)
-    ):
-        chunk_range = (raw_range[0], raw_range[1])
-
-    def _serialized_len() -> int:
-        return len(json.dumps(payload, ensure_ascii=False))
-
-    # Pre-compute authoritative tool message refs (t<turn>#c<ordinal>) from
-    # structural turn + tool ordinal FIRST so literal "recall(ref='...')" examples
-    # inside raw tool output can never spoof a sibling's ref pointer.
-    import re as _re
-
-    _OMITTED_MARKER_RE = _re.compile(
-        r"\[(?:omitted|arcana:spilled)[^\]]*(?:recall\(ref='([^']+)'\)|ref=([^\s\]]+))[^\]]*\]"
-    )
-    turn_num_for_refs = payload.get("turn")
-    sibling_ref_by_idx: dict[int, str] = {}
-    tool_ord = 0
-    for idx, m in enumerate(msgs):
-        if not isinstance(m, dict):
-            continue
-        if m.get("role") == "tool":
-            tool_ord += 1
-            if isinstance(turn_num_for_refs, int) and not isinstance(turn_num_for_refs, bool):
-                sibling_ref_by_idx[idx] = f"t{turn_num_for_refs}#c{tool_ord}"
-                continue
-        c_val = m.get("content")
-        if isinstance(c_val, str):
-            ref_m = _OMITTED_MARKER_RE.search(c_val)
-            if ref_m:
-                sibling_ref_by_idx[idx] = ref_m.group(1) or ref_m.group(2)
-
-    def _sibling_stub(idx: int) -> str:
-        ref = sibling_ref_by_idx.get(idx)
-        if ref:
-            return f"[omitted; use recall(ref='{ref}')]"
-        return "[truncated]"
-
-    preserved_sibling_note = ""
-
-    def _refresh_preserved_sibling_note() -> None:
-        """Build a clean sibling-ref guidance sentence from actually omitted siblings.
-
-        Rebuilding directly from ``sibling_ref_by_idx`` guarantees Phase 2 never
-        splices stale ``Returned chars ... offset=...`` clauses from an earlier
-        pagination note (eliminating conflicting dual-offset instructions).
-        """
-        nonlocal preserved_sibling_note
-        refs: list[str] = []
-        for idx, m in enumerate(msgs):
-            if idx == chunk_idx or idx not in sibling_ref_by_idx:
-                continue
-            if not isinstance(m, dict):
-                continue
-            c_val = m.get("content")
-            if isinstance(c_val, str) and (
-                c_val.startswith("[omitted")
-                or f"recall(ref='{sibling_ref_by_idx[idx]}'" in c_val
-                or f"ref={sibling_ref_by_idx[idx]}]" in c_val
-            ):
-                refs.append(sibling_ref_by_idx[idx])
-        preserved_sibling_note = (
-            " Other tool outputs omitted; inspect individually via recall(ref=...): "
-            f"{', '.join(refs)}."
-            if refs
-            else ""
-        )
-
-    def _apply_slice(
-        idx: int,
-        orig_text: str,
-        prefix_len: int,
-        suffix_text: str,
-        *,
-        sync_chunk: bool,
-        start_off: int,
-        eff_stored: int,
-        rep_total: int,
-        stor_note: str,
-        prev_note: Any,
-    ) -> None:
-        msgs[idx]["content"] = orig_text[:prefix_len] + suffix_text
-        if sync_chunk:
-            new_end = start_off + prefix_len
-            payload["returned_range"] = [start_off, new_end]
-            if new_end < eff_stored:
-                payload["next_offset"] = new_end
-                payload["note"] = (
-                    f"Returned chars [{start_off}:{new_end}) of {rep_total}; "
-                    f"call recall with offset={new_end} to continue."
-                    f"{stor_note}{preserved_sibling_note}"
-                )
-            else:
-                payload["next_offset"] = None
-                payload["note"] = prev_note
-
-    # Identify the paginated target message index: prefer explicit target_index
-    # when provided so equal-length sibling messages can never be misidentified.
-    chunk_idx: int | None = None
-    if (
-        isinstance(target_index, int)
-        and not isinstance(target_index, bool)
-        and 0 <= target_index < len(msgs)
-    ):
-        chunk_idx = target_index
-    elif chunk_range is not None:
-        expected_chunk_len = chunk_range[1] - chunk_range[0]
-        best_chunk_key: tuple[int, int] | None = None
-        for idx, m in enumerate(msgs):
-            if (
-                isinstance(m, dict)
-                and isinstance(m.get("content"), str)
-                and len(m["content"]) == expected_chunk_len
-            ):
-                is_tool = 1 if m.get("role") == "tool" else 0
-                cand_key = (is_tool, idx)
-                if best_chunk_key is None or cand_key > best_chunk_key:
-                    best_chunk_key = cand_key
-                    chunk_idx = idx
-
-    def _fit_single_message_binary(
-        idx: int,
-        orig: str,
-        *,
-        sync_chunk: bool,
-        min_prefix: int,
-    ) -> int | None:
-        """Binary-search largest prefix in ``[min_prefix, len(orig)]`` that fits ``max_chars``.
-
-        Returns the chosen prefix length, or ``None`` if even ``min_prefix`` cannot fit.
-        """
-        reported_total = (
-            total_chars
-            if sync_chunk and total_chars is not None and total_chars > len(orig)
-            else len(orig)
-        )
-        suffix = f"\n[truncated: {reported_total} chars total]"
-        start_offset = chunk_range[0] if chunk_range is not None else 0
-        orig_note = payload.get("note")
-        effective_stored = (
-            stored_chars if stored_chars is not None else reported_total
-        )
-        storage_note = (
-            f" Stored verbatim content was truncated to {stored_chars} of "
-            f"{total_chars} original chars due to storage cap; trailing "
-            "content was not retained."
-            if stored_chars is not None
-            and total_chars is not None
-            and stored_chars < total_chars
-            else ""
-        )
-
-        # Verify lower bound fits before binary search
-        _apply_slice(
-            idx,
-            orig,
-            min_prefix,
-            suffix,
-            sync_chunk=sync_chunk,
-            start_off=start_offset,
-            eff_stored=effective_stored,
-            rep_total=reported_total,
-            stor_note=storage_note,
-            prev_note=orig_note,
-        )
-        if _serialized_len() > max_chars:
-            # Restore original before returning failure so caller can decide
-            msgs[idx]["content"] = orig
-            if sync_chunk:
-                payload["note"] = orig_note
-            return None
-
-        lo, hi = min_prefix, len(orig)
-        best_prefix = min_prefix
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            _apply_slice(
-                idx,
-                orig,
-                mid,
-                suffix,
-                sync_chunk=sync_chunk,
-                start_off=start_offset,
-                eff_stored=effective_stored,
-                rep_total=reported_total,
-                stor_note=storage_note,
-                prev_note=orig_note,
-            )
-            if _serialized_len() <= max_chars:
-                best_prefix = mid
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        _apply_slice(
-            idx,
-            orig,
-            best_prefix,
-            suffix,
-            sync_chunk=sync_chunk,
-            start_off=start_offset,
-            eff_stored=effective_stored,
-            rep_total=reported_total,
-            stor_note=storage_note,
-            prev_note=orig_note,
-        )
-        return best_prefix
-
-    # Phase 1: Compact non-target messages FIRST so sibling payloads cannot
-    # starve the paginated target chunk into zero-progress stalls, while
-    # preserving actionable recall(ref='tN#cM') stubs for tool siblings.
-    while _serialized_len() > max_chars:
-        best_idx = -1
-        best_len = 0
-        for idx, m in enumerate(msgs):
-            if idx == chunk_idx:
-                continue
-            if isinstance(m, dict) and isinstance(m.get("content"), str):
-                stub = _sibling_stub(idx)
-                clen = len(m["content"])
-                if clen > best_len and m["content"] != stub and clen > len(stub):
-                    best_len = clen
-                    best_idx = idx
-        if best_idx < 0 or best_len == 0:
-            break
-
-        stub_text = _sibling_stub(best_idx)
-        orig_sibling: str = msgs[best_idx]["content"]
-        # For paginated payloads, collapse tool siblings directly to their
-        # compact ref stub so actionable recall(ref='tN#cM') pointers survive.
-        if chunk_idx is not None and best_idx in sibling_ref_by_idx:
-            msgs[best_idx]["content"] = stub_text
-            if len(stub_text) >= best_len:
-                break
-            continue
-
-        fitted = _fit_single_message_binary(
-            best_idx,
-            orig_sibling,
-            sync_chunk=False,
-            min_prefix=0,
-        )
-        if fitted is not None:
-            break
-        msgs[best_idx]["content"] = stub_text
-        if len(msgs[best_idx]["content"]) >= best_len:
-            break
-
-    # Phase 2: If still over max_chars and we have a paginated target chunk,
-    # shrink the target chunk while guaranteeing strictly forward progress
-    # (prefix >= 1 whenever orig is non-empty).
-    _refresh_preserved_sibling_note()
-    if _serialized_len() > max_chars and chunk_idx is not None and chunk_range is not None:
-        start_offset = chunk_range[0]
-        orig_chunk: str = msgs[chunk_idx]["content"]
-        min_needed = 1 if len(orig_chunk) > 0 else 0
-        fitted = _fit_single_message_binary(
-            chunk_idx,
-            orig_chunk,
-            sync_chunk=True,
-            min_prefix=min_needed,
-        )
-        if fitted is None and len(msgs) > 1:
-            # Sibling stubs themselves crowded out even 1 char of the target chunk;
-            # retain ONLY the target chunk and mention omitted siblings in note.
-            turn_val = payload.get("turn")
-            omitted_count = len(msgs) - 1
-            dropped_refs = [
-                sibling_ref_by_idx[i]
-                for i in range(len(msgs))
-                if i != chunk_idx and i in sibling_ref_by_idx
-            ]
-            target_msg = msgs[chunk_idx]
-            payload["messages"] = [target_msg]
-            msgs = payload["messages"]
-            chunk_idx = 0
-            if dropped_refs:
-                preserved_sibling_note = (
-                    f" Omitted {omitted_count} other message(s) to fit context limit "
-                    f"({max_chars} chars); inspect via recall(ref=...): "
-                    f"{', '.join(dropped_refs)}."
-                )
-            elif isinstance(turn_val, int):
-                preserved_sibling_note = (
-                    f" Omitted {omitted_count} other message(s) from turn {turn_val} "
-                    f"to fit context limit ({max_chars} chars)."
-                )
-            else:
-                preserved_sibling_note = (
-                    f" Omitted {omitted_count} other message(s) to fit context limit."
-                )
-            fitted = _fit_single_message_binary(
-                0,
-                orig_chunk,
-                sync_chunk=True,
-                min_prefix=min_needed,
-            )
-        if fitted is None:
-            # Pathologically tiny max_chars: NEVER emit next_offset == start_offset
-            # (which would cause an infinite pagination loop).
-            payload["returned_range"] = [start_offset, start_offset]
-            payload["next_offset"] = None
-            payload["note"] = (
-                f"Recalled chunk at offset={start_offset} could not fit within "
-                f"max_chars={max_chars}; pagination stopped to avoid a zero-progress loop."
-            )
-            msgs[chunk_idx]["content"] = "[truncated]"
-
-    # Safety invariant: never return next_offset <= start_offset when paginated.
-    if chunk_range is not None:
-        nxt = payload.get("next_offset")
-        if isinstance(nxt, int) and not isinstance(nxt, bool) and nxt <= chunk_range[0]:
-            payload["next_offset"] = None
-
-    result = json.dumps(payload, ensure_ascii=False)
-    if len(result) <= max_chars:
-        return result
-
-    minimal = {
-        "turn": payload.get("turn"),
-        "found": payload.get("found", True),
-        "truncated": True,
-        "messages": [],
-        "next_offset": None,
-        "note": (
-            f"Recalled payload ({len(raw_output)} chars) exceeded context limit "
-            f"({max_chars} chars)."
-        ),
-    }
-    return json.dumps(minimal, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
@@ -756,6 +382,7 @@ def handle_cognitive_tool_call(
                 and not pin_result.already_pinned
                 and pin_result.pin_id
                 and agent._run_log is not None
+                and getattr(agent._cognitive_handler, "_run_log", None) is not agent._run_log
             ):
                 pin_entry = agent._cognitive_handler.pin_state.find_by_id(
                     pin_result.pin_id
@@ -767,17 +394,24 @@ def handle_cognitive_tool_call(
                     )
         elif tc.name == UNPIN_TOOL_NAME:
             unpin_req = UnpinRequest.model_validate(args)
-            unpin_result = agent._cognitive_handler.handle_unpin(unpin_req)
+            unpin_turn = agent._current_turn if agent._current_turn >= 1 else None
+            unpin_result = agent._cognitive_handler.handle_unpin(
+                unpin_req, current_turn=unpin_turn
+            )
             success = unpin_result.unpinned
             result_payload = unpin_result.model_dump()
             if hasattr(agent._context_builder, "set_pin_state"):
                 agent._context_builder.set_pin_state(
                     agent._cognitive_handler.pin_state,
                 )
-            if unpin_result.unpinned and agent._run_log is not None:
+            if (
+                unpin_result.unpinned
+                and agent._run_log is not None
+                and getattr(agent._cognitive_handler, "_run_log", None) is not agent._run_log
+            ):
                 agent._run_log.append_unpin(
                     unpin_result.pin_id,
-                    turn=agent._current_turn if agent._current_turn >= 1 else None,
+                    turn=unpin_turn,
                 )
         else:  # pragma: no cover — defensive
             result_payload = {
@@ -833,82 +467,21 @@ def add_tool_messages(
         )
     )
 
-    max_chars = max(
-        agent._context_builder.budget.total_window,
-        _MIN_TOOL_RESULT_CHARS,
+    budget = resolve_tool_result_budget(agent._context_builder)
+    raw_turn = getattr(agent, "_current_turn", None)
+    turn_num = (
+        raw_turn
+        if isinstance(raw_turn, int) and not isinstance(raw_turn, bool) and raw_turn >= 1
+        else None
     )
-    strategy = getattr(agent._context_builder, "_strategy", None)
-    strategy_mode = getattr(strategy, "mode", "adaptive")
-    spill_chars = getattr(strategy, "tool_result_spill_chars", None)
-    spill_preview_chars = getattr(strategy, "tool_result_spill_preview_chars", 800)
-    recall_enabled = bool(getattr(agent._context_builder, "_recall_enabled", False))
-
-    from arcana.runtime.cognitive import is_cognitive_tool
-    from arcana.utils.tokens import estimate_tokens
 
     for call_idx, result in enumerate(results, start=1):
-        raw_output = result.output_str
-        verbatim: str | None = None
-        if (
-            result.success
-            and recall_enabled
-            and strategy_mode != "off"
-            and not is_cognitive_tool(result.name)
-            and isinstance(spill_chars, int)
-            and spill_chars > 0
-            and raw_output
-            and len(raw_output) > spill_chars
-        ):
-            verbatim_max_chars = max(max_chars - 2048, 200_000)
-            if len(raw_output) > verbatim_max_chars:
-                verbatim = (
-                    raw_output[:verbatim_max_chars]
-                    + f"\n[truncated: {len(raw_output)} chars total]"
-                )
-            else:
-                verbatim = raw_output
-            half = max(spill_preview_chars // 2, 100)
-            if len(raw_output) > half * 2:
-                omitted = len(raw_output) - half * 2
-                preview = (
-                    f"{raw_output[:half]}\n"
-                    f"... [omitted {omitted} chars] ...\n"
-                    f"{raw_output[-half:]}"
-                )
-            else:
-                preview = raw_output[:spill_preview_chars]
-            orig_tok = estimate_tokens(raw_output)
-            turn_num = agent._current_turn if agent._current_turn >= 1 else None
-            ref_str = (
-                f"t{turn_num}#c{call_idx}"
-                if turn_num is not None
-                else f"c{call_idx}"
-            )
-            tool_part = f" tool={result.name}" if result.name else ""
-            recall_part = (
-                f' · recall(ref="{ref_str}")'
-                if turn_num is not None
-                else ""
-            )
-            content = (
-                f"[arcana:spilled ref={ref_str}{tool_part} "
-                f"was≈{orig_tok}tok ({len(raw_output)} chars){recall_part}]\n"
-                f"{preview}"
-            )
-        else:
-            content = raw_output
-            if content and len(content) > max_chars:
-                if result.name == "recall":
-                    content = _fit_recall_json_within_limit(
-                        content,
-                        max_chars,
-                        target_index=result._recall_target_index,
-                    )
-                else:
-                    content = (
-                        content[:max_chars]
-                        + f"\n[truncated: {len(raw_output)} chars total]"
-                    )
+        content, verbatim = budget_tool_result_content(
+            result,
+            call_idx=call_idx,
+            turn_num=turn_num,
+            budget=budget,
+        )
         tool_msg = Message(
             role=MessageRole.TOOL,
             content=content,

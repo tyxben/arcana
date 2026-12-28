@@ -80,6 +80,24 @@ class InMemoryBackend(StorageBackend):
             step_id, state = checkpoints[-1]
             return {"step_id": step_id, **state}
 
+    async def get_checkpoint(
+        self, run_id: str, step_id: str
+    ) -> dict[str, Any] | None:
+        """Retrieve a specific checkpoint by ``(run_id, step_id)``."""
+        with self._lock:
+            for sid, state in reversed(self._checkpoints.get(run_id, [])):
+                if sid == step_id:
+                    return {"step_id": sid, **state}
+            return None
+
+    async def list_checkpoints(self, run_id: str) -> list[dict[str, Any]]:
+        """List all persisted checkpoints for ``run_id`` in chronological order."""
+        with self._lock:
+            return [
+                {"step_id": sid, **state}
+                for sid, state in self._checkpoints.get(run_id, [])
+            ]
+
     # ── Key-Value ────────────────────────────────────────────
 
     async def put(self, namespace: str, key: str, value: Any) -> None:

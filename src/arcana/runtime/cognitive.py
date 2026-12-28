@@ -522,11 +522,16 @@ class CognitiveHandler:
         self._run_id = run_id
         self.pin_state = PinState()
 
-        # Conversation log: a list where index [i] holds the assistant /
-        # tool messages produced during the 1-indexed turn (i+1). This is
-        # the primary source for recall; the trace reader is the fallback.
-        # Populated by ConversationAgent via record_turn().
+        # Conversation log fallback for standalone CognitiveHandler usage or
+        # legacy ChatSession history seeding. When a live ``_RunLog`` is
+        # attached via ``attach_run_log()``, recall reads directly from the
+        # append-only ledger as the single source of truth.
         self._turn_log: list[list[dict[str, Any]]] = []
+        self._run_log: Any = None
+
+    def attach_run_log(self, run_log: Any) -> None:
+        """Attach the run's live ``_RunLog`` as the authoritative recall/pin ledger."""
+        self._run_log = run_log
 
     # ------------------------------------------------------------------
     # Properties
@@ -561,7 +566,24 @@ class CognitiveHandler:
         self._turn_log[turn - 1] = list(messages)
 
     def max_turn(self) -> int:
-        return len(self._turn_log)
+        run_log_max = (
+            self._run_log.max_turn()
+            if self._run_log is not None and hasattr(self._run_log, "max_turn")
+            else 0
+        )
+        return max(run_log_max, len(self._turn_log))
+
+    def export_turn_log(self) -> dict[int, list[dict[str, Any]]]:
+        """Export per-turn recall dicts merging legacy ``_turn_log`` and ``_RunLog``."""
+        merged: dict[int, list[dict[str, Any]]] = {}
+        for idx, turn_msgs in enumerate(self._turn_log, start=1):
+            if turn_msgs:
+                merged[idx] = list(turn_msgs)
+        if self._run_log is not None and hasattr(self._run_log, "project_turn_log"):
+            for t_num, turn_msgs in self._run_log.project_turn_log().items():
+                if turn_msgs and len(turn_msgs) >= len(merged.get(t_num, [])):
+                    merged[t_num] = list(turn_msgs)
+        return merged
 
     def rebuild_turn_log_from_messages(self, messages: list[Any]) -> int:
         """Populate ``_turn_log`` from messages carrying ``_turn`` metadata.
@@ -618,21 +640,33 @@ class CognitiveHandler:
                 note=f"turn out of range: {target_turn}, max={max_turn}",
             )
 
-        messages: list[dict[str, Any]] = []
-        if max_turn > 0:
-            messages = list(self._turn_log[target_turn - 1])
-        elif self._trace_reader is not None and self._run_id is not None:
-            # Fallback: try to pull from a completed trace on disk.
-            messages = self._recall_from_trace(target_turn)
-        else:
-            return RecallResult(
-                turn=target_turn,
-                found=False,
-                note=(
-                    "trace not available for this run; no in-memory "
-                    "history has been recorded yet."
-                ),
-            )
+        run_log_msgs: list[dict[str, Any]] = []
+        if self._run_log is not None and hasattr(self._run_log, "project_turn_messages"):
+            run_log_msgs = list(self._run_log.project_turn_messages(target_turn))
+        seeded_msgs: list[dict[str, Any]] = (
+            list(self._turn_log[target_turn - 1])
+            if target_turn <= len(self._turn_log)
+            else []
+        )
+        # Prefer authoritative _RunLog; if a ChatSession seeded complete prior
+        # turns into _turn_log while trimming initial_messages via max_history,
+        # keep the fuller seeded turn record.
+        messages: list[dict[str, Any]] = (
+            run_log_msgs if len(run_log_msgs) >= len(seeded_msgs) else seeded_msgs
+        )
+        if not messages and max_turn == 0:
+            if self._trace_reader is not None and self._run_id is not None:
+                # Fallback: try to pull from a completed trace on disk.
+                messages = self._recall_from_trace(target_turn)
+            else:
+                return RecallResult(
+                    turn=target_turn,
+                    found=False,
+                    note=(
+                        "trace not available for this run; no in-memory "
+                        "history has been recorded yet."
+                    ),
+                )
 
         if not messages:
             return RecallResult(
@@ -845,6 +879,8 @@ class CognitiveHandler:
             token_count=requested_tokens,
         )
         self.pin_state.add(entry)
+        if self._run_log is not None and hasattr(self._run_log, "append_pin"):
+            self._run_log.append_pin(entry.model_dump(mode="json"), turn=current_turn)
 
         return PinResult(
             pinned=True,
@@ -854,13 +890,17 @@ class CognitiveHandler:
             already_pinned=False,
         )
 
-    def handle_unpin(self, req: UnpinRequest) -> UnpinResult:
+    def handle_unpin(
+        self, req: UnpinRequest, *, current_turn: int | None = None
+    ) -> UnpinResult:
         """Service an unpin tool call.
 
         Returns a structured result whether or not the pin existed.
         """
         removed = self.pin_state.remove(req.pin_id)
         if removed:
+            if self._run_log is not None and hasattr(self._run_log, "append_unpin"):
+                self._run_log.append_unpin(req.pin_id, turn=current_turn)
             return UnpinResult(unpinned=True, pin_id=req.pin_id)
         return UnpinResult(
             unpinned=False,

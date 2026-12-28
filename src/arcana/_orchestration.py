@@ -522,7 +522,21 @@ async def execute_resume(
             saved.current_step + additional_budget.max_iterations,
         )
 
-    resumed_tool_gateway = runtime._tool_gateway_for_run(None)
+    # If the paused run carried a per-run confirmation_handler (which cannot be
+    # serialized across checkpoints), fail closed on resume so a pre-pause veto
+    # can never silently widen to Runtime's approving handler.
+    resume_confirmation_handler: Callable[..., Any] | None = None
+    if saved_cfg.get("has_per_run_confirmation_handler") is True:
+        logger.warning(
+            "Run '%s' paused with a per-run confirmation_handler; failing closed "
+            "(denying write confirmations) on resume to preserve pre-pause restrictions.",
+            run_id,
+        )
+        resume_confirmation_handler = lambda _call, _spec: False  # noqa: E731
+
+    resumed_tool_gateway = runtime._tool_gateway_for_run(
+        None, confirmation_handler=resume_confirmation_handler
+    )
     saved_tools_raw = saved_cfg.get("tools")
     if isinstance(saved_tools_raw, list) and saved_tools_raw:
         available_tools = (
@@ -568,14 +582,14 @@ async def execute_resume(
     )
 
     goal = saved.goal or ""
-    await runtime._events.emit("run_start", run_id=run_id, goal=goal)
+    await runtime._events.emit_run_start(run_id=run_id, goal=goal)
     rolled_up = False
     state: Any = None
     try:
         try:
             state = await agent.resume(run_id)
         except Exception as exc:
-            await runtime._events.emit("error", run_id=run_id, error=exc)
+            await runtime._events.emit_run_error(run_id=run_id, error=exc)
             raise
 
         raw_output = state.working_memory.get(
@@ -624,11 +638,29 @@ async def execute_resume(
                 )
 
         # Persist the terminal state so a later resume() sees this run is no
-        # longer paused (resume-of-completed is a clear error). A re-paused
-        # run already wrote its own "budget_paused" checkpoint.
+        # longer paused (resume-of-completed is a clear error). Sync final
+        # messages & _RunLog (including post-resume turns/unpins) before saving.
         if state.status != ExecutionStatus.PAUSED:
             from arcana.contracts.trace import TraceContext
+            from arcana.runtime._conversation_checkpoint import (
+                serialize_messages,
+                sync_checkpoint_working_memory,
+            )
 
+            final_msgs = list(getattr(agent, "final_messages", []) or [])
+            if final_msgs:
+                synced_wm = sync_checkpoint_working_memory(
+                    agent,
+                    state.working_memory,
+                    messages=final_msgs,
+                    run_id=run_id,
+                )
+                state = state.model_copy(
+                    update={
+                        "messages": serialize_messages(final_msgs),
+                        "working_memory": synced_wm,
+                    }
+                )
             await state_manager.checkpoint(
                 state, TraceContext(run_id=run_id), reason="run_finished"
             )
@@ -654,8 +686,7 @@ async def execute_resume(
             runtime._record_usage(d_tok, d_cost)
             rolled_up = True
 
-    await runtime._events.emit(
-        "run_end",
+    await runtime._events.emit_run_end(
         run_id=run_id,
         result=result,
         stats=RunEndStats(

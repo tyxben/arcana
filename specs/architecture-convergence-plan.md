@@ -265,7 +265,7 @@ flowchart TD
    - **`TraceEvent.role` / `AgentRole`**：新增 `TraceEvent.agent_name: str | None`，仅对**非 `SYSTEM`** 的 `role` 取值发出 `DeprecationWarning`。框架内部有 8 处使用 `AgentRole.SYSTEM`（`state_manager.py:147`、`graph/` 等），不能让用户看到框架自身触发的警告，内部调用点同步迁移到 `agent_name`。以此履行 `v2.0.0-stability.md` §3.1 的承诺。
    - **`graph/`（已决议：方案 C）**：`v1.4.0` 对 `arcana.StateGraph` / `START` / `END` / `arcana.graph` 包级导出（如 `append_reducer`）/ `Runtime.graph()` / `make_llm_node()` / `make_tool_node()` 统一发出 `DeprecationWarning`，并提供迁移说明（改用独立包 `arcana-graph`，或改用 `chain()` / 普通 Python 控制流）。废弃期内**冻结新功能**，但修复预算旁路：`LLMNode` 接入 `BudgetTracker` 与 trace context（安全兜底，v2.0 前仍有用户在跑）。`v2.0.0` 从主包移出为独立扩展包。
    - **`arcana.contracts.runtime.RuntimeConfig`（V1 配置契约）**：`v1.4.0` 发出 `DeprecationWarning`，迁移说明要讲清它与顶层 `arcana.RuntimeConfig` 的区别。
-   - **Experimental 档模块**（按附录 A）：`rag/`、`memory/` 旧子模块、`experimental/` 在 `v1.4.0` 发出警告，最早 `v1.5.0` 可移出主包，不必等到 `v2.0.0`。
+   - **Experimental 档模块**（按附录 A）：`rag/`、`memory/` 旧子模块、`experimental/` 在 `v1.4.0` 发出警告，依 Constitution v3.8 已可在后续 minor（`v1.6.0+`）移出主包，不必等到 `v2.0.0`。
 3. **Checkpoint 显式化 + 多模型真实烟雾测试常态化**
    - 基于 PR 1.2 扩展后的快照：resume 时如果原运行 `tools` 名单里有工具未在当前 Runtime 注册，给出明确告警或错误，而不是静默退化。
    - 固化 5 家 Provider（OpenAI / DeepSeek / Anthropic / Gemini 3 / Kimi）的 `pytest -m live` 烟雾矩阵（流式、工具、write 确认、结构化输出 + 工具、fallback、预算硬截断、大窗口不误压缩且成本与预算无异常、stream 与 run 终态一致、SQLite Pause/Resume）。
@@ -287,10 +287,10 @@ flowchart TD
 ### Step 2b：内部重构与开发体验（原规划 `v1.5.0`，按实交付拆分为 `v1.5.0` 生产加固与 `v1.6.0` 架构收敛）
 
 > **实际交付核对（2026-12-28 更新）**：受 `v1.4.1` 外部 PyPI dogfooding 与真实生产业务（`roboot`）暴露的优先痛点驱动，**`v1.5.0` 实际交付了以下生产运行时加固项**：
-> - ✅ 已完成：`ModelCapabilities` 按模型单价与 prompt cache 折扣计费（§Step 2b 第 5 项）、Pre-Flight 硬预算与上下文窗口封顶、MCP 生产加固、分段 `recall(ref, offset, limit)` 与原文存储解耦、统一 `resume`/`chat` 结构化输出契约、`Runtime.reset_budget()` / `register_tool()` / `tool_names`、`v1.5.1`（Unreleased）统一 `_Authority` 权限派生与跨全入口差分安全验证。
-> - ⏳ 顺延至 `v1.6.0`：剩余巨型文件拆解（`context/compression.py` 2,165 行）、两套评测系统收敛（`EvalGate -> contracts.eval.EvalReport`）、`MetricsCollector` 并入 `eval/`、`SubagentService` 毕业为 `AgentPool.delegate()/as_tool()`、M2/M3（`_RunLog` 从影子同步收敛为唯一事实源 + 增量 checkpoint + `ledger` 认知原语）、以及 Amendment 7 正式批准后的 Experimental 模块清理。
+- **Actual delivered (`v1.5.0` + post-`v1.5.0` hardening)**: `ModelCapabilities` 按模型单价与 prompt cache 折扣计费、Pre-Flight 硬预算与上下文窗口封顶、MCP 生产加固、分段 `recall(ref, offset, limit)` 与原文存储解耦、统一 `resume`/`chat` 结构化输出契约、`Runtime.reset_budget()` / `register_tool()` / `tool_names`、统一 `_Authority` 权限派生与跨全入口差分验证、Constitution v3.8 批准（Amendment 7 Part 1）、全仓 6 个大文件拆解（全仓 ≤ 1,150 行守卫）、`_RunLog` 作为 primary recall/checkpoint 底座以及线性磁盘 `O(T)` 增量 checkpoint。
+- **顺延至后续 minor（`v1.6.0+` / `v1.7.0`）**：两套评测系统收敛（`EvalGate -> contracts.eval.EvalReport`）、`MetricsCollector` 并入 `eval/`、`SubagentService` 毕业为 `AgentPool.delegate()/as_tool()`、M2 确定性按类型摘要、M3 `ledger` 认知原语（须先批准 Draft Amendment 8），以及依 Constitution v3.8 移出 `Experimental` 模块。
 
-1. **PR 1.4：拆解三大巨型文件**（`builder.py` / `conversation.py` / `runtime_core.py` 已在 `v1.4.1` 初步拆分；新膨胀的 `context/compression.py` 2,165 行顺延至 `v1.6.0` 拆解）。
+1. **PR 1.4：拆解巨型文件**（`builder.py` / `conversation.py` / `runtime_core.py` 已在 `v1.4.1` 初步拆分；其余 6 个超 1,100 行大文件含 `context/compression.py`、`cli/main.py`、`runtime_core.py`、`openai_compatible.py`、`_tool_runner.py`、`eval/gate.py` 已于 post-`v1.5.0` 架构收口全部拆完并加全仓 ≤ 1,150 行守卫）。
 2. **收敛两套评测系统（已决议）**：以已经基于 V2、且被 CLI 使用的 `EvalGate`（`eval/baseline.py`）为底座，改为产出稳定契约 `contracts.eval.EvalReport`，使 `evolution` / `gate` 可直接消费。
    - `baseline.py` 中的同名 dataclass **直接删除，不留别名**：`arcana.eval.*` 按 §2 属 Internal，这些类也没有从 `arcana.eval` 导出，使用方只有仓库内的 `tests/eval/test_eval_gate.py` 和 CLI，随 PR 一并修改；CHANGELOG 记在 “Removed (internal)” 下。
    - V1 的 `EvalRunner` 随 V1 在 `v2.0.0` 删除（属 Internal，可不发警告，但在 CHANGELOG 中预告）。
@@ -298,13 +298,13 @@ flowchart TD
 3. **`MetricsCollector` 并入 `eval/`**；`observability/` 包在 `v2.0.0` 随 `MetricsHook` 一并移除。
 4. **`subagents` 毕业为 `AgentPool` 方法（已决议）**：在 `v1.4.0` 机制下沉的基础上，以新增方法的形式提供 `AgentPool.delegate(name, task)` 与 `AgentPool.as_tool(name)`（对稳定 API 属新增，minor 变更），保留隔离执行、禁止递归、单任务预算等语义。`arcana.experimental.subagents` 保留一个版本的别名后移除。对外只剩 `runtime.collaborate()` 一个入口；隔离委托作为独立方法存在，不和协作语义混在一起。
 5. **`cost_estimate` 按模型计价**：在 `ModelCapabilities` 中增加输入 / 输出 / 缓存读取单价，`TokenUsage.cost_estimate` 与 `BudgetTracker` 按模型单价和缓存折扣计费。这是 `max_context_tokens=None`（用满模型窗口）成为可靠选项的前提。
-6. **移出 Experimental 档模块**：`rag/`、`memory/` 旧子模块。前提是 Amendment 7 已通过，且 `v1.4.0` 已发出警告。
+6. **移出 Experimental 档模块**：`rag/`、`memory/` 旧子模块（Constitution v3.8 已批准 Amendment 7 Part 1 四级稳定性模型，且 `v1.4.0` 起已发出警告）。
 7. **实用排障工具（保持克制）**
    - **Normalized Wire Trace**：Provider 级标准化请求/响应摘要（模型、工具数、模式、耗时、原始错误码；原始 HTTP payload 仅 opt-in 且默认脱敏）。
    - **最小 `arcana chat` CLI**：装包后直接命令行验证模型连通性、工具确认与流式输出。
 8. **上下文与记忆：M2 + M3**（详见 `specs/memory-design.md` §4.2、§4.3、§6）
    - **M2 按信息类型压缩 + 统一 Append-Only Session Log**：在 PR 1.4 拆出的 `context/compression.py` 上实现确定性摘要（保留路径、标识符、数字、错误行）、识别已被取代的工具结果，并将 `messages` + `_turn_log` + `_arcana_compactions` 收口为单一 Append-Only 会话日志与投影视图（延续 `v1.4.0` 借鉴 DeepSeek Harness 落地的 `CompactionOp` + `Inline & Spill`）。
-   - **M3 任务账本**：新增模型撰写、框架托管的 `ledger` 认知原语（初期归 Experimental 档），常驻 L0、随 checkpoint 持久化；需要在 Amendment 7 中同步修订 Principle 9 的原语清单。
+   - **M3 任务账本**：新增模型撰写、框架托管的 `ledger` 认知原语（初期归 Experimental 档），常驻 L0、随 checkpoint 持久化；需要在 Draft Amendment 8（`specs/constitution-amendment-8-task-ledger.md`）验收批准后同步修订 Principle 9。
 9. **Harness 工具层与可选观测原语（借鉴 DeepSeek Harness / Super Agent，遵循宪章边界）**
    - **`ToolResult` 规范输出与模型视图分离**：支持工具提供 `render_for_llm`，审计与程序读取结构化数据，LLM 读取精简视图。
    - **长耗时工具后台降级 + 可选 Watchdog 观测器**：配合 `AgentPool.delegate()` 提供非阻塞后台任务句柄与停滞/循环/超时信号订阅钩子（严格遵循 Principle 8：只发观测信号、绝不强加默认多 Agent 拓扑或自动重启策略）。
@@ -333,7 +333,7 @@ flowchart TD
 
 ### Step 4：务实对待“离线自进化”（延后、基于收敛后的 V2 评测底座、小闭环验证）
 
-- **前置依赖**：必须等 Step 1（核心循环与 Context 解耦）和 Step 2b（`v1.5.0` 评测系统收敛到 V2 底座，不再跑 V1 `Agent`）完成后再启动。
+- **前置依赖**：必须等 Step 1（核心循环与 Context 解耦）和 Step 2b（评测系统收敛到 V2 底座，不再跑 V1 `Agent`，排期 `v1.6.0+`）完成后再启动。
 - **最小试点范围**：只做两个工具验证真实收益，不先搭大框架：
   1. `arcana eval verify <proposal_id>`：基于收敛后的 V2 评测底座在临时隔离目录真正跑 Baseline vs Candidate 对比与安全检查（替换当前手工传参的 `evaluate_proposal`）；
   2. `arcana eval apply / rollback`：受控落地 Skill 版本快照与一键回滚。
@@ -373,7 +373,7 @@ flowchart TD
 ### 7.2 落地前需核实的事项
 
 1. **长上下文定价**：Gemini / Claude 等在超过 200k 后是否仍有更高的长上下文单价档位，以落地时的官方定价为准。它影响 `max_context_tokens` 默认值的成本论证，但不改变“默认不用满窗口”的结论。
-2. **宪章修订（Amendment 7）**：新增 Experimental 档需要先通过修订；`v1.5` 移出 Experimental 档模块以此为前提。同一修订中一并更新 Principle 9 的原语清单，纳入任务账本（`ledger`）。
+2. **宪章修订**：Amendment 7 Part 1（新增 `Experimental` 档位）已于 2026-12-28 正式批准合入 `CONSTITUTION.md` v3.8；未实现的 `ledger` 认知原语已拆为 Draft Amendment 8（`specs/constitution-amendment-8-task-ledger.md`），待 M3 实现与测试通过后再批准。
 3. **`Runtime(memory=...)` 分级**：已在 `docs/guide/configuration.md` 中文档化。落地 PR 需确认是否已有外部用户依赖，以决定归 Experimental 还是 Stable（见附录 A 注）。
 
 ---

@@ -14,8 +14,8 @@ class Chunker:
 
     def __init__(self) -> None:
         warnings.warn(
-            "Chunker (arcana.rag) is classified as Experimental in v1.4.0 and "
-            "scheduled to move out of core (earliest v1.5.0 following Amendment 7).",
+            "Chunker (arcana.rag) is classified as Experimental (Constitution v3.8 "
+            "Chapter VI) and scheduled to move out of core in v1.6.0+.",
             DeprecationWarning,
             stacklevel=2,
         )

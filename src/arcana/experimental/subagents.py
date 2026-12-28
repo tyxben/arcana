@@ -150,9 +150,9 @@ class SubagentService:
         # service, stamped into trace metadata as ``bundle_id``.
         self._bundle_id = bundle_id or f"bundle-{uuid4().hex[:16]}"
         warnings.warn(
-            "SubagentService (arcana.experimental.subagents) is Experimental as of "
-            "v1.4.0 and will graduate to AgentPool.delegate() / AgentPool.as_tool() "
-            "in v1.5.0 before removal.",
+            "SubagentService (arcana.experimental.subagents) is Experimental "
+            "(Constitution v3.8 Chapter VI) and is scheduled to graduate into "
+            "AgentPool.delegate() / AgentPool.as_tool() in v1.6.0+ before removal.",
             DeprecationWarning,
             stacklevel=2,
         )

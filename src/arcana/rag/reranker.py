@@ -51,8 +51,8 @@ class BM25Reranker(Reranker):
         self, k1: float = 1.5, b: float = 0.75, alpha: float = 0.7
     ) -> None:
         warnings.warn(
-            "BM25Reranker (arcana.rag) is classified as Experimental in v1.4.0 and "
-            "scheduled to move out of core (earliest v1.5.0 following Amendment 7).",
+            "BM25Reranker (arcana.rag) is classified as Experimental (Constitution v3.8 "
+            "Chapter VI) and scheduled to move out of core in v1.6.0+.",
             DeprecationWarning,
             stacklevel=2,
         )

@@ -515,6 +515,39 @@ class _RunLog:
             turns.setdefault(raw_turn, []).append(d)
         return turns
 
+    def max_turn(self) -> int:
+        """Return the highest 1-indexed turn number recorded on any message entry (0 if none)."""
+        highest = 0
+        for entry in self._entries:
+            if entry.kind != "message":
+                continue
+            raw_turn = entry.turn if entry.turn is not None else entry.payload.get("_turn")
+            if _is_int(raw_turn) and raw_turn > highest:
+                highest = raw_turn
+        return highest
+
+    def project_turn_messages(self, turn: int) -> list[dict[str, Any]]:
+        """Derive recall message dicts for a single 1-indexed ``turn`` directly from the ledger."""
+        if turn < 1:
+            return []
+        out: list[dict[str, Any]] = []
+        for entry in self._entries:
+            if entry.kind != "message":
+                continue
+            raw_turn = entry.turn if entry.turn is not None else entry.payload.get("_turn")
+            if raw_turn != turn:
+                continue
+            msg = deserialize_single_message(entry.payload)
+            d: dict[str, Any] = msg.model_dump(mode="json")
+            if msg._verbatim_content is not None:
+                d["content"] = msg._verbatim_content
+            out.append(d)
+        return out
+
+    def projected_serialized_messages(self) -> list[dict[str, Any]]:
+        """Return lossless serialized message dicts matching ``serialize_messages(project_messages())``."""
+        return [serialize_single_message(m) for m in self.project_messages()]
+
     def project_compactions(self) -> dict[str, Any] | None:
         """Return a deep copy of the latest ``compaction`` entry payload, or ``None``."""
         for entry in reversed(self._entries):

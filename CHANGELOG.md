@@ -23,6 +23,12 @@ All notable changes to Arcana will be documented in this file.
     `approval_handler` can never self-approve a parent `Runtime` guardrail's
     `GuardrailAction.REQUIRE_APPROVAL` when the parent scope lacks an approval
     handler.
+  - **MCP & tool-swap boundary hardening**: `Runtime.connect_mcp()` now creates
+    its `ToolGateway` through `Runtime._build_gateway_from_authority()`, and
+    per-session tool swaps (`replace_tools=True` in `AgentPool` / `SubagentService`
+    / `ChatSession`) now preserve the parent gateway's sandbox execution
+    `backend`, `guardrails`, `idempotency_cache_limit`, and monotonically
+    narrowed `permission_policy`.
   - Added a 144-case cross-entry-point differential security test suite
     (`tests/test_v151_security_and_major_fixes.py`) through real `ToolGateway`
     instances asserting that any tool call allowed for a child is also allowed
@@ -33,6 +39,64 @@ All notable changes to Arcana will be documented in this file.
   tool `"b.c"` vs server `"a.b"` tool `"c"`), preventing a read-only tool from
   one server from silently overwriting a write tool from another server.
 
+### Architecture & Governance
+
+- **Constitution v3.8 (Amendment 7 Part 1 ratified)**:
+  Formally codified the four-tier stability model (`Stable`, `Stable-Deprecated`,
+  `Experimental`, `Internal`) in `CONSTITUTION.md` v3.8 Chapter VI, updated
+  Principle 9 status wording, split the unimplemented `ledger` cognitive
+  primitive into Draft Amendment 8 (`specs/constitution-amendment-8-task-ledger.md`),
+  and updated all 11 stale `v1.5.0` deprecation warnings across `experimental/`,
+  `memory/`, and `rag/` to reference Constitution v3.8 (`v1.6.0+`).
+- **Principle 6 structured trace evidence for `max_tokens` clamping**:
+  Whenever `clamp_config_max_tokens()` lowers caller `max_tokens` (turn loop,
+  direct-answer fast path, or structured-output finalizer), an
+  `EventType.STATE_CHANGE` trace event (`kind="max_tokens_clamped"`,
+  `max_tokens_clamp`, `semantic_downgrades: ["max_tokens_clamped"]`) is
+  recorded before the provider call (preserving evidence even if the provider
+  raises, without emitting synthetic `EventType.TURN` events), and normal turns
+  also include `max_tokens_clamp` in their `EventType.TURN` metadata.
+  Compression-call clamping in `context/_llm_summarizer.py` now logs an `INFO`
+  diagnostic as well.
+- **Whole-repo modularization & permanent architectural guards**:
+  Decomposed all 6 remaining oversized modules (`context/compression.py`
+  2,170→463 lines, `cli/main.py` 1,873→341 lines, `runtime_core.py`
+  1,830→902 lines, `gateway/providers/openai_compatible.py` 1,321→777 lines,
+  `runtime/_tool_runner.py` 1,201→774 lines, `eval/gate.py` 1,105→619 lines)
+  preserving all Stable public exports and primary internal re-exports, and
+  locked a whole-repo `<= 1,150` line ceiling plus automated Redline 3 checks
+  in `tests/test_architecture_boundaries.py`.
+- **`_RunLog` primary recall source & linear-disk `O(T)` delta checkpoints**:
+  - `CognitiveHandler` now attaches the live `_RunLog` directly so `recall`
+    reads primarily from `_RunLog` (retaining seeded `_turn_log` fallback for
+    `ChatSession(max_history=...)` trimmed history and text-only terminal turns)
+    and `pin`/`unpin` append immediately to `_RunLog`.
+  - Replaced all 64 direct `agent._*` private-attribute accesses in
+    `runtime/_conversation_checkpoint.py` with explicit checkpoint host methods
+    via `_CheckpointHostMixin` (locked at 0 in `_conversation_checkpoint.py` by
+    an AST guard test).
+  - `StateManager` now writes append-only `_arcana_run_log` deltas
+    (`entries_delta`) and omits duplicate `state.messages` on delta checkpoints
+    across JSONL, SQLite, and in-memory backends — reducing checkpoint disk
+    and storage growth from `O(T^2)` to linear `O(T)` while preserving full
+    canonical hash verification, fail-closed tamper/corruption detection
+    (including failing closed with `HashVerificationError` on torn or corrupt
+    terminal checkpoint records and cross-`run_id` mismatches), and backward
+    compatibility reading legacy v1.3/v1.4/v1.5.0 checkpoints.
+    *(Upgrade/rollback note: v2 delta checkpoints written by this release
+    cannot be read by older v1.5.0 readers; rollbacks across mixed-version
+    deployments sharing checkpoint storage must account for this one-way format
+    upgrade.)*
+- **Event bus & ordering documentation**:
+  Unified run-level lifecycle emissions (`run_start` / `run_end` / `error`)
+  across `Runtime.run()`, `Runtime.resume()`, and `ChatSession.send()` behind
+  typed helpers on `_EventBus` alongside turn-level `_EventDispatcher`.
+  *(Scope & ordering note: `Runtime.stream()` yields `StreamEvent` items
+  directly without emitting `run_start`/`run_end` hooks, and `ChatSession.stream()`
+  emits `error` only on failure; since `v1.4.1`, `_EventDispatcher` awaits
+  turn/tool observer hooks immediately before yielding the matching
+  `StreamEvent`.)*
+
 ### Fixed
 
 - **Bedrock & unlisted Claude family pricing (fixes M1)**:
@@ -42,11 +106,33 @@ All notable changes to Arcana will be documented in this file.
   `claude-sonnet-`, `claude-haiku-`, `claude-fable-`, `claude-mythos-`) so
   Bedrock and future numbered Claude variants never silently drop to generic
   `$0.15/$0.60` fallback pricing (fixing ~107× Opus underbilling).
-- **Stop tool execution on post-turn cost overshoot in `raise` mode (fixes M2)**:
+- **Stop tool execution on post-turn budget overshoot in `raise` mode (fixes M2)**:
   When a turn's settled LLM cost already exceeds `max_cost_usd` under
-  `on_budget_exceeded="raise"`, `ConversationAgent` now skips `_execute_turn_tools()`
-  and finalizer calls and raises `BudgetExceededError` immediately after
-  recording billed usage and emitting `TURN_END`.
+  `on_budget_exceeded="raise"` — or settled `tokens_used` exceeds `max_tokens`
+  before dispatching follow-up tools or a structured-output finalizer —
+  `ConversationAgent` now skips `_execute_turn_tools()` and finalizer calls
+  and raises `BudgetExceededError` immediately after recording billed usage
+  and emitting `TURN_END`.
+- **Live MCP registry sharing & dynamic guardrail callback revocation**:
+  - `build_gateway_from_authority()` now shares `base_gateway.registry` (or
+    overlays it via `ToolRegistry(parent=...)` when per-run `extra_tools` are
+    supplied) so dynamic MCP `tools/list_changed` reclassifications (e.g.
+    READ → WRITE) take effect immediately in active `ChatSession` and scoped
+    gateways.
+  - `ToolGateway.guardrail_confirmation_callback` now inherits
+    `confirmation_callback` dynamically when unset, so revoking
+    `gateway.confirmation_callback = None` immediately revokes guardrail
+    approval as well; falsey custom execution backends (`__len__() == 0`) are
+    no longer replaced by `InProcessBackend`.
+  - `get_model_capabilities()` now checks exact caller/built-in registrations
+    before stripping Bedrock vendor prefixes and adds Claude 3 / 3.5 family
+    fallbacks (`claude-3-opus-`, `claude-3-5-sonnet-`, `claude-3-sonnet-`,
+    `claude-3-5-haiku-`, `claude-3-haiku-`).
+  - `Runtime.resume()` now syncs final post-resume messages and `_RunLog`
+    (including post-resume unpins) before writing the terminal `run_finished`
+    checkpoint, and fails closed (denying write confirmations) when resuming a
+    run that paused with a per-run `confirmation_handler` so a pre-pause veto
+    cannot silently widen to `Runtime`'s handler.
 - **`ChatSession` `PinState` rollback on failed turns**:
   `ChatSession` now passes an isolated deep copy of `PinState` into each
   per-turn agent and only commits updated pins on turn success, preventing
@@ -77,11 +163,12 @@ All notable changes to Arcana will be documented in this file.
   consumers.
 - **Stability & convergence docs reconciled**:
   Updated `specs/architecture-convergence-plan.md`, `specs/memory-design.md`,
-  `specs/v1.0.0-stability.md`, and `docs/guide/stability.md` to match actual
-  `v1.5.0` deliverables vs items deferred to `v1.6.0`, clarify that Amendment 7
-  (`Experimental` tier) remains a draft awaiting ratification, and record
-  stability classification for `Runtime.reset_budget()`,
-  `Runtime.register_tool()`, and `Runtime.tool_names`.
+  `specs/v1.0.0-stability.md`, `specs/v2.0.0-stability.md`, `docs/guide/stability.md`,
+  `CLAUDE.md`, and `AGENTS.md` to reflect Constitution v3.8 ratification
+  (Amendment 7 Part 1 — four-tier stability model; `ledger` split to Draft
+  Amendment 8), record stability classification for `Runtime.reset_budget()`,
+  `Runtime.register_tool()`, and `Runtime.tool_names`, and align actual
+  shipped vs deferred milestones.
 
 ## [1.5.0] - 2026-12-24
 

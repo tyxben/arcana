@@ -46,8 +46,8 @@ from arcana.contracts.tool import ASK_USER_TOOL_NAME, ToolResult
 from arcana.contracts.trace import TraceContext
 from arcana.contracts.turn import TurnAssessment, TurnFacts
 from arcana.gateway.base import BudgetExceededError
+from arcana.runtime._checkpoint_host import _CheckpointHostMixin
 from arcana.runtime._conversation_checkpoint import (
-    _collect_loaded_skills,
     build_run_log_header,
     pause_for_budget,
     resume_conversation,
@@ -68,9 +68,11 @@ from arcana.runtime._direct_answer import (
     check_post_turn_budget_overshoot,
     clamp_config_max_tokens,
     drain_compression_usages,
+    emit_max_tokens_clamp_trace,
     estimate_preflight_input_tokens,
     estimate_raw_input_tokens,
     normalize_zero_usage_response,
+    resolve_agent_model_config,
     run_direct_answer_stream,
     run_preflight_budget_check,
     settle_turn_usage,
@@ -125,7 +127,7 @@ class _LLMCallBox:
     response: LLMResponse | None = None
 
 
-class ConversationAgent:
+class ConversationAgent(_CheckpointHostMixin):
     """V2 agent using LLM-native conversation as the execution model.
 
     The LLM drives the conversation. The runtime provides:
@@ -241,8 +243,8 @@ class ConversationAgent:
         self._memory_context = memory_context
         self._max_context_tokens_override: Any = None
         self._has_max_context_tokens_override: bool = False
-        # Observed provider prompt_tokens / heuristic ratio for conservative
-        # pre-flight calibration (never shrinks below 1.0, capped at 1.6).
+        # Observed provider prompt_tokens / heuristic ratio for bidirectional
+        # pre-flight calibration (clamped within [0.25, 2.5]).
         self._observed_token_ratio: float = 1.0
         self._last_preflight_raw_tokens: int = 0
 
@@ -323,10 +325,11 @@ class ConversationAgent:
         else:
             messages = self._build_initial_messages(goal)
         self._context_builder.set_goal(goal)
-        self._run_log = _RunLog(header=build_run_log_header(self, run_id))
-        self._run_log.sync_from_messages(messages)
+        run_log = _RunLog(header=build_run_log_header(self, run_id))
+        run_log.sync_from_messages(messages)
         if self._cognitive_handler.pin_state.entries:
-            self._run_log.sync_pin_state(self._cognitive_handler.pin_state)
+            run_log.sync_pin_state(self._cognitive_handler.pin_state)
+        self.set_run_log(run_log)
 
         active_tools, tool_token_cost = prepare_initial_tools(self, goal)
         yield self._events.emit_run_start(run_id=run_id, goal=goal)
@@ -424,12 +427,19 @@ class ConversationAgent:
 
             # Step 3b: Build LLM request, clamp output max_tokens, and stream / generate
             budget_obj = getattr(self._context_builder, "budget", None)
+            turn_base_config = config
+            turn_clamp: dict[str, Any] = {}
             config = clamp_config_max_tokens(
                 config, self.budget_tracker, est_input_tokens,
                 max_context_tokens=budget_obj.total_window if budget_obj is not None else None,
                 window_input_tokens=raw_input_tokens,
                 response_reserve=budget_obj.response_reserve if budget_obj is not None else None,
-                model_id=config.model_id,
+                model_id=config.model_id, clamp_out=turn_clamp,
+            )
+            self._last_max_tokens_clamp: dict[str, Any] | None = turn_clamp or None
+            emit_max_tokens_clamp_trace(
+                self.trace_writer, run_id=run_id, step=state.current_step,
+                clamp_info=turn_clamp, parent_step_id=turn_step_id, phase="turn",
             )
             request, turn_has_user_tools, turn_response_format = self._build_turn_llm_request(
                 curated, active_tools, config
@@ -470,6 +480,17 @@ class ConversationAgent:
             )
 
             # Steps 7-10: Execute tools OR finalize text turn (skip if raise-mode budget exceeded)
+            raw_ans = assessment.answer or facts.assistant_text or ""
+            req_keys = set(self._response_format_schema.get("required") or []) if self._response_format_schema else set()
+            needs_finalizer = bool(
+                assessment.completed and self._response_format_schema and not turn_response_format
+                and try_parse_json_object(raw_ans, required_keys=req_keys or None) is None
+            )
+            if budget_overshoot_exc is None and (facts.tool_calls or needs_finalizer):
+                budget_overshoot_exc = check_post_turn_budget_overshoot(
+                    self.budget_tracker, on_budget_exceeded=self._on_budget_exceeded,
+                    turn_index=turn_index, include_tokens=True,
+                )
             if budget_overshoot_exc is None and facts.tool_calls:
                 tool_box = _ToolTurnBox(
                     messages=messages, active_tools=active_tools, tool_token_cost=tool_token_cost
@@ -485,13 +506,11 @@ class ConversationAgent:
             elif budget_overshoot_exc is None:
                 state, messages = await self._finalize_turn_answer(
                     state=state, messages=messages, facts=facts, assessment=assessment,
-                    curated=request.messages, config=config, trace_ctx=trace_ctx,
+                    curated=request.messages, config=turn_base_config, trace_ctx=trace_ctx,
                     turn_has_user_tools=turn_has_user_tools,
                 )
                 budget_overshoot_exc = check_post_turn_budget_overshoot(
-                    self.budget_tracker,
-                    on_budget_exceeded=self._on_budget_exceeded,
-                    turn_index=turn_index,
+                    self.budget_tracker, on_budget_exceeded=self._on_budget_exceeded, turn_index=turn_index
                 )
 
             # Steps 11-12: Increment step, emit TURN_END, record recall log, raise overshoot
@@ -599,13 +618,14 @@ class ConversationAgent:
         if inject_memory:
             messages = curated[:]
             if self._run_log is not None:
-                self._run_log = _RunLog(header=self._run_log.header)
-                self._run_log.sync_from_messages(messages)
+                rebuilt_log = _RunLog(header=self._run_log.header)
+                rebuilt_log.sync_from_messages(messages)
                 if self._cognitive_handler.pin_state.entries:
-                    self._run_log.sync_pin_state(self._cognitive_handler.pin_state)
+                    rebuilt_log.sync_pin_state(self._cognitive_handler.pin_state)
+                self.set_run_log(rebuilt_log)
 
         if self._run_log is not None:
-            self._run_log.with_skills_loaded(_collect_loaded_skills(self))
+            self._run_log.with_skills_loaded(self._collect_loaded_skills())
             if hasattr(self._context_builder, "export_compactions"):
                 comp_state = self._context_builder.export_compactions()
                 if isinstance(comp_state, dict):
@@ -879,13 +899,23 @@ class ConversationAgent:
         ]
         fmt_raw = estimate_raw_input_tokens(fmt_messages, 0)
         fmt_in = estimate_preflight_input_tokens(fmt_messages, 0, calibration_ratio=self._observed_token_ratio)
+        if self.budget_tracker and self._on_budget_exceeded == "raise":
+            run_preflight_budget_check(
+                self.budget_tracker, fmt_in,
+                reserved_output_tokens=min(config.max_tokens, _MIN_CLAMPED_OUTPUT_TOKENS),
+                model_id=config.model_id, enforce_tokens=True, cost_label="structured-output finalizer",
+            )
         fmt_b = getattr(self._context_builder, "budget", None)
+        fmt_clamp: dict[str, Any] = {}
         fmt_config = clamp_config_max_tokens(
             config, self.budget_tracker, fmt_in,
             max_context_tokens=fmt_b.total_window if fmt_b is not None else None,
-            window_input_tokens=fmt_raw,
-            response_reserve=fmt_b.response_reserve if fmt_b is not None else None,
-            model_id=config.model_id,
+            window_input_tokens=fmt_raw, response_reserve=fmt_b.response_reserve if fmt_b is not None else None,
+            model_id=config.model_id, clamp_out=fmt_clamp,
+        )
+        emit_max_tokens_clamp_trace(
+            self.trace_writer, run_id=state.run_id, step=state.current_step,
+            clamp_info=fmt_clamp, parent_step_id=self._current_turn_step_id, phase="structured_output_finalizer",
         )
         fmt_response = await self.gateway.generate(
             request=LLMRequest(
@@ -897,12 +927,10 @@ class ConversationAgent:
         if fmt_response.usage:
             fmt_model_id = fmt_response.model or fmt_config.model_id
             fmt_cost = fmt_response.usage.cost_for_model(fmt_model_id)
-            state = state.model_copy(
-                update={
-                    "tokens_used": state.tokens_used + fmt_response.usage.total_tokens,
-                    "cost_usd": state.cost_usd + fmt_cost,
-                }
-            )
+            state = state.model_copy(update={
+                "tokens_used": state.tokens_used + fmt_response.usage.total_tokens,
+                "cost_usd": state.cost_usd + fmt_cost,
+            })
             if self.budget_tracker:
                 self.budget_tracker.add_usage(fmt_response.usage, model_id=fmt_model_id)
             self._state = state
@@ -911,19 +939,12 @@ class ConversationAgent:
         return answer, state
 
     def _record_turn_usage(
-        self,
-        state: AgentState,
-        facts: TurnFacts,
-        *,
-        model_id: str | None = None,
+        self, state: AgentState, facts: TurnFacts, *, model_id: str | None = None
     ) -> tuple[AgentState, BudgetExceededError | None]:
         """Increment step and settle usage via ``settle_turn_usage`` (back-compat helper)."""
         state = state.increment_step()
         state, self._observed_token_ratio, overshoot_exc = settle_turn_usage(
-            state,
-            facts.usage,
-            budget_tracker=self.budget_tracker,
-            model_id=model_id,
+            state, facts.usage, budget_tracker=self.budget_tracker, model_id=model_id,
             observed_token_ratio=self._observed_token_ratio,
             last_preflight_raw_tokens=self._last_preflight_raw_tokens,
             on_budget_exceeded=self._on_budget_exceeded,
@@ -933,7 +954,7 @@ class ConversationAgent:
     def _record_turn_recall_log(
         self, messages: list[Message], turn_start_idx: int, facts: TurnFacts
     ) -> None:
-        """Stamp ``_turn`` / ``_origin_index`` on turn messages and record into recall log."""
+        """Stamp ``_turn`` / ``_origin_index`` on turn messages and append into ``_RunLog``."""
         for msg_idx in range(turn_start_idx, len(messages)):
             if messages[msg_idx]._turn is None:
                 messages[msg_idx]._turn = self._current_turn
@@ -942,6 +963,12 @@ class ConversationAgent:
 
         if self._run_log is not None:
             self._run_log.sync_from_messages(messages)
+            if turn_start_idx >= len(messages) and facts.assistant_text:
+                self._cognitive_handler.record_turn(
+                    self._current_turn,
+                    [{"role": "assistant", "content": facts.assistant_text}],
+                )
+            return
 
         turn_messages: list[dict[str, Any]] = []
         for m in messages[turn_start_idx:]:
@@ -1016,32 +1043,7 @@ class ConversationAgent:
 
     def _resolve_model_config(self) -> ModelConfig:
         """Return the ``ModelConfig`` to use for LLM calls."""
-        if self.model_config:
-            return self.model_config
-        provider_name = self.gateway.default_provider or "deepseek"
-        provider = self.gateway.get(provider_name)
-        model_id: str | None = None
-        if provider and hasattr(provider, "default_model"):
-            dm = provider.default_model
-            if isinstance(dm, str) and dm:
-                model_id = dm
-        if not model_id:
-            raise ValueError(
-                f"No default model configured for provider '{provider_name}'. "
-                "Pass model_config explicitly or register a provider with a default_model."
-            )
-        overrides: dict[str, Any] = {}
-        if self._default_timeout_ms is not None:
-            overrides["timeout_ms"] = self._default_timeout_ms
-        if self._default_max_tokens is not None:
-            overrides["max_tokens"] = self._default_max_tokens
-        else:
-            from arcana.utils.models import default_max_tokens_for
-
-            reasoning_mt = default_max_tokens_for(model_id)
-            if reasoning_mt is not None:
-                overrides["max_tokens"] = reasoning_mt
-        return ModelConfig(provider=provider_name, model_id=model_id, **overrides)
+        return resolve_agent_model_config(self)
 
     # ------------------------------------------------------------------
     # Delegating compatibility facades (preserve direct test call sites)
@@ -1126,17 +1128,13 @@ class ConversationAgent:
     def _emit_context_decision_event(self, state: AgentState) -> None:
         self._events.emit_context_decision_event(state)
 
-    def _emit_prompt_snapshot_event(
-        self, state: AgentState, request: LLMRequest, config: ModelConfig
-    ) -> None:
+    def _emit_prompt_snapshot_event(self, state: AgentState, request: LLMRequest, config: ModelConfig) -> None:
         self._events.emit_prompt_snapshot_event(state, request, config)
 
     def _emit_cognitive_primitive_event(
         self, *, run_id: str, primitive: str, args: dict[str, Any], result: dict[str, Any]
     ) -> None:
-        self._events.emit_cognitive_primitive_event(
-            run_id=run_id, primitive=primitive, args=args, result=result
-        )
+        self._events.emit_cognitive_primitive_event(run_id=run_id, primitive=primitive, args=args, result=result)
 
     def _can_use_direct_answer(self, available_tools: list[str] | None) -> bool:
         return can_use_direct_answer(self, available_tools)

@@ -170,11 +170,7 @@ class ToolGateway:
         self.granted_capabilities = granted_capabilities or set()
         self.permission_policy = permission_policy
         self.confirmation_callback = confirmation_callback
-        self.guardrail_confirmation_callback = (
-            confirmation_callback
-            if guardrail_confirmation_callback is _UNSET_GUARDRAIL_CB
-            else guardrail_confirmation_callback
-        )
+        self._explicit_guardrail_confirmation_callback: Any = guardrail_confirmation_callback
         self.guardrails = list(guardrails or [])
         # Normalized view used by _apply_guardrails: bare callables are
         # wrapped as match-everything entries. ``guardrails`` keeps the
@@ -183,11 +179,22 @@ class ToolGateway:
             g if isinstance(g, GuardrailEntry) else GuardrailEntry(guardrail=g)
             for g in self.guardrails
         ]
-        self.backend = backend or InProcessBackend()
+        self.backend = backend if backend is not None else InProcessBackend()
 
         self._idempotency_cache_limit = idempotency_cache_limit
         self._idempotency_cache: OrderedDict[str, ToolResult] = OrderedDict()
         self._cache_lock = asyncio.Lock()
+
+    @property
+    def guardrail_confirmation_callback(self) -> Any:
+        """Dynamic guardrail approver: inherits ``confirmation_callback`` unless explicitly set."""
+        if self._explicit_guardrail_confirmation_callback is _UNSET_GUARDRAIL_CB:
+            return self.confirmation_callback
+        return self._explicit_guardrail_confirmation_callback
+
+    @guardrail_confirmation_callback.setter
+    def guardrail_confirmation_callback(self, value: Any) -> None:
+        self._explicit_guardrail_confirmation_callback = value
 
     async def close(self) -> None:
         """Release backend resources."""
