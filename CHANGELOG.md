@@ -4,6 +4,26 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-28
+
+> **Security, Constitutional Governance, & Architecture Convergence Release** —
+> unifies monotonic `_Authority` derivation across every `Runtime` / `AgentPool`
+> / `SubagentService` / `ChatSession` / MCP entry point (S1–S5), ratifies
+> `CONSTITUTION.md` v3.8 (Amendment 7 Part 1: four-tier stability model),
+> decomposes all remaining oversized modules under a repo-wide `<= 1,150`-line
+> architectural guard, wires `_RunLog` as the primary recall/checkpoint ledger,
+> and reduces checkpoint storage from quadratic `O(T^2)` to linear `O(T)` disk
+> growth with fail-closed integrity checks.
+>
+> **Upgrade & Rollback Notes**:
+> - `SubagentService` (`Experimental`) policies now strictly narrow parent
+>   `Runtime` / service policies rather than overriding them.
+> - `StateManager` v2 delta checkpoints read legacy `v1.3`–`v1.5.0` snapshots
+>   cleanly, but older `v1.5.0` readers cannot read v2 delta checkpoints (one-way
+>   format upgrade for shared storage).
+> - `Runtime.resume()` now fails closed on write confirmations if the paused run
+>   originally carried a non-serializable per-run `confirmation_handler`.
+
 ### Security
 
 - **Unified `_Authority` derivation across all Runtime / Pool / Subagent / Chat entry points (fixes S1–S4)**:

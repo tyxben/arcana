@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -748,8 +749,10 @@ class TestP16AndP17ResumeMCPAndCrashRecovery:
 
 
 class TestP18VersionAndMetricsMigrationSnippet:
-    def test_version_is_1_5_0(self) -> None:
-        assert arcana.__version__ == "1.5.0"
+    def test_version_matches_pyproject(self) -> None:
+        pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        assert arcana.__version__ == data["project"]["version"] == "1.6.0"
 
     @pytest.mark.asyncio
     async def test_per_run_and_per_chat_confirmation_handler_cannot_bypass_runtime_denial(
