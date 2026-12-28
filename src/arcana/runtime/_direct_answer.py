@@ -57,16 +57,18 @@ def calibrate_token_ratio(
     last_raw_estimate: int,
     observed_prompt_tokens: int,
 ) -> float:
-    """Update observed provider tokenization density ratio (clamped to ``[1.10, 2.5]``).
+    """Update observed provider tokenization density ratio bidirectionally
+    (clamped to ``[0.25, 2.5]``).
 
-    Clamps high-density observations (e.g. CJK / dense code / hex at 1.7x-2.5x)
-    instead of discarding them, while ignoring extreme synthetic mock ratios
-    (> 6.0x or tiny < 100-token mock prompts).
+    Calibrates upward on dense inputs (hex/Base64/non-BMP) AND downward when
+    the heuristic overestimates (e.g. Hangul/Kana/Emoji), applying an 8%
+    headroom margin above observed tokens while ignoring extreme synthetic mock
+    ratios (< 0.1x, > 6.0x, or tiny < 100-token mock prompts).
     """
     if observed_prompt_tokens > 0 and last_raw_estimate >= 100:
         obs_ratio = observed_prompt_tokens / last_raw_estimate
-        if 0.5 <= obs_ratio <= 6.0:
-            return min(2.5, max(1.10, obs_ratio * 1.05))
+        if 0.1 <= obs_ratio <= 6.0:
+            return min(2.5, max(0.25, obs_ratio * 1.08))
     return current_ratio
 
 
@@ -275,6 +277,14 @@ def clamp_config_max_tokens(
 
     cap = max(1, cap)
     if cap < config.max_tokens:
+        logger.info(
+            "Clamped model max_tokens from %d to %d (model=%s, window=%s, est_input=%d)",
+            config.max_tokens,
+            cap,
+            model_id or config.model_id,
+            max_context_tokens,
+            safe_input,
+        )
         return config.model_copy(update={"max_tokens": cap})
     return config
 

@@ -213,6 +213,11 @@ class _Authority:
         return any(g.handler is not None for g in self._approval_gates)
 
     @property
+    def has_fail_closed_parent_gate(self) -> bool:
+        """True if any parent scope lacked an approval handler when narrowed."""
+        return any(g.is_fail_closed for g in self._approval_gates)
+
+    @property
     def effective_policy(self) -> PermissionPolicy | None:
         """Effective PermissionPolicy incorporating both ``permission_policy``
         and any ``allowed_tools`` allowlist (monotonically narrowed)."""
@@ -253,6 +258,26 @@ class _Authority:
             return True
 
         return _composed_approval
+
+    @property
+    def guardrail_approval_callback(self) -> ApprovalCallback | None:
+        """Approval callback for parent-owned ``GuardrailAction.REQUIRE_APPROVAL``.
+
+        Guardrails are defined at the parent (``Runtime``) scope. If any parent
+        scope in the authority chain had NO approval handler
+        (``has_fail_closed_parent_gate``), a child's own approval callback MUST
+        NOT self-approve a parent guardrail's ``REQUIRE_APPROVAL`` decision.
+        """
+        if not self.has_approval_handler:
+            return None
+        if self.has_fail_closed_parent_gate:
+            async def _reject_unapproved_parent_guardrail(
+                _tool_call: ToolCall, _spec: ToolSpec
+            ) -> bool:
+                return False
+
+            return _reject_unapproved_parent_guardrail
+        return self.approval_callback
 
     def allows_tool(self, tool_name: str) -> bool:
         """Return False if ``tool_name`` is excluded by ``allowed_tools``."""

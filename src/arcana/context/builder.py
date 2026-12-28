@@ -702,7 +702,7 @@ class WorkingSetBuilder(_CompressionMixin, _SkillInjectionMixin):
         # Reset compression usage/model; set only if an LLM summarization runs.
         self._last_compression_usage = None
         self._last_compression_model_id = None
-        self._token_calibration_ratio = max(1.0, float(token_calibration_ratio))
+        self._token_calibration_ratio = max(0.25, min(2.5, float(token_calibration_ratio)))
         prep = self._prepare_conversation_turn(
             messages,
             memory_context=memory_context,

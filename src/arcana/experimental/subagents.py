@@ -213,9 +213,8 @@ class SubagentService:
         duplicate name.
 
         ``permission_policy`` narrows this subagent's authority over its
-        granted tools. It **overrides** (does not merge with) the
-        service-level policy -- supply a stricter policy to narrow, omit to
-        inherit the service default.
+        granted tools monotonically (``DENY > ASK > ALLOW``) — it can further
+        restrict Runtime or service-level rules but can never widen them.
         """
         if name in self._configs:
             raise ValueError(f"Subagent '{name}' already registered")
@@ -379,7 +378,6 @@ class SubagentService:
             budget=cfg.budget,
             permission_policy=cfg.permission_policy,
             extra_trace_metadata=extra_metadata,
-            _allow_policy_override=True,
         )
 
     def _tracker_for(self, cfg: _SubagentConfig) -> Any:

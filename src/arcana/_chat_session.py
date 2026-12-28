@@ -597,13 +597,15 @@ class ChatSession:
             ),
         )
         # Seed session-local cognitive state (prior turns + pins) onto the
-        # freshly constructed agent so recall/pin remain consistent across sends.
+        # freshly constructed agent using an isolated deep copy of PinState so
+        # failed/cancelled sends never leave uncommitted pins on the session.
         for t_num in sorted(self._session_turn_log):
             agent._cognitive_handler.record_turn(t_num, self._session_turn_log[t_num])
         if self._pin_state.entries:
-            agent._cognitive_handler.pin_state = self._pin_state
+            isolated_pins = self._pin_state.model_copy(deep=True)
+            agent._cognitive_handler.pin_state = isolated_pins
             if hasattr(agent._context_builder, "set_pin_state"):
-                agent._context_builder.set_pin_state(self._pin_state)
+                agent._context_builder.set_pin_state(isolated_pins)
         return agent
 
     def _sync_cognitive_state_from_agent(self, agent: Any, *, answer: str) -> None:
@@ -616,7 +618,7 @@ class ChatSession:
         if handler is not None:
             pin_state = getattr(handler, "pin_state", None)
             if isinstance(pin_state, PinState):
-                self._pin_state = pin_state
+                self._pin_state = pin_state.model_copy(deep=True)
             turn_log = getattr(handler, "_turn_log", None)
             if isinstance(turn_log, list):
                 for idx, turn_msgs in enumerate(turn_log, start=1):
@@ -663,86 +665,54 @@ class ChatSession:
         return list(self._runtime._config.cognitive_primitives)
 
     def _resolve_tool_gateway(self, *, trace_writer: Any = None) -> Any:
-        """Resolve the tool gateway for this session.
+        """Resolve the tool gateway for this session via ``_Authority``.
 
-        Per-session tools (from pool.add) take priority; if none, falls
-        back to the runtime's shared tool gateway. When a per-session
-        permission policy or confirmation handler is set (subagent service),
-        they are applied to the per-session gateway so the session's tool
-        calls are governed and high-authority tools gate behind approval.
+        Every chat, pool, and subagent session constructs its gateway through
+        ``Runtime._build_gateway_from_authority`` so permission narrowing,
+        approval chains, and fail-closed parent guardrail barriers cannot
+        diverge across entry points.
         """
         effective_tw = (
             trace_writer if trace_writer is not None else self._runtime._trace_writer
         )
-        effective_policy = (
-            self._authority.effective_policy
-            if self._authority is not None
-            else self._permission_policy
-        )
-        effective_confirm = (
-            self._authority.approval_callback
-            if self._authority is not None
-            else self._confirmation_callback
-        )
+        authority = self._authority
+        if authority is None:
+            rt_auth = getattr(self._runtime, "_authority", None)
+            if rt_auth is not None:
+                authority = rt_auth.narrow(
+                    permission_policy=self._permission_policy,
+                    approval_handler=self._confirmation_callback,
+                )
+            else:
+                from arcana.runtime._authority import _Authority
+
+                authority = _Authority.root(
+                    permission_policy=self._permission_policy,
+                    approval_handler=self._confirmation_callback,
+                )
+
         if self._per_session_tools is not None:
-            from arcana.tool_gateway.function_tool import _FunctionToolProvider
-            from arcana.tool_gateway.gateway import ToolGateway
-            from arcana.tool_gateway.registry import ToolRegistry
-
-            registry = ToolRegistry()
-            for func in self._per_session_tools:
-                if hasattr(func, "_fn"):
-                    func = func._fn
-                spec = getattr(func, "_arcana_tool_spec", None)
-                if spec is None:
-                    continue
-                registry.register(_FunctionToolProvider(spec=spec, func=func))
-            return ToolGateway(
-                registry=registry,
+            return self._runtime._build_gateway_from_authority(
+                authority,
+                extra_tools=list(self._per_session_tools),
+                replace_tools=True,
                 trace_writer=effective_tw,
-                guardrails=list(self._runtime._tool_guardrails),
-                permission_policy=effective_policy,
-                confirmation_callback=effective_confirm,
             )
-        if effective_confirm is not None or effective_policy is not None:
-            base = self._runtime._tool_gateway
-            if base is not None:
-                from arcana.contracts.permission import narrow_permission_policy
-                from arcana.tool_gateway.gateway import (
-                    ToolGateway,
-                    _compose_confirmation_callbacks,
-                )
 
-                gw_policy = narrow_permission_policy(
-                    base.permission_policy, effective_policy
-                )
-                if self._authority is not None:
-                    base_cb = base.confirmation_callback
-                    gates = getattr(self._authority, "_approval_gates", ())
-                    if base_cb is not None and any(
-                        getattr(g, "handler", None) is base_cb for g in gates
-                    ):
-                        gw_confirm = effective_confirm
-                    else:
-                        gw_confirm = _compose_confirmation_callbacks(
-                            base_cb, effective_confirm
-                        )
-                else:
-                    gw_confirm = _compose_confirmation_callbacks(
-                        base.confirmation_callback, effective_confirm
-                    )
+        base = self._runtime._tool_gateway
+        if base is None:
+            return None
 
-                return ToolGateway(
-                    registry=base.registry,
-                    trace_writer=effective_tw,
-                    granted_capabilities=set(base.granted_capabilities),
-                    permission_policy=gw_policy,
-                    confirmation_callback=gw_confirm,
-                    guardrails=list(base.guardrails),
-                    backend=base.backend,
-                    idempotency_cache_limit=base._idempotency_cache_limit,
-                )
-        return self._runtime._tool_gateway
+        if (
+            authority is getattr(self._runtime, "_authority", None)
+            and effective_tw is base.trace_writer
+        ):
+            return base
+
+        return self._runtime._build_gateway_from_authority(
+            authority,
+            trace_writer=effective_tw,
+        )
 
     # ------------------------------------------------------------------
     # Properties

@@ -850,10 +850,8 @@ class Runtime:
                 print(c.total_cost_usd)
         """
         self._warn_if_chat_pause_unsupported()
-        effective_confirm = (
-            confirmation_handler
-            if confirmation_handler is not None
-            else self._confirmation_handler
+        chat_authority = self._derive_call_authority(
+            confirmation_handler=confirmation_handler,
         )
         session = ChatSession(
             runtime=self,
@@ -862,8 +860,7 @@ class Runtime:
             budget=budget,
             input_handler=input_handler,
             max_history=max_history,
-            _permission_policy=self._permission_policy,
-            _confirmation_callback=effective_confirm,
+            _authority=chat_authority,
         )
         try:
             yield session
@@ -894,10 +891,8 @@ class Runtime:
         The session has the same API as one from ``runtime.chat()``.
         """
         self._warn_if_chat_pause_unsupported()
-        effective_confirm = (
-            confirmation_handler
-            if confirmation_handler is not None
-            else self._confirmation_handler
+        chat_authority = self._derive_call_authority(
+            confirmation_handler=confirmation_handler,
         )
         return ChatSession(
             runtime=self,
@@ -906,8 +901,7 @@ class Runtime:
             budget=budget,
             input_handler=input_handler,
             max_history=max_history,
-            _permission_policy=self._permission_policy,
-            _confirmation_callback=effective_confirm,
+            _authority=chat_authority,
         )
 
     async def chain(
@@ -1178,6 +1172,7 @@ class Runtime:
         extra_trace_metadata: dict[str, Any] | None = None,
         permission_policy: Any = None,
         confirmation_callback: Callable | None = None,  # type: ignore[type-arg]
+        authority: Any = None,
     ) -> ChatSession:
         """Create a ChatSession for use in an AgentPool or subagent service.
 
@@ -1185,9 +1180,17 @@ class Runtime:
         per-agent provider/model/tools/cognitive_primitives overrides.
         ``extra_trace_metadata`` stamps additional correlation keys
         (bundle_id / delegated_by_run_id) onto every emitted trace event.
-        ``permission_policy`` / ``confirmation_callback`` govern the per-agent
-        tool gateway (subagent authority narrowing + approval).
+        ``authority`` (preferred) or ``permission_policy`` /
+        ``confirmation_callback`` govern the per-agent tool gateway.
         """
+        effective_authority = authority
+        if effective_authority is None:
+            effective_authority = self._authority.narrow(
+                permission_policy=permission_policy,
+                approval_handler=confirmation_callback,
+                budget=budget_tracker,
+                trace_tags=extra_trace_metadata,
+            )
         return ChatSession(
             runtime=self,
             system_prompt=system,
@@ -1199,8 +1202,7 @@ class Runtime:
             _cognitive_primitives=cognitive_primitives,
             _pool_agent_name=name,
             _extra_trace_metadata=extra_trace_metadata,
-            _permission_policy=permission_policy,
-            _confirmation_callback=confirmation_callback,
+            _authority=effective_authority,
         )
 
     def _get_totals_sync_lock(self) -> threading.Lock:
@@ -1305,17 +1307,13 @@ class Runtime:
             )
 
         if self._tool_gateway is None:
-            from arcana.tool_gateway.gateway import ToolGateway
             from arcana.tool_gateway.registry import ToolRegistry
 
             if self._tool_registry is None:
                 self._tool_registry = ToolRegistry()
-            self._tool_gateway = ToolGateway(
+            self._tool_gateway = self._build_gateway_from_authority(
+                self._authority,
                 registry=self._tool_registry,
-                guardrails=list(self._tool_guardrails),
-                permission_policy=self._permission_policy,
-                confirmation_callback=self._confirmation_handler,
-                trace_writer=self._trace_writer,
             )
         elif self._tool_registry is None:
             self._tool_registry = self._tool_gateway.registry
@@ -1568,11 +1566,117 @@ class Runtime:
 
         return None
 
+    def _derive_call_authority(
+        self,
+        *,
+        confirmation_handler: Callable[..., Any] | None = None,
+        permission_policy: Any = None,
+    ) -> Any:
+        """Derive a call-level ``_Authority`` from ``self._authority``.
+
+        - Whenever ``Runtime`` already defines a ``confirmation_handler``, the
+          call-level handler is monotonically composed via
+          ``self._authority.narrow(...)`` (logical AND: a per-call handler can
+          never bypass a Runtime-level denial, even when ``Runtime`` has no
+          initial tools).
+        - When ``Runtime`` has NO ``confirmation_handler`` and a direct top-level
+          call (``run`` / ``stream`` / ``chat``) supplies one, that handler acts
+          as the top-level caller's interactive approver while still narrowing
+          ``permission_policy`` monotonically.
+        """
+        from arcana.contracts.permission import narrow_permission_policy
+        from arcana.runtime._authority import _Authority
+
+        if confirmation_handler is None or self._authority.has_approval_handler:
+            return self._authority.narrow(
+                permission_policy=permission_policy,
+                approval_handler=confirmation_handler,
+            )
+        return _Authority.root(
+            permission_policy=narrow_permission_policy(
+                self._authority.effective_policy, permission_policy
+            ),
+            approval_handler=confirmation_handler,
+            allowed_tools=self._authority.allowed_tools,
+            budget=self._authority.budget,
+            trace_tags=self._authority.trace_tags,
+        )
+
+    def _build_gateway_from_authority(
+        self,
+        authority: Any,
+        *,
+        registry: Any = None,
+        extra_tools: list[Any] | None = None,
+        replace_tools: bool = False,
+        trace_writer: Any = None,
+    ) -> Any:
+        """Single authority-driven ``ToolGateway`` factory for all Runtime entry points."""
+        from arcana.tool_gateway.gateway import ToolGateway
+        from arcana.tool_gateway.registry import ToolRegistry
+
+        base_gateway = self._tool_gateway
+        effective_tw = trace_writer if trace_writer is not None else self._trace_writer
+
+        if registry is None:
+            registry = ToolRegistry()
+            if not replace_tools and base_gateway is not None:
+                for name in base_gateway.registry.list_tools():
+                    provider = base_gateway.registry.get(name)
+                    if provider is not None:
+                        registry.register(provider)
+            for tool in extra_tools or []:
+                provider = self._coerce_tool_provider(tool, allow_plain_callable=False)
+                if provider is None:
+                    continue
+                registry.register(provider)
+
+        from arcana.contracts.permission import narrow_permission_policy
+
+        effective_policy = (
+            narrow_permission_policy(
+                base_gateway.permission_policy, authority.effective_policy
+            )
+            if base_gateway is not None and not replace_tools
+            else authority.effective_policy
+        )
+
+        return ToolGateway(
+            registry=registry,
+            trace_writer=(
+                effective_tw
+                if trace_writer is not None or base_gateway is None
+                else base_gateway.trace_writer
+            ),
+            granted_capabilities=(
+                set(base_gateway.granted_capabilities)
+                if base_gateway is not None and not replace_tools
+                else set()
+            ),
+            permission_policy=effective_policy,
+            confirmation_callback=authority.approval_callback,
+            guardrail_confirmation_callback=authority.guardrail_approval_callback,
+            guardrails=(
+                list(base_gateway.guardrails)
+                if base_gateway is not None and not replace_tools
+                else list(self._tool_guardrails)
+            ),
+            backend=(
+                base_gateway.backend
+                if base_gateway is not None and not replace_tools
+                else None
+            ),
+            idempotency_cache_limit=(
+                base_gateway._idempotency_cache_limit
+                if base_gateway is not None and not replace_tools
+                else 1024
+            ),
+        )
+
     def _setup_tools(
         self, tools: list[Callable]  # type: ignore[type-arg]
     ) -> tuple[Any, Any]:
         """Setup tool registry + gateway from decorated functions, Tool, or ToolProviders."""
-        from arcana.tool_gateway.gateway import ToolGateway
         from arcana.tool_gateway.registry import ToolRegistry
 
         registry = ToolRegistry()
@@ -1582,12 +1686,9 @@ class Runtime:
                 continue
             registry.register(provider)
 
-        gateway = ToolGateway(
+        gateway = self._build_gateway_from_authority(
+            self._authority,
             registry=registry,
-            guardrails=list(self._tool_guardrails),
-            permission_policy=self._permission_policy,
-            confirmation_callback=self._confirmation_handler,
-            trace_writer=self._trace_writer,
         )
         return registry, gateway
 
@@ -1606,67 +1707,28 @@ class Runtime:
         *,
         confirmation_handler: Callable[..., Any] | None = None,
     ) -> Any:
-        """Return a run-scoped gateway containing runtime and per-run tools."""
-        effective_confirm = (
-            confirmation_handler
-            if confirmation_handler is not None
-            else getattr(self, "_confirmation_handler", None)
-        )
-        permission_policy = getattr(self, "_permission_policy", None)
-
+        """Return a run-scoped gateway containing runtime and per-run tools via ``_Authority``."""
         if not extra_tools and confirmation_handler is None:
             return self._tool_gateway
 
-        from arcana.tool_gateway.gateway import ToolGateway
-        from arcana.tool_gateway.registry import ToolRegistry
-
-        registry = ToolRegistry()
-        base_gateway = self._tool_gateway
-
-        if base_gateway is not None:
-            for name in base_gateway.registry.list_tools():
-                provider = base_gateway.registry.get(name)
-                if provider is not None:
-                    registry.register(provider)
-
-        registered_extra = False
+        valid_extras: list[Any] = []
         for tool in extra_tools or []:
             provider = self._coerce_tool_provider(tool, allow_plain_callable=False)
-            if provider is None:
-                continue
-            registry.register(provider)
-            registered_extra = True
+            if provider is not None:
+                valid_extras.append(provider)
 
-        if not registered_extra and confirmation_handler is None:
+        if not valid_extras and confirmation_handler is None:
             return self._tool_gateway
 
-        if base_gateway is None:
-            if not registered_extra:
-                return None
-            return ToolGateway(
-                registry=registry,
-                trace_writer=self._trace_writer,
-                permission_policy=permission_policy,
-                confirmation_callback=effective_confirm,
-                guardrails=list(self._tool_guardrails),
-            )
+        if self._tool_gateway is None and not valid_extras:
+            return None
 
-        from arcana.contracts.permission import narrow_permission_policy
-        from arcana.tool_gateway.gateway import _compose_confirmation_callbacks
-
-        return ToolGateway(
-            registry=registry,
-            trace_writer=base_gateway.trace_writer,
-            granted_capabilities=set(base_gateway.granted_capabilities),
-            permission_policy=narrow_permission_policy(
-                base_gateway.permission_policy, permission_policy
-            ),
-            confirmation_callback=_compose_confirmation_callbacks(
-                base_gateway.confirmation_callback, confirmation_handler
-            ),
-            guardrails=list(base_gateway.guardrails),
-            backend=base_gateway.backend,
-            idempotency_cache_limit=base_gateway._idempotency_cache_limit,
+        run_authority = self._derive_call_authority(
+            confirmation_handler=confirmation_handler,
+        )
+        return self._build_gateway_from_authority(
+            run_authority,
+            extra_tools=valid_extras,
         )
 
     def _create_session(

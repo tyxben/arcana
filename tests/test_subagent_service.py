@@ -471,18 +471,22 @@ class TestPermissionGoverning:
 
     @pytest.mark.asyncio
     async def test_approved_write_runs_and_calls_handler(self):
-        rt = _make_runtime()
+        seen = []
+
+        async def approve(call, spec):
+            seen.append(spec.name)
+            return True
+
+        rt = Runtime(
+            providers={"deepseek": "sk-test"},
+            confirmation_handler=approve,
+        )
         _mock_generate(
             rt,
             _tool_call_response("writer", '{"x": "data"}'),
             _text_response("done"),
         )
         writer, state = _make_writer_tool()
-        seen = []
-
-        async def approve(call, spec):
-            seen.append(spec.name)
-            return True
 
         svc = subagents(rt, approval_handler=approve)
         svc.add("w", system="x", tools=[writer])
@@ -493,18 +497,25 @@ class TestPermissionGoverning:
 
     @pytest.mark.asyncio
     async def test_rejected_write_is_blocked(self):
-        rt = _make_runtime()
+        seen = []
+
+        async def parent_allow(call, spec):
+            return True
+
+        async def reject(call, spec):
+            seen.append(spec.name)
+            return False
+
+        rt = Runtime(
+            providers={"deepseek": "sk-test"},
+            confirmation_handler=parent_allow,
+        )
         _mock_generate(
             rt,
             _tool_call_response("writer", '{"x": "data"}'),
             _text_response("ok, skipped"),
         )
         writer, state = _make_writer_tool()
-        seen = []
-
-        async def reject(call, spec):
-            seen.append(spec.name)
-            return False
 
         svc = subagents(rt, approval_handler=reject)
         svc.add("w", system="x", tools=[writer], permission_policy=_ask_writes())
@@ -532,10 +543,16 @@ class TestPermissionGoverning:
         assert state["ran"] is False
 
     @pytest.mark.asyncio
-    async def test_per_subagent_policy_overrides_service(self):
-        """Per-subagent policy replaces (not merges) the service default: a
-        subagent's explicit ALLOW overrides a service-level DENY."""
-        rt = _make_runtime()
+    async def test_per_subagent_policy_cannot_widen_service_or_runtime(self):
+        """v1.5.1 (S3): Per-subagent policy narrows monotonically and can NEVER
+        widen a service-level or Runtime-level DENY."""
+        async def approve(call, spec):
+            return True
+
+        rt = Runtime(
+            providers={"deepseek": "sk-test"},
+            confirmation_handler=approve,
+        )
         _mock_generate(
             rt,
             _tool_call_response("writer", '{"x": "data"}'),
@@ -543,11 +560,7 @@ class TestPermissionGoverning:
         )
         writer, state = _make_writer_tool()
 
-        async def approve(call, spec):
-            return True
-
-        # Service denies writes; the subagent explicitly allows (default ALLOW
-        # policy with no deny rules). Override -> the write runs.
+        # Service denies writes; subagent attempts explicit allow-all -> MUST remain denied.
         svc = subagents(
             rt,
             permission_policy=_deny_writes(),
@@ -557,11 +570,11 @@ class TestPermissionGoverning:
             "w",
             system="x",
             tools=[writer],
-            permission_policy=PermissionPolicy(),  # explicit allow-all
+            permission_policy=PermissionPolicy(),
         )
 
         await svc.ask("w", "write the file")
-        assert state["ran"] is True
+        assert state["ran"] is False
 
 
 class TestApprovalBeforeDelegation:

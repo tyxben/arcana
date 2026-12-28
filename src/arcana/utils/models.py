@@ -9,6 +9,7 @@ to register custom models at runtime.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -649,12 +650,67 @@ MODEL_CAPABILITIES: dict[str, ModelCapabilities] = {
         cache_read_cost_per_1m=0.03,
         cache_write_cost_per_1m=0.30,
     ),
+    # Family-level fallbacks for unlisted Claude versions (e.g. claude-opus-6)
+    # so frontier Claude models never silently fall back to $0.15/$0.60.
+    "claude-fable-": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=1_000_000,
+        input_cost_per_1m=8.00,
+        output_cost_per_1m=40.00,
+        cache_read_cost_per_1m=0.20,
+        cache_write_cost_per_1m=10.00,
+    ),
+    "claude-mythos-": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=1_000_000,
+        input_cost_per_1m=8.00,
+        output_cost_per_1m=40.00,
+        cache_read_cost_per_1m=0.20,
+        cache_write_cost_per_1m=10.00,
+    ),
+    "claude-opus-": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=5.00,
+        output_cost_per_1m=25.00,
+        cache_read_cost_per_1m=0.50,
+        cache_write_cost_per_1m=6.25,
+    ),
+    "claude-sonnet-": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=3.00,
+        output_cost_per_1m=15.00,
+        cache_read_cost_per_1m=0.30,
+        cache_write_cost_per_1m=3.75,
+    ),
+    "claude-haiku-": ModelCapabilities(
+        is_reasoning=False,
+        supports_temperature=True,
+        context_window=200_000,
+        input_cost_per_1m=1.00,
+        output_cost_per_1m=5.00,
+        cache_read_cost_per_1m=0.10,
+        cache_write_cost_per_1m=1.25,
+    ),
     "claude-": ModelCapabilities(
         is_reasoning=False,
         supports_temperature=True,
         context_window=200_000,
     ),
 }
+
+# Cloud/Bedrock vendor prefix stripper: handles forms like
+# "anthropic.claude-opus-4-20250514-v1:0", "us.anthropic.claude-opus-4-6-v1:0",
+# "global.anthropic.claude-sonnet-5-5-v1:0", "arn:...:foundation-model/anthropic.claude-..."
+_CLOUD_VENDOR_PREFIX_RE = re.compile(
+    r"^(?:(?:us|eu|ap|global|apac|jp|au|ca|uk)\.)?"
+    r"(?:anthropic|amazon|meta|mistral|cohere|deepseek|ai21|google|openai)\."
+)
 
 # Fallback markers only for unknown custom/third-party reasoning model names
 # not explicitly listed in MODEL_CAPABILITIES (e.g. OpenRouter variants).
@@ -676,6 +732,7 @@ def get_model_capabilities(model_id: str) -> ModelCapabilities:
         return _DEFAULT_CAPABILITIES
 
     base = model_id.strip().lower().rsplit("/", 1)[-1]
+    base = _CLOUD_VENDOR_PREFIX_RE.sub("", base)
 
     # Exact match first
     if base in MODEL_CAPABILITIES:

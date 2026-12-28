@@ -4,6 +4,85 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **Unified `_Authority` derivation across all Runtime / Pool / Subagent / Chat entry points (fixes S1–S4)**:
+  - **S1**: Fixed `Runtime._tool_gateway_for_run()` bypassing a Runtime-level
+    `confirmation_handler` (e.g. deny-all) when `Runtime` was constructed with
+    no initial tools (`tools=[]`) and a per-call `confirmation_handler` was
+    supplied. All gateways now derive through `Runtime._build_gateway_from_authority()`.
+  - **S2**: Fixed `CompositePermissionPolicy.evaluate()` and
+    `narrow_permission_policy()` dropping direct `rules` or non-`ALLOW`
+    `default_action` attached to a `CompositePermissionPolicy` during narrowing.
+  - **S3**: Removed `_allow_policy_override=True` from `SubagentService` and
+    `AgentPool._create_isolated_session()`; `AgentPool` and `SubagentService`
+    now derive monotonically from `Runtime._authority.narrow(...)` so a child
+    or subagent can never widen a `Runtime` or service-level `DENY`/`ASK`.
+  - **S4**: Added `_Authority.guardrail_approval_callback` and
+    `ToolGateway(..., guardrail_confirmation_callback=...)` so a child's own
+    `approval_handler` can never self-approve a parent `Runtime` guardrail's
+    `GuardrailAction.REQUIRE_APPROVAL` when the parent scope lacks an approval
+    handler.
+  - Added a 144-case cross-entry-point differential security test suite
+    (`tests/test_v151_security_and_major_fixes.py`) through real `ToolGateway`
+    instances asserting that any tool call allowed for a child is also allowed
+    for its parent `Runtime`.
+- **MCP cross-server tool name collision guard (fixes S5)**:
+  `register_mcp_tools()` now rejects a tool whose qualified name collides with
+  an existing MCP tool owned by a *different* `server_name` (e.g. server `"a"`
+  tool `"b.c"` vs server `"a.b"` tool `"c"`), preventing a read-only tool from
+  one server from silently overwriting a write tool from another server.
+
+### Fixed
+
+- **Bedrock & unlisted Claude family pricing (fixes M1)**:
+  `get_model_capabilities()` now strips AWS Bedrock / cloud vendor prefixes
+  (e.g. `anthropic.`, `us.anthropic.`, `eu.anthropic.`, `global.anthropic.`)
+  and adds family-level Claude fallback entries (`claude-opus-`,
+  `claude-sonnet-`, `claude-haiku-`, `claude-fable-`, `claude-mythos-`) so
+  Bedrock and future numbered Claude variants never silently drop to generic
+  `$0.15/$0.60` fallback pricing (fixing ~107× Opus underbilling).
+- **Stop tool execution on post-turn cost overshoot in `raise` mode (fixes M2)**:
+  When a turn's settled LLM cost already exceeds `max_cost_usd` under
+  `on_budget_exceeded="raise"`, `ConversationAgent` now skips `_execute_turn_tools()`
+  and finalizer calls and raises `BudgetExceededError` immediately after
+  recording billed usage and emitting `TURN_END`.
+- **`ChatSession` `PinState` rollback on failed turns**:
+  `ChatSession` now passes an isolated deep copy of `PinState` into each
+  per-turn agent and only commits updated pins on turn success, preventing
+  failed `send()` calls from leaking uncommitted pins into session state.
+- **Chunked `recall` default page sizing**:
+  `CognitiveHandler.handle_recall()` now reserves 2,048 chars of JSON envelope
+  headroom below the tool-result char ceiling and caps default page size at
+  32,000 chars, preventing default pages from overflowing `max_chars` on tight
+  windows or dumping 1M-char pages on 1M-context models.
+- **Token estimation & bidirectional calibration**:
+  Reduced `estimate_tokens()` overestimation on Hangul, Japanese Kana, CJK
+  punctuation/fullwidth (1 tok/char), Emoji (2 tok/char), and CamelCase
+  identifiers with 1–2 digits; allowed `calibrate_token_ratio()` (and
+  `WorkingSetBuilder` / `compression.py`) to calibrate both upward and downward
+  (`[0.25, 2.5]`) once observed provider `prompt_tokens` arrive.
+- **`max_tokens` clamp observability & `resume()` calibration determinism**:
+  `clamp_config_max_tokens()` now logs an `INFO` diagnostic whenever
+  `max_tokens` is reduced; `_observed_token_ratio` is now persisted in
+  `_arcana_run_config` checkpoints and restored on `resume()`.
+
+### Notes & Governance Alignment
+
+- **Unified event dispatcher ordering (clarification from `v1.4.1`)**:
+  With the internal event dispatcher introduced in `v1.4.1`, `Runtime.on(...)`
+  lifecycle observer hooks for `turn_end` run synchronously inside
+  `emit_turn_end(...)` immediately before yielding the corresponding
+  `StreamEventType.TURN_END` item to `astream()` / `Runtime.stream()`
+  consumers.
+- **Stability & convergence docs reconciled**:
+  Updated `specs/architecture-convergence-plan.md`, `specs/memory-design.md`,
+  `specs/v1.0.0-stability.md`, and `docs/guide/stability.md` to match actual
+  `v1.5.0` deliverables vs items deferred to `v1.6.0`, clarify that Amendment 7
+  (`Experimental` tier) remains a draft awaiting ratification, and record
+  stability classification for `Runtime.reset_budget()`,
+  `Runtime.register_tool()`, and `Runtime.tool_names`.
+
 ## [1.5.0] - 2026-12-24
 
 > **Evidence-driven minor release** — addresses the contract-level and

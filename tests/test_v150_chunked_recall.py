@@ -211,12 +211,13 @@ class TestCodex15095VerbatimAndChunkedRecall:
         assert res1.found is True
         assert res1.total_chars == 15_095
         assert res1.stored_chars == 15_095
-        assert res1.returned_range == (0, 12_000)
+        assert res1.returned_range == (0, 9_952)
         assert res1.truncated is True
-        assert res1.next_offset == 12_000
-        assert res1.note is not None and "12000" in res1.note
+        assert res1.next_offset == 9_952
+        assert res1.note is not None and "9952" in res1.note
+        assert len(res1.model_dump_json()) <= 12_000
         chunk1 = next(m["content"] for m in res1.messages if m["role"] == "tool")
-        assert len(chunk1) == 12_000
+        assert len(chunk1) == 9_952
 
         res2 = handler.handle_recall(
             RecallRequest(ref="t1#c1", offset=res1.next_offset or 0)
@@ -224,11 +225,11 @@ class TestCodex15095VerbatimAndChunkedRecall:
         assert res2.found is True
         assert res2.total_chars == 15_095
         assert res2.stored_chars == 15_095
-        assert res2.returned_range == (12_000, 15_095)
+        assert res2.returned_range == (9_952, 15_095)
         assert res2.truncated is False
         assert res2.next_offset is None
         chunk2 = next(m["content"] for m in res2.messages if m["role"] == "tool")
-        assert len(chunk2) == 3_095
+        assert len(chunk2) == 5_143
         assert final_sentinel in chunk2
 
         # Exact byte-for-byte recovery across the two pages

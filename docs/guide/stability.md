@@ -11,7 +11,7 @@ The short version:
 | `arcana` (top level, except deprecated graph exports) | **Stable** |
 | `arcana.contracts.*` (except deprecated V1 `contracts.runtime.RuntimeConfig` & `TraceEvent.role`) | **Stable** |
 | `arcana.StateGraph` / `START` / `END`, `arcana.graph`, `engine="adaptive"`, `arcana.contracts.runtime.RuntimeConfig`, `TraceEvent.role` / `AgentRole` | **Stable-Deprecated** (strict semver until `v2.0.0`; `DeprecationWarning` active in `v1.4.0`) |
-| `arcana.experimental.*`, `arcana.rag.*`, `Runtime(memory=...)` / `RunMemoryStore` | **Experimental** (may evolve or move out in minor releases once Amendment 7 is ratified; CHANGELOG + warning) |
+| `arcana.experimental.*`, `arcana.rag.*`, `Runtime(memory=...)` / `RunMemoryStore` | **Incubating / Proposed Experimental** *(Draft Amendment 7 not yet ratified — no minor-release removal before ratification; emits `DeprecationWarning` where scheduled)* |
 | `arcana.runtime.*`, `arcana.gateway.*`, `arcana.tool_gateway.*`, `arcana.context.*`, `arcana.routing.*`, `arcana.eval.*`, `arcana.trace.*`, `arcana.multi_agent.*`, `arcana.observability.*`, legacy `arcana.memory.{episodic,long_term,working,manager}`, `arcana.graph.*` internals | **Internal — no stability promise** |
 | Anything starting with `_` | **Internal** — period |
 

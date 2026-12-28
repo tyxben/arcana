@@ -1490,8 +1490,9 @@ class TestRound3SignOffRemediations:
         )
         assert estimate_tokens(mixed_b) >= 40_000
         assert estimate_tokens(ascii_b) >= 14_923
-        assert estimate_tokens("한국어테스트" * 100) >= 1_000
-        assert estimate_tokens("ひらがなテスト" * 100) >= 1_000
+        # Hangul/Kana calibrated near ~1.0 tok/char (neither 4x under- nor 2x over-estimated)
+        assert 600 <= estimate_tokens("한국어테스트" * 100) <= 900
+        assert 700 <= estimate_tokens("ひらがなテスト" * 100) <= 1_000
 
     def test_window_clamp_enforces_tight_windows_and_preserves_large_full_window(self) -> None:
         """Claude R3-P2-2 & N-P1-1: tight windows clamp strictly; 128k full window keeps 4096."""

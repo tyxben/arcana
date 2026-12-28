@@ -1471,7 +1471,12 @@ async def _compress_with_llm_with_model(
             + 8 * len(request.messages)
             + 64
         )
-        eff_comp_ratio = max(1.35, min(2.5, float(token_calibration_ratio)))
+        raw_ratio = float(token_calibration_ratio)
+        eff_comp_ratio = (
+            max(0.35, raw_ratio * 1.25)
+            if raw_ratio < 1.0
+            else max(1.35, min(2.5, raw_ratio))
+        )
         est_comp_tokens = int(_math.ceil(raw_comp_tokens * eff_comp_ratio))
         reserved_comp_out = min(config.max_tokens, 256)
         est_comp_cost, _ = estimate_preflight_cost(

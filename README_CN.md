@@ -133,7 +133,7 @@ print(result.parsed.risk_level, f"${result.cost_usd:.4f}")
 ### 2. 带语义提示的工具、护栏与子进程密钥隔离
 
 ```python
-from arcana.contracts import GuardrailDecision, GuardrailEntry
+from arcana.contracts import GuardrailAction, GuardrailDecision, GuardrailEntry
 from arcana.tool_gateway import SubprocessBackend
 
 @arcana.tool(
@@ -146,8 +146,16 @@ def fetch_metrics(service: str) -> str:
 
 def block_destructive(req):
     if "rm -rf" in str(req.arguments):
-        return GuardrailDecision.block("策略禁止执行破坏性删除命令。")
-    return GuardrailDecision.allow()
+        return GuardrailDecision(
+            guardrail_name="block_destructive",
+            action=GuardrailAction.BLOCK,
+            reason="策略禁止执行破坏性删除命令。",
+        )
+    return GuardrailDecision(
+        guardrail_name="block_destructive",
+        action=GuardrailAction.ALLOW,
+        reason="ok",
+    )
 
 runtime = arcana.Runtime(
     providers={"deepseek": "sk-xxx"},

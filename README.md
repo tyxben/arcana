@@ -137,7 +137,7 @@ print(result.parsed.risk_level, f"${result.cost_usd:.4f}")
 Tools declare *when* and *why*, not just *how*. Read tools execute concurrently; write tools serialize automatically by `side_effect`. Every local or MCP-imported tool passes through the same visible boundary:
 
 ```python
-from arcana.contracts import GuardrailDecision, GuardrailEntry
+from arcana.contracts import GuardrailAction, GuardrailDecision, GuardrailEntry
 from arcana.tool_gateway import SubprocessBackend
 
 @arcana.tool(
@@ -150,8 +150,16 @@ def fetch_metrics(service: str) -> str:
 
 def block_destructive(req):
     if "rm -rf" in str(req.arguments):
-        return GuardrailDecision.block("Destructive shell command is outside policy.")
-    return GuardrailDecision.allow()
+        return GuardrailDecision(
+            guardrail_name="block_destructive",
+            action=GuardrailAction.BLOCK,
+            reason="Destructive shell command is outside policy.",
+        )
+    return GuardrailDecision(
+        guardrail_name="block_destructive",
+        action=GuardrailAction.ALLOW,
+        reason="ok",
+    )
 
 runtime = arcana.Runtime(
     providers={"deepseek": "sk-xxx"},

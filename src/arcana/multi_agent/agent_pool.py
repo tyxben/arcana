@@ -72,7 +72,6 @@ class AgentPool:
         permission_policy: PermissionPolicy | None = None,
         approval_handler: Any = None,
     ) -> None:
-        from arcana.contracts.permission import narrow_permission_policy
         from arcana.multi_agent.channel import Channel
         from arcana.multi_agent.shared_context import SharedContext
         from arcana.runtime._authority import _Authority
@@ -90,19 +89,22 @@ class AgentPool:
         # Shared correlation handle stamped onto every pool member's traces
         # alongside ``source_agent``.
         self._bundle_id = bundle_id or f"bundle-{uuid4().hex[:16]}"
-        # Pool-level default permission policy and approval callback; each
-        # agent derives a monotonically narrower child _Authority via narrow().
+        # Pool-level default permission policy and approval callback; derive
+        # monotonically from ``runtime._authority`` so a pool or subagent can
+        # NEVER widen Runtime policies, approval handlers, or fail-closed
+        # guardrail barriers.
         self._permission_policy = permission_policy
         self._approval_handler = approval_handler
 
-        rt_policy = getattr(runtime, "_permission_policy", None)
-        rt_handler = getattr(runtime, "_confirmation_handler", None)
-        parent_handlers = tuple(
-            h for h in (rt_handler, approval_handler) if h is not None
-        )
-        self._authority: _Authority = _Authority.root(
-            permission_policy=narrow_permission_policy(rt_policy, permission_policy),
-            approval_handlers=parent_handlers,
+        rt_authority = getattr(runtime, "_authority", None)
+        if rt_authority is None:
+            rt_authority = _Authority.root(
+                permission_policy=getattr(runtime, "_permission_policy", None),
+                approval_handler=getattr(runtime, "_confirmation_handler", None),
+            )
+        self._authority: _Authority = rt_authority.narrow(
+            permission_policy=permission_policy,
+            approval_handler=approval_handler,
             budget=budget_tracker,
             trace_tags={"bundle_id": self._bundle_id},
         )
@@ -151,53 +153,23 @@ class AgentPool:
         permission_policy: PermissionPolicy | None = None,
         approval_handler: Any = None,
         extra_trace_metadata: dict[str, Any] | None = None,
-        _allow_policy_override: bool = False,
     ) -> ChatSession:
         """Create a ChatSession governed by a monotonically narrowed ``_Authority``.
 
         Shared substrate used by both :meth:`add` and ``SubagentService`` so
         authority narrowing, per-task budget caps, and ``source_agent`` /
-        ``bundle_id`` trace correlation live in one place.
-
-        By default (``_allow_policy_override=False``), both ``permission_policy``
-        (``DENY > ASK > ALLOW``) and ``approval_handler`` (logical AND with
-        runtime/pool handlers, fail-closed when parent requires confirmation
-        without a parent handler) narrow monotonically via ``self._authority``.
+        ``bundle_id`` trace correlation live in one place. Both
+        ``permission_policy`` (``DENY > ASK > ALLOW``) and ``approval_handler``
+        (logical AND with runtime/pool handlers, fail-closed on parent
+        confirmations and guardrails when parent has no handler) always narrow
+        monotonically via ``self._authority.narrow(...)``.
         """
-        from arcana.runtime._authority import _Authority
-
-        if _allow_policy_override and (
-            permission_policy is not None or approval_handler is not None
-        ):
-            # Legacy SubagentService opt-in override path (still linked to pool
-            # budget and pool bundle_id!).
-            narrowed_budget = self._authority.narrow(budget=budget).budget
-            merged_tags = dict(self._authority.trace_tags)
-            if extra_trace_metadata:
-                for k, v in extra_trace_metadata.items():
-                    if k != "bundle_id" or "bundle_id" not in merged_tags:
-                        merged_tags[k] = v
-            child_authority = _Authority.root(
-                permission_policy=(
-                    permission_policy
-                    if permission_policy is not None
-                    else self._authority.effective_policy
-                ),
-                approval_handler=(
-                    approval_handler
-                    if approval_handler is not None
-                    else self._authority.approval_callback
-                ),
-                budget=narrowed_budget,
-                trace_tags=merged_tags,
-            )
-        else:
-            child_authority = self._authority.narrow(
-                permission_policy=permission_policy,
-                approval_handler=approval_handler,
-                budget=budget,
-                trace_tags=extra_trace_metadata,
-            )
+        child_authority = self._authority.narrow(
+            permission_policy=permission_policy,
+            approval_handler=approval_handler,
+            budget=budget,
+            trace_tags=extra_trace_metadata,
+        )
 
         session = self._runtime._create_pool_session(
             name=name,
@@ -209,10 +181,8 @@ class AgentPool:
             budget_tracker=child_authority.budget,
             cognitive_primitives=cognitive_primitives,
             extra_trace_metadata=dict(child_authority.trace_tags),
-            permission_policy=child_authority.effective_policy,
-            confirmation_callback=child_authority.approval_callback,
+            authority=child_authority,
         )
-        session._authority = child_authority
         return session
 
     def add(

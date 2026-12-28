@@ -131,6 +131,12 @@ def register_mcp_tools(
                         f"MCP tool '{arcana_spec.name}' from server '{server_name}' "
                         f"conflicts with an existing non-MCP local tool '{arcana_spec.name}'."
                     )
+                if existing_prov.server_name != server_name:
+                    raise ValueError(
+                        f"MCP tool '{arcana_spec.name}' from server '{server_name}' "
+                        f"conflicts with an existing MCP tool from server "
+                        f"'{existing_prov.server_name}'."
+                    )
 
             provider = MCPToolProvider(
                 client=client,

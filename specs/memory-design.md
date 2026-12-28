@@ -240,9 +240,10 @@ supersedes: str | None     # 被本条取代的旧事实 id
 |---|---|---|---|---|
 | **M0 记忆 bug 修复** | 中文分词（G7）；pin 进 checkpoint（G5）；剪枝改用 `success` 字段（G3）；停止把 `answer[:300]` 当事实存并收紧 `_extract_key_facts`（仅扫 `goal`、窄触发词 + 标点截断 + 限长、`importance=0.5`、`metadata["source"]="user_stated"`）（G8 止血） | `v1.4.0` | 无 | 1.5–2 天 |
 | **M1 可寻址压缩 + 前缀缓存保活（及 opt-in Inline/Spill）** | 轮次标注、`resume` 重建 `_turn_log`、`recall_enabled` 门控的统一标记、`recall(ref=)`（含校验器与 `t7#c2` 子轮次格式）、摘要标注出处、`MessageDecision.ref`；借鉴 DeepSeek Harness 补充 `CompactionOp` 固化投影（避免每轮重调摘要与击穿 KV Cache，二次合并保留前序 `turns_covered`）、Phase 0 低水位保缓存（`tool_result_prune_min_utilization=0.35` + 批次推进）、Anthropic 历史 `cache_control` 断点；以及默认关闭（opt-in）的同前缀 LLM 摘要（`prefix_cache_compaction=False`）与大工具入口 `Inline & Spill`（`tool_result_spill_chars=None`，仅在开启 `recall` 且 `mode != "off"` 时生效，`_verbatim_content` 受上限保护且 `recall` trace 遵守 `trace_include_turn_content`），计划在 `v1.5.0` 进一步评估是否默认开启 | `v1.4.0`（已完成） | PR 1.3 | 2–3 天 |
-| **M2 按信息类型压缩 + 统一 Append-Only Log** | 在 PR 1.4 拆出的 `context/compression.py` 上实现确定性摘要、识别已被取代的工具结果，并将 `messages` + `_turn_log` + `_arcana_compactions` 收口为单一 Append-Only Session Log 与投影视图 | `v1.5.0` | PR 1.4 拆出 `context/compression.py` | 2–3 天 |
-| **M3 任务账本** | `ledger` 原语（Experimental）、L0 渲染、checkpoint 持久化、trace、评测 | `v1.5.0` | Principle 9 修订（并入 Amendment 7） | 3–4 天 |
-| **M4 有出处的长期记忆** | `MemoryFact` 出处字段、从账本写入、出处加权检索、独立注入块、可选 embedding | `v1.6.0` | M3；`v1.5` 按模型计价（LLM 抽取需要准确计费） | 4–5 天 |
+| **M1.5 分段 `recall` 与原文存储解耦** | `RecallRequest(offset, limit)`、`RecallResult` 分页契约、原文存储上限与小窗口解耦、默认页宽预留 JSON 包装余量与 32K 封顶、`_RunLog` 内部底座引入 | `v1.5.0` / `v1.5.1`（已完成） | M1 | — |
+| **M2 按信息类型压缩 + 统一 Append-Only Log** | 在拆出并瘦身 `context/compression.py` 上实现确定性摘要、识别已被取代的工具结果，将 `_RunLog` 从影子同步收敛为唯一事实源（`recall` 直接读日志、增量 checkpoint 消除平方 I/O） | `v1.6.0`（从原 `v1.5.0` 顺延） | `compression.py` 拆分 | 2–3 天 |
+| **M3 任务账本** | `ledger` 原语（拟归 Experimental，须先批准 Amendment 7）、L0 渲染、checkpoint 持久化、trace、评测 | `v1.6.0`（从原 `v1.5.0` 顺延） | Principle 9 修订（Amendment 7 批准） | 3–4 天 |
+| **M4 有出处的长期记忆** | `MemoryFact` 出处字段、从账本写入、出处加权检索、独立注入块、可选 embedding | `v1.7.0`（从原 `v1.6.0` 顺延） | M3；按模型计价（已于 `v1.5.0` 完成） | 4–5 天 |
 | **M5 评测持续扩充** | 每个里程碑同步补充 §4.5 的对应用例 | 持续 | — | — |
 
 > 对版本工期的影响：`v1.4.0` 增加约 4–5 天，`v1.5.0` 增加约 5–7 天；新增的 `v1.6.0` 以 M4 为主。如果 `v1.4` 偏紧，M1 可以整体顺延到 `v1.5`，M0 不建议顺延（都是现存 bug）。

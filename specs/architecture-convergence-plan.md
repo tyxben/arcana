@@ -284,9 +284,13 @@ flowchart TD
 
 ---
 
-### Step 2b：内部重构与开发体验（`v1.5.0`）
+### Step 2b：内部重构与开发体验（原规划 `v1.5.0`，按实交付拆分为 `v1.5.0` 生产加固与 `v1.6.0` 架构收敛）
 
-1. **PR 1.4：拆解三大巨型文件**（内容见 Step 1）。
+> **实际交付核对（2026-12-28 更新）**：受 `v1.4.1` 外部 PyPI dogfooding 与真实生产业务（`roboot`）暴露的优先痛点驱动，**`v1.5.0` 实际交付了以下生产运行时加固项**：
+> - ✅ 已完成：`ModelCapabilities` 按模型单价与 prompt cache 折扣计费（§Step 2b 第 5 项）、Pre-Flight 硬预算与上下文窗口封顶、MCP 生产加固、分段 `recall(ref, offset, limit)` 与原文存储解耦、统一 `resume`/`chat` 结构化输出契约、`Runtime.reset_budget()` / `register_tool()` / `tool_names`、`v1.5.1`（Unreleased）统一 `_Authority` 权限派生与跨全入口差分安全验证。
+> - ⏳ 顺延至 `v1.6.0`：剩余巨型文件拆解（`context/compression.py` 2,165 行）、两套评测系统收敛（`EvalGate -> contracts.eval.EvalReport`）、`MetricsCollector` 并入 `eval/`、`SubagentService` 毕业为 `AgentPool.delegate()/as_tool()`、M2/M3（`_RunLog` 从影子同步收敛为唯一事实源 + 增量 checkpoint + `ledger` 认知原语）、以及 Amendment 7 正式批准后的 Experimental 模块清理。
+
+1. **PR 1.4：拆解三大巨型文件**（`builder.py` / `conversation.py` / `runtime_core.py` 已在 `v1.4.1` 初步拆分；新膨胀的 `context/compression.py` 2,165 行顺延至 `v1.6.0` 拆解）。
 2. **收敛两套评测系统（已决议）**：以已经基于 V2、且被 CLI 使用的 `EvalGate`（`eval/baseline.py`）为底座，改为产出稳定契约 `contracts.eval.EvalReport`，使 `evolution` / `gate` 可直接消费。
    - `baseline.py` 中的同名 dataclass **直接删除，不留别名**：`arcana.eval.*` 按 §2 属 Internal，这些类也没有从 `arcana.eval` 导出，使用方只有仓库内的 `tests/eval/test_eval_gate.py` 和 CLI，随 PR 一并修改；CHANGELOG 记在 “Removed (internal)” 下。
    - V1 的 `EvalRunner` 随 V1 在 `v2.0.0` 删除（属 Internal，可不发警告，但在 CHANGELOG 中预告）。

@@ -716,10 +716,11 @@ class TestInlineAndSpillWithRecall:
         res = await rt.run("fetch and recall")
         assert res.success is True
 
-        # Verbatim storage must be capped at max_chars (10_000) rather than
-        # allowing unbounded payloads into checkpoints.
+        # Default recall page fits cleanly within max_chars (10_000) as valid JSON
+        # without post-hoc truncation, returning a bounded first page of the
+        # verbatim 17,022-char output.
         assert len(recalled_content) < len(secret_body)
-        assert f"[truncated: {len(secret_body)} chars total]" in recalled_content
+        assert len(recalled_content) <= 10_000 - 2_048
         assert recalled_content.startswith("TOP_SECRET_TRACE_BODY_")
 
         reader = TraceReader(trace_dir=trace_dir)

@@ -641,7 +641,11 @@ class CognitiveHandler:
                 note=f"no messages recorded for turn {target_turn}",
             )
 
-        default_limit = max(4_000, int(self.total_token_window))
+        # Reserve JSON envelope headroom below tool-result max_chars (which is
+        # bounded by total_window) and cap default page size to 32,000 chars so
+        # default recall pages stay valid JSON without post-hoc truncation or
+        # dumping 1M-char pages into large context windows.
+        default_limit = max(2_000, min(32_000, int(self.total_token_window) - 2_048))
         page_limit = req.limit if req.limit is not None else default_limit
 
         if call_index is not None:

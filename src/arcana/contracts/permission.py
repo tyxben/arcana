@@ -174,20 +174,38 @@ _ACTION_SEVERITY: dict[PermissionAction, int] = {
 class CompositePermissionPolicy(PermissionPolicy):
     """Monotonically narrowed permission policy composed of ordered layers.
 
-    Evaluates every component policy and returns the **most restrictive**
-    decision (``DENY > ASK > ALLOW``). A child/per-agent policy can further
-    restrict a parent/pool policy, but can never widen it (e.g., an agent
-    policy with ``ALLOW`` cannot bypass a pool ``DENY`` or ``ASK``).
+    Evaluates every component policy (plus any ``rules`` or non-ALLOW
+    ``default_action`` declared directly on the composite itself) and returns
+    the **most restrictive** decision (``DENY > ASK > ALLOW``). A child or
+    per-agent policy can further restrict a parent/pool policy, but can never
+    widen it (e.g., an agent policy with ``ALLOW`` cannot bypass a pool
+    ``DENY`` or ``ASK``).
     """
 
     policies: list[PermissionPolicy] = Field(default_factory=list)
 
+    def _own_base_policy(self) -> PermissionPolicy | None:
+        """Return a standalone layer for rules/default_action set on this composite."""
+        if self.rules or self.default_action != PermissionAction.ALLOW:
+            return PermissionPolicy(
+                rules=list(self.rules),
+                default_action=self.default_action,
+                default_reason=self.default_reason,
+                default_scope=self.default_scope,
+            )
+        return None
+
     def evaluate(self, request: PermissionRequest) -> PermissionDecision:
         if not self.policies:
             return super().evaluate(request)
-        strictest = self.policies[0].evaluate(request)
+        layers: list[PermissionPolicy] = []
+        own = self._own_base_policy()
+        if own is not None:
+            layers.append(own)
+        layers.extend(self.policies)
+        strictest = layers[0].evaluate(request)
         strictest_rank = _ACTION_SEVERITY[strictest.action]
-        for policy in self.policies[1:]:
+        for policy in layers[1:]:
             decision = policy.evaluate(request)
             rank = _ACTION_SEVERITY[decision.action]
             if rank > strictest_rank:
@@ -204,7 +222,9 @@ def narrow_permission_policy(
 
     - If only one is provided, return it directly.
     - If both are provided, return a :class:`CompositePermissionPolicy` that
-      enforces the stricter decision (``DENY > ASK > ALLOW``) across both.
+      enforces the stricter decision (``DENY > ASK > ALLOW``) across both
+      while preserving any rules/default_action attached directly to a
+      ``CompositePermissionPolicy``.
     """
     if parent is None:
         return child
@@ -213,6 +233,9 @@ def narrow_permission_policy(
     layers: list[PermissionPolicy] = []
     for p in (parent, child):
         if isinstance(p, CompositePermissionPolicy):
+            own = p._own_base_policy()
+            if own is not None:
+                layers.append(own)
             layers.extend(p.policies)
         else:
             layers.append(p)

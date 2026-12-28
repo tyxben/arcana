@@ -100,6 +100,9 @@ def _compose_confirmation_callbacks(
     return _combined
 
 
+_UNSET_GUARDRAIL_CB: Any = object()
+
+
 class ToolGateway:
     """
     Central orchestrator for tool execution.
@@ -123,6 +126,7 @@ class ToolGateway:
         granted_capabilities: set[str] | None = None,
         permission_policy: PermissionPolicy | None = None,
         confirmation_callback: Callable[[ToolCall, ToolSpec], Awaitable[bool]] | None = None,
+        guardrail_confirmation_callback: Any = _UNSET_GUARDRAIL_CB,
         guardrails: list[Callable[[ToolGuardrailRequest], Any] | GuardrailEntry] | None = None,
         backend: ExecutionBackend | None = None,
         idempotency_cache_limit: int | None = 1024,
@@ -166,6 +170,11 @@ class ToolGateway:
         self.granted_capabilities = granted_capabilities or set()
         self.permission_policy = permission_policy
         self.confirmation_callback = confirmation_callback
+        self.guardrail_confirmation_callback = (
+            confirmation_callback
+            if guardrail_confirmation_callback is _UNSET_GUARDRAIL_CB
+            else guardrail_confirmation_callback
+        )
         self.guardrails = list(guardrails or [])
         # Normalized view used by _apply_guardrails: bare callables are
         # wrapped as match-everything entries. ``guardrails`` keeps the
@@ -524,7 +533,8 @@ class ToolGateway:
                 continue
 
             if decision.action == GuardrailAction.REQUIRE_APPROVAL:
-                if self.confirmation_callback is None:
+                guardrail_cb = self.guardrail_confirmation_callback
+                if guardrail_cb is None:
                     result = self._guardrail_error_result(
                         current_call,
                         decision,
@@ -532,7 +542,7 @@ class ToolGateway:
                         code="GUARDRAIL_APPROVAL_REQUIRED",
                     )
                     return current_call, result, decision
-                raw_confirm = self.confirmation_callback(current_call, spec)
+                raw_confirm = guardrail_cb(current_call, spec)
                 confirmed = (
                     bool(await raw_confirm)
                     if inspect.isawaitable(raw_confirm)

@@ -469,8 +469,8 @@ class ConversationAgent:
                 run_id=run_id, step_id=str(state.current_step), content=facts.assistant_text
             )
 
-            # Steps 7-10: Execute tools OR finalize completed/failed/intermediate text turn
-            if facts.tool_calls:
+            # Steps 7-10: Execute tools OR finalize text turn (skip if raise-mode budget exceeded)
+            if budget_overshoot_exc is None and facts.tool_calls:
                 tool_box = _ToolTurnBox(
                     messages=messages, active_tools=active_tools, tool_token_cost=tool_token_cost
                 )
@@ -482,29 +482,30 @@ class ConversationAgent:
                 messages, active_tools, tool_token_cost = (
                     tool_box.messages, tool_box.active_tools, tool_box.tool_token_cost
                 )
-            else:
+            elif budget_overshoot_exc is None:
                 state, messages = await self._finalize_turn_answer(
                     state=state, messages=messages, facts=facts, assessment=assessment,
                     curated=request.messages, config=config, trace_ctx=trace_ctx,
                     turn_has_user_tools=turn_has_user_tools,
                 )
-                if budget_overshoot_exc is None:
-                    budget_overshoot_exc = check_post_turn_budget_overshoot(
-                        self.budget_tracker,
-                        on_budget_exceeded=self._on_budget_exceeded,
-                        turn_index=turn_index,
-                    )
+                budget_overshoot_exc = check_post_turn_budget_overshoot(
+                    self.budget_tracker,
+                    on_budget_exceeded=self._on_budget_exceeded,
+                    turn_index=turn_index,
+                )
 
             # Steps 11-12: Increment step, emit TURN_END, record recall log, raise overshoot
             state = state.increment_step()
             turn_cost = facts.usage.cost_for_model(turn_model_id) if facts.usage else 0.0
             self._state = state
+            overshot = budget_overshoot_exc is not None
             yield await self._events.emit_turn_end(
                 run_id=run_id, turn=self._current_turn, step_id=str(state.current_step),
                 turn_tokens=facts.usage.total_tokens if facts.usage else 0,
                 turn_cost_usd=turn_cost,
-                tool_calls_made=len(facts.tool_calls) if facts.tool_calls else 0,
-                completed=assessment.completed, failed=assessment.failed,
+                tool_calls_made=0 if overshot else len(facts.tool_calls or ()),
+                completed=False if overshot else assessment.completed,
+                failed=True if overshot else assessment.failed,
             )
             self._record_turn_recall_log(messages, turn_start_idx, facts)
 

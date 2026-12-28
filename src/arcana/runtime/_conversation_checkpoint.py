@@ -191,6 +191,9 @@ def build_run_config_snapshot(agent: ConversationAgent) -> dict[str, Any]:
         snapshot["max_context_tokens"] = getattr(
             agent, "_max_context_tokens_override", None
         )
+    obs_ratio = getattr(agent, "_observed_token_ratio", None)
+    if isinstance(obs_ratio, (int, float)) and not isinstance(obs_ratio, bool) and obs_ratio > 0:
+        snapshot["observed_token_ratio"] = float(obs_ratio)
     return snapshot
 
 
@@ -295,6 +298,18 @@ def restore_conversation_from_checkpoint(
 
     agent._context_builder.set_goal(goal)
     agent._last_checkpoint_budget_ratio = 0.0
+
+    # Restore observed provider tokenization ratio so resumed runs behave
+    # deterministically with the same pre-flight calibration as pre-pause.
+    saved_cfg = saved_state.working_memory.get("_arcana_run_config")
+    if isinstance(saved_cfg, dict):
+        saved_ratio = saved_cfg.get("observed_token_ratio")
+        if (
+            isinstance(saved_ratio, (int, float))
+            and not isinstance(saved_ratio, bool)
+            and 0.25 <= float(saved_ratio) <= 2.5
+        ):
+            agent._observed_token_ratio = float(saved_ratio)
 
     # Restore committed compaction projections & prune watermark so resumed
     # runs keep the exact prefix projection active before pause.
