@@ -652,11 +652,13 @@ async def should_direct_answer(agent: ConversationAgent, goal: str) -> bool:
 async def run_direct_answer_stream(
     agent: ConversationAgent,
     goal: str,
+    *,
+    run_id: str | None = None,
 ) -> AsyncGenerator[StreamEvent, None]:
     """Fast path: single LLM call, no tools, no loop."""
     from arcana.routing.executor import DirectExecutor
 
-    run_id = str(uuid4())
+    run_id = run_id or str(uuid4())
     # The direct-answer fast path is one logical completed turn with no tools —
     # surface it to lifecycle observers so they do not miss these runs.
     await agent._events.emit_turn_start(run_id=run_id, turn=1)

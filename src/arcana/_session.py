@@ -87,6 +87,7 @@ class Session:
 
         # Per-run resources
         self.run_id = str(uuid4())
+        self._runs_executed: int = 0
         self.state: AgentState | None = None
 
         # Per-run budget tracker
@@ -101,6 +102,13 @@ class Session:
 
     async def run(self, goal: str) -> RunResult:
         """Run a task in this session."""
+        # Reuse guard: first run() uses the initial session.run_id (matching
+        # outer Runtime.run() lifecycle hooks); subsequent run() calls on a
+        # reused Session mint a fresh run_id so traces/checkpoints never collide.
+        if self._runs_executed > 0:
+            self.run_id = str(uuid4())
+        self._runs_executed += 1
+
         # Merge tools: runtime tools + session extra tools + per-run confirmation handler
         tool_gateway = self._runtime._tool_gateway_for_run(
             self._extra_tools,
@@ -188,7 +196,7 @@ class Session:
                 ),
             )
             try:
-                self.state = await agent.run(goal)
+                self.state = await agent.run(goal, run_id=self.run_id)
             finally:
                 if self.state is None and getattr(agent, "_state", None) is not None:
                     self.state = agent._state
@@ -212,7 +220,7 @@ class Session:
                 intent_classifier=RuleBasedClassifier() if self._auto_route else None,
                 auto_route=self._auto_route,
             )
-            self.state = await v1_agent.run(goal)
+            self.state = await v1_agent.run(goal, run_id=self.run_id)
 
         from arcana.runtime._structured_output import (
             clean_completion_markers,

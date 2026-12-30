@@ -286,15 +286,16 @@ class ConversationAgent(_CheckpointHostMixin):
         """Messages at the end of the run, including all tool interactions."""
         return self._final_messages if hasattr(self, "_final_messages") else []
 
-    async def run(self, goal: str) -> AgentState:
+    async def run(self, goal: str, *, run_id: str | None = None) -> AgentState:
         """Run to completion by consuming ``astream()``."""
+        effective_run_id = run_id or str(uuid4())
         try:
-            async for _event in self.astream(goal):
+            async for _event in self.astream(goal, run_id=effective_run_id):
                 pass
         except asyncio.CancelledError:
             if self._state is None:
                 self._state = AgentState(
-                    run_id="cancelled", goal=goal, status=ExecutionStatus.FAILED, last_error="cancelled",
+                    run_id=effective_run_id, goal=goal, status=ExecutionStatus.FAILED, last_error="cancelled",
                 )
             elif self._state.status not in (
                 ExecutionStatus.COMPLETED, ExecutionStatus.FAILED, ExecutionStatus.PAUSED
@@ -307,15 +308,16 @@ class ConversationAgent(_CheckpointHostMixin):
         assert self._state is not None, "astream must set _state before returning"
         return self._state
 
-    async def astream(self, goal: str) -> AsyncGenerator[StreamEvent, None]:
+    async def astream(self, goal: str, *, run_id: str | None = None) -> AsyncGenerator[StreamEvent, None]:
         """Stream execution events. Implements the 13-step turn contract."""
         self._state = None
+        effective_run_id = run_id or str(uuid4())
         if await should_direct_answer(self, goal):
-            async for event in self._direct_answer(goal):
+            async for event in self._direct_answer(goal, run_id=effective_run_id):
                 yield event
             return
 
-        run_id = str(uuid4())
+        run_id = effective_run_id
         state = AgentState(run_id=run_id, goal=goal, max_steps=self.max_turns)
         turn_offset = 0
         if self._initial_messages is not None:
@@ -1139,6 +1141,6 @@ class ConversationAgent(_CheckpointHostMixin):
     def _can_use_direct_answer(self, available_tools: list[str] | None) -> bool:
         return can_use_direct_answer(self, available_tools)
 
-    async def _direct_answer(self, goal: str) -> AsyncGenerator[StreamEvent, None]:
-        async for event in run_direct_answer_stream(self, goal):
+    async def _direct_answer(self, goal: str, *, run_id: str | None = None) -> AsyncGenerator[StreamEvent, None]:
+        async for event in run_direct_answer_stream(self, goal, run_id=run_id):
             yield event

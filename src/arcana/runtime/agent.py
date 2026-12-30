@@ -178,6 +178,7 @@ class Agent:
         *,
         initial_state: AgentState | None = None,
         task_id: str | None = None,
+        run_id: str | None = None,
     ) -> AgentState:
         """
         Run the agent until completion or stop condition.
@@ -186,6 +187,7 @@ class Agent:
             goal: The goal to achieve
             initial_state: Optional initial state (for resume)
             task_id: Optional task ID for grouping
+            run_id: Optional caller-assigned run ID for correlation
 
         Returns:
             Final agent state
@@ -199,13 +201,15 @@ class Agent:
             )
 
             if classification.intent == IntentType.DIRECT_ANSWER:
-                return await self._direct_answer(goal, task_id)
+                return await self._direct_answer(goal, task_id, run_id=run_id)
 
             if (
                 classification.intent == IntentType.SINGLE_TOOL
                 and classification.suggested_tools
             ):
-                return await self._single_tool_answer(goal, classification, task_id)
+                return await self._single_tool_answer(
+                    goal, classification, task_id, run_id=run_id
+                )
 
             # AGENT_LOOP and COMPLEX_PLAN fall through to the existing loop
 
@@ -221,7 +225,11 @@ class Agent:
             self._initial_tool_names = [t.name for t in initial_tools]
 
         # Initialize state
-        state = initial_state or self._create_initial_state(goal, task_id)
+        if initial_state is not None and run_id is not None and initial_state.run_id != run_id:
+            raise ValueError(
+                f"Conflicting run_id ({run_id!r}) and initial_state.run_id ({initial_state.run_id!r})."
+            )
+        state = initial_state or self._create_initial_state(goal, task_id, run_id=run_id)
         trace_ctx = TraceContext(run_id=state.run_id, task_id=task_id)
 
         # Start execution
@@ -693,21 +701,25 @@ class Agent:
     # ------------------------------------------------------------------
 
     async def _direct_answer(
-        self, goal: str, task_id: str | None
+        self, goal: str, task_id: str | None, *, run_id: str | None = None
     ) -> AgentState:
         """Fast path: single LLM call, no tools."""
         from arcana.routing.executor import DirectExecutor
 
+        effective_run_id = run_id or str(uuid4())
+        trace_ctx = TraceContext(run_id=effective_run_id, task_id=task_id)
         executor = DirectExecutor()
         config = self._get_default_config()
-        response = await executor.direct_answer(goal, self.gateway, config)
+        response = await executor.direct_answer(
+            goal, self.gateway, config, trace_ctx=trace_ctx
+        )
         answer = (response.content or "").replace("[DONE]", "").replace("[done]", "").strip()
 
         tokens_used = response.usage.total_tokens if response.usage else 0
         if response.usage and self.budget_tracker:
             self.budget_tracker.add_usage(response.usage)
 
-        state = self._create_initial_state(goal, task_id)
+        state = self._create_initial_state(goal, task_id, run_id=effective_run_id)
         state = state.model_copy(
             update={
                 "status": ExecutionStatus.COMPLETED,
@@ -724,15 +736,19 @@ class Agent:
         goal: str,
         classification: IntentClassification,
         task_id: str | None,
+        *,
+        run_id: str | None = None,
     ) -> AgentState:
         """Fast path: one tool call + one LLM summary."""
         from arcana.routing.executor import DirectExecutor
 
+        effective_run_id = run_id or str(uuid4())
         if not self.tool_gateway:
             # No tool gateway available; fall through to normal loop
             # by creating initial state and returning via the full run path.
-            return await self._run_full_loop(goal, task_id=task_id)
+            return await self._run_full_loop(goal, task_id=task_id, run_id=effective_run_id)
 
+        trace_ctx = TraceContext(run_id=effective_run_id, task_id=task_id)
         executor = DirectExecutor()
         config = self._get_default_config()
         answer = await executor.single_tool_call(
@@ -742,9 +758,10 @@ class Agent:
             gateway=self.gateway,
             config=config,
             tool_gateway=self.tool_gateway,
+            trace_ctx=trace_ctx,
         )
 
-        state = self._create_initial_state(goal, task_id)
+        state = self._create_initial_state(goal, task_id, run_id=effective_run_id)
         state = state.model_copy(
             update={
                 "status": ExecutionStatus.COMPLETED,
@@ -759,9 +776,10 @@ class Agent:
         goal: str,
         *,
         task_id: str | None = None,
+        run_id: str | None = None,
     ) -> AgentState:
         """Run the full agent loop, bypassing intent routing."""
-        state = self._create_initial_state(goal, task_id)
+        state = self._create_initial_state(goal, task_id, run_id=run_id)
         # Re-enter run() with initial_state set, which skips routing
         return await self.run(goal, initial_state=state, task_id=task_id)
 
@@ -803,10 +821,12 @@ class Agent:
         self,
         goal: str,
         task_id: str | None,
+        *,
+        run_id: str | None = None,
     ) -> AgentState:
         """Create initial agent state."""
         return AgentState(
-            run_id=str(uuid4()),
+            run_id=run_id or str(uuid4()),
             task_id=task_id,
             goal=goal,
             max_steps=self.config.max_steps,

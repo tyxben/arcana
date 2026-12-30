@@ -119,9 +119,19 @@ async def execute_run(
     except (asyncio.CancelledError, KeyboardInterrupt) as exc:
         # Ensure partial budget is still tracked before re-raising
         logger.info("Run %s cancelled; recording partial budget.", run_id)
+        try:
+            exc_any: Any = exc
+            exc_any._arcana_run_id = run_id
+        except Exception:  # noqa: BLE001
+            pass
         await runtime._events.emit_run_error(run_id=run_id, error=exc)
         raise
     except Exception as exc:
+        try:
+            exc_any = exc
+            exc_any._arcana_run_id = run_id
+        except Exception:  # noqa: BLE001
+            pass
         await runtime._events.emit_run_error(run_id=run_id, error=exc)
         raise
     finally:
@@ -143,7 +153,7 @@ async def execute_run(
 
     await runtime._events.emit_run_end(
         run_id=run_id,
-        result=result,
+        result=result.model_copy(deep=True),
         stats=RunEndStats(
             total_turns=result.steps,
             total_tokens=result.tokens_used,

@@ -388,6 +388,7 @@ async def execute_batch(
                     output=str(exc),
                     success=False,
                     status="failed",
+                    run_id=str(getattr(exc, "_arcana_run_id", "")),
                 )
 
     # Copy each task dict so pop doesn't mutate caller's data
@@ -588,6 +589,9 @@ async def execute_resume(
     try:
         try:
             state = await agent.resume(run_id)
+        except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+            await runtime._events.emit_run_error(run_id=run_id, error=exc)
+            raise
         except Exception as exc:
             await runtime._events.emit_run_error(run_id=run_id, error=exc)
             raise
@@ -688,7 +692,7 @@ async def execute_resume(
 
     await runtime._events.emit_run_end(
         run_id=run_id,
-        result=result,
+        result=result.model_copy(deep=True),
         stats=RunEndStats(
             total_turns=result.steps,
             total_tokens=result.tokens_used,

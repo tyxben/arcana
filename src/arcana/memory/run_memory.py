@@ -101,6 +101,8 @@ class RunMemoryStore:
                 existing.content = content
                 existing.timestamp = datetime.now(UTC)
                 existing.importance = max(existing.importance, importance)
+                if run_id:
+                    existing.source_run_id = run_id
                 return
 
         fact = MemoryFact(

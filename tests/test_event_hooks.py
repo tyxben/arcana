@@ -155,7 +155,8 @@ class TestRuntimeEventEmission:
         end_ev = events[1]
         assert end_ev[0] == "run_end"
         assert end_ev[1]["run_id"] == "test-123"
-        assert end_ev[1]["result"] is result
+        assert end_ev[1]["result"] == result
+        assert end_ev[1]["result"] is not result
 
     @pytest.mark.asyncio
     async def test_run_emits_error_on_exception(self) -> None:

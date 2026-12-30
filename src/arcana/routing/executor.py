@@ -65,6 +65,8 @@ class DirectExecutor:
         gateway: ModelGatewayRegistry,
         config: ModelConfig,
         tool_gateway: ToolGateway,
+        *,
+        trace_ctx: TraceContext | None = None,
     ) -> str:
         """Execute one tool call, then summarise the result with one LLM call.
 
@@ -75,6 +77,7 @@ class DirectExecutor:
             gateway: Model gateway for LLM access.
             config: Model configuration to use.
             tool_gateway: Gateway for tool execution.
+            trace_ctx: Optional trace context for LLM and tool auditing.
 
         Returns:
             LLM summary incorporating the tool result.
@@ -82,13 +85,18 @@ class DirectExecutor:
         # Step 0: If no args provided, ask LLM to generate them
         if not tool_args:
             tool_args = await self._generate_tool_args(
-                goal, tool_name, gateway, config, tool_gateway
+                goal,
+                tool_name,
+                gateway,
+                config,
+                tool_gateway,
+                trace_ctx=trace_ctx,
             )
 
         # Step 1: Execute the tool
         call_id = uuid.uuid4().hex[:16]
         tool_call = ToolCall(id=call_id, name=tool_name, arguments=tool_args)
-        tool_result = await tool_gateway.call(tool_call)
+        tool_result = await tool_gateway.call(tool_call, trace_ctx=trace_ctx)
 
         # Step 2: Summarise the result
         summary_request = LLMRequest(
@@ -108,7 +116,9 @@ class DirectExecutor:
                 ),
             ]
         )
-        response = await gateway.generate(request=summary_request, config=config)
+        response = await gateway.generate(
+            request=summary_request, config=config, trace_ctx=trace_ctx
+        )
         return response.content or ""
 
     async def _generate_tool_args(
@@ -118,6 +128,8 @@ class DirectExecutor:
         gateway: ModelGatewayRegistry,
         config: ModelConfig,
         tool_gateway: ToolGateway,
+        *,
+        trace_ctx: TraceContext | None = None,
     ) -> dict[str, Any]:
         """Ask LLM to generate arguments for a tool call.
 
@@ -131,6 +143,7 @@ class DirectExecutor:
             gateway: Model gateway for LLM access.
             config: Model configuration to use.
             tool_gateway: Gateway for tool execution.
+            trace_ctx: Optional trace context for LLM auditing.
 
         Returns:
             Dict of tool arguments inferred by the LLM.
@@ -154,7 +167,9 @@ class DirectExecutor:
                 Message(role=MessageRole.USER, content=goal),
             ]
         )
-        arg_response = await gateway.generate(request=arg_request, config=config)
+        arg_response = await gateway.generate(
+            request=arg_request, config=config, trace_ctx=trace_ctx
+        )
 
         try:
             content = arg_response.content or "{}"

@@ -4,6 +4,25 @@ All notable changes to Arcana will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Unified canonical `run_id` across `Runtime.run()`, `Runtime.resume()`, `run_batch()`, and `RunMemoryStore`**:
+  - `RunSession.run()` now forwards its caller-assigned `self.run_id` on its first
+    execution and mints a fresh `run_id` on subsequent `run()` calls when a manual
+    `Session` is reused, preventing both dual-UUID drift between outer hooks and
+    inner `RunResult`/`TraceContext`/`StateSnapshot` records and checkpoint/trace
+    collisions across reused sessions.
+  - `execute_batch()` now preserves the failed run's `run_id` on caught exceptions;
+    `execute_resume()` now emits `error` hooks on `CancelledError`/`KeyboardInterrupt`;
+    `emit_run_end()` passes a deep copy of `RunResult` so observer hooks cannot
+    mutate returned results; `RunMemoryStore.store()` updates `source_run_id` on
+    deduplicated fact updates; and V1 `Agent` fast paths now propagate `TraceContext`
+    and reject conflicting `initial_state.run_id` vs `run_id`.
+  - *(Scope clarification: `ChatSession` intentionally emits session-level lifecycle
+    hooks under its stable `session_id` while per-turn `ChatResponse.run_id` carries
+    the turn's `run_id`; `Runtime.stream()` yields `StreamEvent` items directly
+    without emitting run-level `run_start`/`run_end` hooks.)*
+
 ## [1.6.0] - 2026-12-28
 
 > **Security, Constitutional Governance, & Architecture Convergence Release** —
