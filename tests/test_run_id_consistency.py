@@ -836,6 +836,7 @@ async def test_r3_batch_nested_error_hook_chat_run_start_cancel_and_stream_break
 @pytest.mark.asyncio
 async def test_r4_frozen_model_tuple_clone_llm_response_cancel_usage_and_stream_hooks() -> None:
     """Gate 5 R4 polish: frozen model + tuple isolation, llm_response cancel usage, stream hooks."""
+    import collections
     import threading
 
     from pydantic import BaseModel, ConfigDict, PrivateAttr
@@ -843,20 +844,31 @@ async def test_r4_frozen_model_tuple_clone_llm_response_cancel_usage_and_stream_
     from arcana._events import _safe_clone_for_observer
     from arcana.contracts.streaming import StreamEventType
 
-    # 1. Frozen BaseModel with uncopyable Lock + mutable list + tuple member stays isolated
+    # 1. Frozen BaseModel with uncopyable Lock + extra='allow' + private list + namedtuple stays isolated
+    Pair = collections.namedtuple("Pair", ["items", "tag"])
+
     class FrozenLocked(BaseModel):
-        model_config = ConfigDict(frozen=True)
+        model_config = ConfigDict(frozen=True, extra="allow")
         items: list[int]
         nested_tuple: tuple[list[int], ...] = ()
+        pair: Any = None
         _lock: object = PrivateAttr(default_factory=threading.Lock)
+        _priv_list: list[str] = PrivateAttr(default_factory=list)
 
-    orig = FrozenLocked(items=[7], nested_tuple=([1],))
+    orig = FrozenLocked(items=[7], nested_tuple=([1],), pair=Pair([3], "ok"), extra_list=[5])  # type: ignore[call-arg]
     c1 = _safe_clone_for_observer(orig)
     c2 = _safe_clone_for_observer(orig)
     c1.items.append(99)
     c1.nested_tuple[0].append(88)
+    c1.extra_list.append(99)
+    c1._priv_list.append("changed")
+    c1.pair.items.append(77)
+    assert isinstance(c1.pair, Pair) and c1.pair.tag == "ok"
     assert orig.items == [7] and c2.items == [7]
     assert orig.nested_tuple[0] == [1] and c2.nested_tuple[0] == [1]
+    assert orig.extra_list == [5] and c2.extra_list == [5]  # type: ignore[attr-defined]
+    assert orig._priv_list == [] and c2._priv_list == []
+    assert orig.pair.items == [3] and c2.pair.items == [3]
 
     # 2. Cancelling during async llm_response hook preserves reported provider tokens!
     rt_tok = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])

@@ -62,6 +62,24 @@ def _safe_clone_for_observer(
                         )
                     except Exception:  # noqa: BLE001
                         pass
+            extra = getattr(shallow, "__pydantic_extra__", None)
+            if isinstance(extra, dict):
+                cloned_extra = {
+                    k: _safe_clone_for_observer(v, _memo=memo) for k, v in extra.items()
+                }
+                try:
+                    object.__setattr__(shallow, "__pydantic_extra__", cloned_extra)
+                except Exception:  # noqa: BLE001
+                    pass
+            priv = getattr(shallow, "__pydantic_private__", None)
+            if isinstance(priv, dict):
+                cloned_priv = {
+                    k: _safe_clone_for_observer(v, _memo=memo) for k, v in priv.items()
+                }
+                try:
+                    object.__setattr__(shallow, "__pydantic_private__", cloned_priv)
+                except Exception:  # noqa: BLE001
+                    pass
             return shallow
 
     if isinstance(obj, list):
@@ -70,8 +88,11 @@ def _safe_clone_for_observer(
         cloned_list.extend(_safe_clone_for_observer(item, _memo=memo) for item in obj)
         return cloned_list
     if isinstance(obj, tuple):
-        # Tuples may wrap mutable items (e.g. BaseModel with list/Lock); rebuild tuple.
-        cloned_tuple = tuple(_safe_clone_for_observer(item, _memo=memo) for item in obj)
+        # Preserve namedtuple subclasses while recursively cloning mutable members.
+        items = [_safe_clone_for_observer(item, _memo=memo) for item in obj]
+        cloned_tuple = (
+            type(obj)(*items) if hasattr(type(obj), "_fields") else tuple(items)
+        )
         memo[obj_id] = cloned_tuple
         return cloned_tuple
     if isinstance(obj, dict):
