@@ -751,19 +751,6 @@ async def run_direct_answer_stream(
         raise
 
     response = normalize_zero_usage_response(response)
-
-    await agent._events.emit_llm_response(
-        run_id=run_id,
-        turn=1,
-        provider=config.provider,
-        model=response.model or config.model_id,
-        total_tokens=response.usage.total_tokens if response.usage else 0,
-        cached_tokens=response.usage.cached_tokens if response.usage else None,
-        latency_ms=int((time.monotonic() - llm_start) * 1000),
-        finish_reason=response.finish_reason or "",
-        success=True,
-    )
-
     answer = (response.content or "").strip()
 
     tokens_used = 0
@@ -784,7 +771,21 @@ async def run_direct_answer_stream(
         tokens_used=tokens_used,
         cost_usd=cost_usd,
     )
+    # Commit provider usage BEFORE awaiting async llm_response observers so
+    # cancellation inside an observer never drops already-billed tokens.
     agent._state = state
+
+    await agent._events.emit_llm_response(
+        run_id=run_id,
+        turn=1,
+        provider=config.provider,
+        model=response.model or config.model_id,
+        total_tokens=response.usage.total_tokens if response.usage else 0,
+        cached_tokens=response.usage.cached_tokens if response.usage else None,
+        latency_ms=int((time.monotonic() - llm_start) * 1000),
+        finish_reason=response.finish_reason or "",
+        success=True,
+    )
 
     await agent._events.emit_turn_end(
         run_id=run_id,

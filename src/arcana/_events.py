@@ -57,7 +57,9 @@ def _safe_clone_for_observer(
                 val = getattr(shallow, fname, None)
                 if val is not None and not isinstance(val, (str, int, float, bool, bytes)):
                     try:
-                        setattr(shallow, fname, _safe_clone_for_observer(val, _memo=memo))
+                        object.__setattr__(
+                            shallow, fname, _safe_clone_for_observer(val, _memo=memo)
+                        )
                     except Exception:  # noqa: BLE001
                         pass
             return shallow
@@ -67,6 +69,11 @@ def _safe_clone_for_observer(
         memo[obj_id] = cloned_list
         cloned_list.extend(_safe_clone_for_observer(item, _memo=memo) for item in obj)
         return cloned_list
+    if isinstance(obj, tuple):
+        # Tuples may wrap mutable items (e.g. BaseModel with list/Lock); rebuild tuple.
+        cloned_tuple = tuple(_safe_clone_for_observer(item, _memo=memo) for item in obj)
+        memo[obj_id] = cloned_tuple
+        return cloned_tuple
     if isinstance(obj, dict):
         cloned_dict: dict[Any, Any] = {}
         memo[obj_id] = cloned_dict
@@ -96,7 +103,9 @@ def _safe_clone_for_observer(
                 val = getattr(shallow, f.name, None)
                 if val is not None and not isinstance(val, (str, int, float, bool, bytes)):
                     try:
-                        setattr(shallow, f.name, _safe_clone_for_observer(val, _memo=memo))
+                        object.__setattr__(
+                            shallow, f.name, _safe_clone_for_observer(val, _memo=memo)
+                        )
                     except Exception:  # noqa: BLE001
                         pass
         return shallow

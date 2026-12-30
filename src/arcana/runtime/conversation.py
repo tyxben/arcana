@@ -125,6 +125,7 @@ class _LLMCallBox:
     """Mutable holder returned alongside streamed ``StreamEvent`` deltas."""
 
     response: LLMResponse | None = None
+    latency_ms: int = 0
 
 
 class ConversationAgent(_CheckpointHostMixin):
@@ -472,9 +473,10 @@ class ConversationAgent(_CheckpointHostMixin):
                 on_budget_exceeded=self._on_budget_exceeded,
                 turn_index=turn_index,
             )
-            # Commit billed usage BEFORE any yield or tool execution so early stream
-            # aclose() on step_complete or mid-tool cancellation never loses usage.
+            # Commit billed usage BEFORE observer hook, yield, or tool execution
+            # so cancellation inside an async llm_response hook never drops usage.
             self._state = state
+            await self._emit_settled_llm_response(run_id, config, turn_model_id, facts, llm_box)
             assessment = self._assess_turn(facts, state)
             self._trace_turn(facts, assessment, state)
             yield self._events.emit_step_complete(
@@ -795,18 +797,20 @@ class ConversationAgent(_CheckpointHostMixin):
             raise
 
         response = normalize_zero_usage_response(response)
+        out.response = response
+        out.latency_ms = int((time.monotonic() - llm_start) * 1000)
+
+    async def _emit_settled_llm_response(
+        self, run_id: str, config: ModelConfig, model_id: str, facts: TurnFacts, llm_box: _LLMCallBox
+    ) -> None:
         await self._events.emit_llm_response(
-            run_id=run_id,
-            turn=self._current_turn,
-            provider=config.provider,
-            model=response.model or config.model_id,
-            total_tokens=response.usage.total_tokens if response.usage else 0,
-            cached_tokens=response.usage.cached_tokens if response.usage else None,
-            latency_ms=int((time.monotonic() - llm_start) * 1000),
-            finish_reason=response.finish_reason or "",
+            run_id=run_id, turn=self._current_turn, provider=config.provider, model=model_id,
+            total_tokens=facts.usage.total_tokens if facts.usage else 0,
+            cached_tokens=facts.usage.cached_tokens if facts.usage else None,
+            latency_ms=llm_box.latency_ms,
+            finish_reason=(llm_box.response.finish_reason or "") if llm_box.response else "",
             success=True,
         )
-        out.response = response
 
     async def _execute_turn_tools(
         self,

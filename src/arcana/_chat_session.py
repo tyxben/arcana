@@ -456,6 +456,7 @@ class ChatSession:
         exhausted the message history is updated just like ``send()``.
         """
         from arcana.contracts.llm import Message, MessageRole
+        from arcana.contracts.streaming import StreamEventType
 
         # 1. Append user message to persistent history
         user_message = Message(role=MessageRole.USER, content=message)
@@ -467,20 +468,85 @@ class ChatSession:
 
         # 2. Build ConversationAgent for this send
         agent: Any = None
+        last_complete: StreamEvent | None = None
+        committed = False
+        rolled_up = False
+
+        async def _commit_stream_turn() -> None:
+            nonlocal committed, rolled_up
+            if committed:
+                return
+            state = getattr(agent, "_state", None) if agent is not None else None
+            turn_tokens = state.tokens_used if state else 0
+            turn_cost = state.cost_usd if state else 0.0
+            self._last_run_id = (state.run_id if state else None) or turn_run_id
+
+            if agent is not None:
+                final_msgs = getattr(agent, "final_messages", None)
+                if final_msgs:
+                    self._messages = final_msgs
+                answer = (
+                    state.working_memory.get("answer", "")
+                    if state
+                    else (last_complete.content or "" if last_complete else "")
+                )
+                self._sync_cognitive_state_from_agent(agent, answer=answer)
+            else:
+                answer = last_complete.content or "" if last_complete else ""
+
+            if not rolled_up:
+                self._total_tokens += turn_tokens
+                self._total_cost_usd += turn_cost
+                if hasattr(self._runtime, "_record_usage") and callable(
+                    self._runtime._record_usage
+                ):
+                    self._runtime._record_usage(turn_tokens, turn_cost)
+                rolled_up = True
+
+            self._trim_history()
+            committed = True
+
+            response = ChatResponse(
+                content=answer,
+                tokens_used=turn_tokens,
+                cost_usd=turn_cost,
+                context_report=state.last_context_report if state else None,
+                run_id=self._last_run_id,
+                stop_reason=(
+                    state.status.value
+                    if state is not None and getattr(state, "status", None) is not None
+                    else (last_complete.status if last_complete else None)
+                ),
+            )
+            await events.emit_run_end(
+                run_id=turn_run_id,
+                result=response,
+                stats=RunEndStats(
+                    total_turns=state.current_step if state else 0,
+                    total_tokens=turn_tokens,
+                    total_cost_usd=turn_cost,
+                ),
+            )
 
         # 3. Stream events from agent. Same rollback as send(): the agent
         # works on a copy of the history, so an abort mid-stream — error,
         # cancellation, or the consumer closing the generator before
         # completion — leaves exactly one mutation, the appended user
-        # message. Roll it back so it cannot dangle unanswered.
-        rolled_up = False
+        # message. Roll it back so it cannot dangle unanswered. If the
+        # consumer closes immediately after receiving RUN_COMPLETE, commit
+        # the completed turn and emit run_end.
         try:
             await events.emit_run_start(run_id=turn_run_id, goal=message)
             agent = self._build_agent(message)
             async for event in _invoke_astream(agent, message, run_id=turn_run_id):
+                if event.event_type == StreamEventType.RUN_COMPLETE:
+                    last_complete = event
                 yield event
         except GeneratorExit:
-            # Consumer closed the generator early: roll back unanswered turn
+            if last_complete is not None:
+                await _commit_stream_turn()
+                raise
+            # Consumer closed the generator BEFORE completion: roll back unanswered turn
             # and record partial usage, without emitting an error event.
             if not rolled_up and agent is not None:
                 partial_state = getattr(agent, "_state", None)
@@ -529,48 +595,8 @@ class ChatSession:
             await events.emit_run_error(run_id=turn_run_id, error=exc)
             raise
 
-        # 4. Update persistent state
-        state = agent._state
-        turn_tokens = state.tokens_used if state else 0
-        turn_cost = state.cost_usd if state else 0.0
-        self._last_run_id = (state.run_id if state else None) or turn_run_id
-
-        self._messages = agent.final_messages
-        answer = state.working_memory.get("answer", "") if state else ""
-        self._sync_cognitive_state_from_agent(agent, answer=answer)
-
-        self._total_tokens += turn_tokens
-        self._total_cost_usd += turn_cost
-        if hasattr(self._runtime, "_record_usage") and callable(
-            self._runtime._record_usage
-        ):
-            self._runtime._record_usage(turn_tokens, turn_cost)
-        rolled_up = True
-
-        # 5. Trim history
-        self._trim_history()
-
-        response = ChatResponse(
-            content=answer,
-            tokens_used=turn_tokens,
-            cost_usd=turn_cost,
-            context_report=state.last_context_report if state else None,
-            run_id=self._last_run_id,
-            stop_reason=(
-                state.status.value
-                if state is not None and getattr(state, "status", None) is not None
-                else None
-            ),
-        )
-        await events.emit_run_end(
-            run_id=turn_run_id,
-            result=response,
-            stats=RunEndStats(
-                total_turns=state.current_step if state else 0,
-                total_tokens=turn_tokens,
-                total_cost_usd=turn_cost,
-            ),
-        )
+        # 4. Update persistent state and emit run_end
+        await _commit_stream_turn()
 
     # ------------------------------------------------------------------
     # Agent builder

@@ -831,3 +831,95 @@ async def test_r3_batch_nested_error_hook_chat_run_start_cancel_and_stream_break
         await gen.aclose()
     assert [n for n, _ in ev_names] == ["run_start", "run_end"]
     assert ev_names[0][1] == ev_names[1][1]
+
+
+@pytest.mark.asyncio
+async def test_r4_frozen_model_tuple_clone_llm_response_cancel_usage_and_stream_hooks() -> None:
+    """Gate 5 R4 polish: frozen model + tuple isolation, llm_response cancel usage, stream hooks."""
+    import threading
+
+    from pydantic import BaseModel, ConfigDict, PrivateAttr
+
+    from arcana._events import _safe_clone_for_observer
+    from arcana.contracts.streaming import StreamEventType
+
+    # 1. Frozen BaseModel with uncopyable Lock + mutable list + tuple member stays isolated
+    class FrozenLocked(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        items: list[int]
+        nested_tuple: tuple[list[int], ...] = ()
+        _lock: object = PrivateAttr(default_factory=threading.Lock)
+
+    orig = FrozenLocked(items=[7], nested_tuple=([1],))
+    c1 = _safe_clone_for_observer(orig)
+    c2 = _safe_clone_for_observer(orig)
+    c1.items.append(99)
+    c1.nested_tuple[0].append(88)
+    assert orig.items == [7] and c2.items == [7]
+    assert orig.nested_tuple[0] == [1] and c2.nested_tuple[0] == [1]
+
+    # 2. Cancelling during async llm_response hook preserves reported provider tokens!
+    rt_tok = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    resp_70 = _text_resp("answer", tokens=55)
+    expected_tokens = resp_70.usage.total_tokens if resp_70.usage else 0
+    assert expected_tokens == 70
+    _attach_scripted_provider(rt_tok, [resp_70])
+
+    async def _slow_llm_resp(**_kw: Any) -> None:
+        await asyncio.sleep(5)
+
+    rt_tok.on("llm_response", _slow_llm_resp)
+    async with rt_tok.chat() as ch:
+        task = asyncio.create_task(ch.send("count my tokens"))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert ch.total_tokens == expected_tokens
+        assert rt_tok.tokens_used == expected_tokens
+
+    # 3. Cancelling Runtime.stream() during async run_start emits error hook with same run_id
+    rt_st = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    _attach_scripted_provider(rt_st, [_text_resp("never")])
+    st_seen: list[tuple[str, str]] = []
+
+    async def _slow_start(**kw: Any) -> None:
+        st_seen.append(("run_start", str(kw["run_id"])))
+        await asyncio.sleep(5)
+
+    rt_st.on("run_start", _slow_start)
+    rt_st.on("error", _record_hook(st_seen, "error"))
+
+    async def _consume() -> None:
+        async for _ in rt_st.stream("cancel-start", auto_route=False):
+            pass
+
+    t_st = asyncio.create_task(_consume())
+    await asyncio.sleep(0.05)
+    t_st.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_st
+    assert [n for n, _ in st_seen] == ["run_start", "error"]
+    assert st_seen[0][1] == st_seen[1][1]
+
+    # 4. Closing ChatSession.stream() immediately on RUN_COMPLETE commits the turn & emits run_end
+    rt_cs = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    resp_chat = _text_resp("chat-complete", tokens=25)
+    expected_chat_tokens = resp_chat.usage.total_tokens if resp_chat.usage else 0
+    _attach_scripted_provider(rt_cs, [resp_chat])
+    cs_hooks: list[tuple[str, str]] = []
+    rt_cs.on("run_start", _record_hook(cs_hooks, "run_start"))
+    rt_cs.on("run_end", _record_hook(cs_hooks, "run_end"))
+
+    async with rt_cs.chat() as ch2:
+        g = ch2.stream("hello")
+        try:
+            async for ev in g:
+                if ev.event_type == StreamEventType.RUN_COMPLETE:
+                    break
+        finally:
+            await g.aclose()
+        assert ch2.total_tokens == expected_chat_tokens
+        assert len(ch2._messages) >= 2
+        assert [n for n, _ in cs_hooks] == ["run_start", "run_end"]
+        assert cs_hooks[0][1] == cs_hooks[1][1]

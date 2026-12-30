@@ -182,18 +182,7 @@ async def stream_runtime_run(
     )
 
     run_id = str(uuid4())
-    await runtime._events.emit_run_start(run_id=run_id, goal=goal)
-
-    astream_fn = agent.astream
-    accepts_run_id = False
-    try:
-        sig = inspect.signature(astream_fn)
-        accepts_run_id = "run_id" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
-    except (TypeError, ValueError):
-        accepts_run_id = True
-    agent_stream = astream_fn(goal, run_id=run_id) if accepts_run_id else astream_fn(goal)
+    agent_stream: Any = None
     last_complete: StreamEvent | None = None
     completed_normally = False
     errored = False
@@ -247,6 +236,17 @@ async def stream_runtime_run(
         )
 
     try:
+        await runtime._events.emit_run_start(run_id=run_id, goal=goal)
+        astream_fn = agent.astream
+        accepts_run_id = False
+        try:
+            sig = inspect.signature(astream_fn)
+            accepts_run_id = "run_id" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_run_id = True
+        agent_stream = astream_fn(goal, run_id=run_id) if accepts_run_id else astream_fn(goal)
         async for event in agent_stream:
             if (
                 event.event_type == StreamEventType.RUN_COMPLETE
@@ -271,9 +271,10 @@ async def stream_runtime_run(
         raise
     finally:
         try:
-            aclose = getattr(agent_stream, "aclose", None)
-            if aclose is not None:
-                await aclose()
+            if agent_stream is not None:
+                aclose = getattr(agent_stream, "aclose", None)
+                if aclose is not None:
+                    await aclose()
         finally:
             _record_partial_usage()
             if not errored and (completed_normally or last_complete is not None):
