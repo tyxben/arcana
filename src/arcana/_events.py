@@ -24,43 +24,81 @@ logger = logging.getLogger(__name__)
 EventCallback = Callable[..., Any]
 
 
-def _safe_clone_for_observer(obj: Any) -> Any:
+def _safe_clone_for_observer(
+    obj: Any, *, _memo: dict[int, Any] | None = None
+) -> Any:
     """Return an observer-isolated copy without crashing on uncopyable fields.
 
     Tries deep copy first; if an attribute (e.g., a Pydantic ``PrivateAttr``
     holding a ``threading.Lock``) is not deep-copyable, falls back to a shallow
-    copy while cloning mutable top-level containers so observer mutations
-    cannot leak back to the caller or sibling observers.
+    copy and recursively clones field values (including nested ``BaseModel``,
+    dataclasses, and mutable containers) with a ``memo`` map so shared internal
+    references preserve identity within the clone without ever aliasing the
+    caller's original object.
     """
     if obj is None or isinstance(obj, (str, int, float, bool, bytes)):
         return obj
+    memo = _memo if _memo is not None else {}
+    obj_id = id(obj)
+    if obj_id in memo:
+        return memo[obj_id]
+
     model_copy = getattr(obj, "model_copy", None)
     if callable(model_copy):
         try:
-            return model_copy(deep=True)
+            cloned = model_copy(deep=True)
+            memo[obj_id] = cloned
+            return cloned
         except (TypeError, RecursionError):
             shallow = model_copy(deep=False)
+            memo[obj_id] = shallow
             fields = getattr(type(shallow), "model_fields", None) or {}
             for fname in fields:
                 val = getattr(shallow, fname, None)
-                if isinstance(val, (list, dict, set)):
+                if val is not None and not isinstance(val, (str, int, float, bool, bytes)):
                     try:
-                        setattr(shallow, fname, copy.deepcopy(val))
-                    except (TypeError, RecursionError):
-                        setattr(shallow, fname, copy.copy(val))
+                        setattr(shallow, fname, _safe_clone_for_observer(val, _memo=memo))
+                    except Exception:  # noqa: BLE001
+                        pass
             return shallow
+
+    if isinstance(obj, list):
+        cloned_list: list[Any] = []
+        memo[obj_id] = cloned_list
+        cloned_list.extend(_safe_clone_for_observer(item, _memo=memo) for item in obj)
+        return cloned_list
+    if isinstance(obj, dict):
+        cloned_dict: dict[Any, Any] = {}
+        memo[obj_id] = cloned_dict
+        for k, v in obj.items():
+            cloned_dict[k] = _safe_clone_for_observer(v, _memo=memo)
+        return cloned_dict
+    if isinstance(obj, set):
+        cloned_set: set[Any] = set()
+        memo[obj_id] = cloned_set
+        for item in obj:
+            cloned_set.add(_safe_clone_for_observer(item, _memo=memo))
+        return cloned_set
+
     try:
-        return copy.deepcopy(obj)
+        cloned = copy.deepcopy(obj)
+        memo[obj_id] = cloned
+        return cloned
     except (TypeError, RecursionError):
-        shallow = copy.copy(obj)
+        try:
+            shallow = copy.copy(obj)
+        except (TypeError, RecursionError):
+            memo[obj_id] = obj
+            return obj
+        memo[obj_id] = shallow
         if dataclasses.is_dataclass(shallow):
             for f in dataclasses.fields(shallow):
                 val = getattr(shallow, f.name, None)
-                if isinstance(val, (list, dict, set)):
+                if val is not None and not isinstance(val, (str, int, float, bool, bytes)):
                     try:
-                        setattr(shallow, f.name, copy.deepcopy(val))
-                    except (TypeError, RecursionError):
-                        setattr(shallow, f.name, copy.copy(val))
+                        setattr(shallow, f.name, _safe_clone_for_observer(val, _memo=memo))
+                    except Exception:  # noqa: BLE001
+                        pass
         return shallow
 
 

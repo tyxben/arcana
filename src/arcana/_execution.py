@@ -35,22 +35,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Per-task ContextVar tracking the active/last execute_run run_id so callers
-# like execute_batch can attribute failures without mutating foreign or
-# singleton exception instances across concurrent tasks.
-_LAST_RUN_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "_arcana_last_run_id", default=""
+# Per-task ContextVar holding a single-write batch attribution slot so
+# execute_batch captures the outermost failing task's run_id without mutating
+# exception instances and without being overwritten by nested runtime.run()
+# calls inside tools or async error hooks.
+_BATCH_RUN_ID_SLOT: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "_arcana_batch_run_id_slot", default=None
 )
 
 
-def reset_last_run_id() -> None:
-    """Clear the per-task run_id tracker before launching a guarded run."""
-    _LAST_RUN_ID.set("")
-
-
-def get_last_run_id() -> str:
-    """Return the most recent run_id started in the current asyncio task."""
-    return _LAST_RUN_ID.get()
+def begin_batch_run_id_capture() -> list[str]:
+    """Attach a fresh single-write capture slot to the current asyncio task."""
+    slot = [""]
+    _BATCH_RUN_ID_SLOT.set(slot)
+    return slot
 
 
 async def execute_run(
@@ -129,7 +127,9 @@ async def execute_run(
     )
 
     run_id = getattr(session, "run_id", "unknown")
-    _LAST_RUN_ID.set(run_id)
+    slot = _BATCH_RUN_ID_SLOT.get()
+    if slot is not None and not slot[0]:
+        slot[0] = run_id
     await runtime._events.emit_run_start(run_id=run_id, goal=goal)
 
     result: RunResult | None = None

@@ -275,11 +275,11 @@ class ChatSession:
         # stream events, and ChatResponse.run_id all share a single UUID.
         turn_run_id = str(uuid4())
         events = self._runtime._events
-        await events.emit_run_start(run_id=turn_run_id, goal=message)
 
         agent: Any = None
         rolled_up = False
         try:
+            await events.emit_run_start(run_id=turn_run_id, goal=message)
             # 2. Build ConversationAgent for this send()
             response_format_schema: dict[str, Any] | None = (
                 response_format.model_json_schema()
@@ -464,7 +464,6 @@ class ChatSession:
 
         turn_run_id = str(uuid4())
         events = self._runtime._events
-        await events.emit_run_start(run_id=turn_run_id, goal=message)
 
         # 2. Build ConversationAgent for this send
         agent: Any = None
@@ -476,6 +475,7 @@ class ChatSession:
         # message. Roll it back so it cannot dangle unanswered.
         rolled_up = False
         try:
+            await events.emit_run_start(run_id=turn_run_id, goal=message)
             agent = self._build_agent(message)
             async for event in _invoke_astream(agent, message, run_id=turn_run_id):
                 yield event

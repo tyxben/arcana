@@ -654,9 +654,17 @@ async def test_non_deepcopyable_structured_output_and_sibling_observer_isolation
     def _obs1(**kw: Any) -> None:
         kw["result"].run_id = "mutated-by-obs1"
         kw["result"].output = "mutated"
+        if kw["result"].parsed is not None:
+            kw["result"].parsed.value = 999
 
     def _obs2(**kw: Any) -> None:
-        obs2_seen.append((kw["result"].run_id, kw["result"].output))
+        obs2_seen.append(
+            (
+                kw["result"].run_id,
+                kw["result"].output,
+                kw["result"].parsed.value if kw["result"].parsed is not None else None,
+            )
+        )
 
     rt_two_hooks.on("run_end", _obs1)
     rt_two_hooks.on("run_end", _obs2)
@@ -666,6 +674,7 @@ async def test_non_deepcopyable_structured_output_and_sibling_observer_isolation
     assert len(obs2_seen) == 1
     assert obs2_seen[0][0] == res2.run_id
     assert obs2_seen[0][1] != "mutated"
+    assert obs2_seen[0][2] == 9
 
 
 @pytest.mark.asyncio
@@ -762,3 +771,63 @@ async def test_runtime_stream_and_chat_stream_emit_unified_lifecycle_hooks() -> 
     expected_chat_rid = next(iter(chat_rids))
     assert [n for n, _ in seen_rt] == ["run_start", "turn_start", "turn_end", "run_end"]
     assert {rid for _, rid in seen_rt} == {expected_chat_rid}
+
+
+@pytest.mark.asyncio
+async def test_r3_batch_nested_error_hook_chat_run_start_cancel_and_stream_break_complete() -> None:
+    """Gate 5 R3 polish: nested error-hook run, cancel during run_start, and break at RUN_COMPLETE."""
+    # 1. Nested runtime.run() inside async error hook must NEVER overwrite outer batch run_id
+    outer_rt = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    inner_rt = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    _attach_scripted_provider(outer_rt, [RuntimeError("outer-boom")])
+    _attach_scripted_provider(inner_rt, [_text_resp("inner-ok")])
+
+    outer_starts: list[str] = []
+    outer_rt.on("run_start", lambda **kw: outer_starts.append(str(kw["run_id"])))
+
+    async def _nested_on_err(**_kw: Any) -> None:
+        await inner_rt.run("nested cleanup", auto_route=False)
+
+    outer_rt.on("error", _nested_on_err)
+    batch = await outer_rt.run_batch([{"goal": "outer", "auto_route": False}])
+    assert batch.failed == 1
+    assert len(outer_starts) == 1
+    assert batch.results[0].run_id == outer_starts[0]
+
+    # 2. Cancelling ChatSession.send() during async run_start hook rolls back dangling user message
+    rt_chat = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    _attach_scripted_provider(rt_chat, [_text_resp("never")])
+
+    async def _slow_start(**_kw: Any) -> None:
+        await asyncio.sleep(5)
+
+    rt_chat.on("run_start", _slow_start)
+    async with rt_chat.chat() as c:
+        before_msgs = len(c._messages)
+        before_turns = c._turn_count
+        task = asyncio.create_task(c.send("dangling"))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(c._messages) == before_msgs
+        assert c._turn_count == before_turns
+
+    # 3. Breaking out of Runtime.stream() immediately on RUN_COMPLETE still emits run_end
+    from arcana.contracts.streaming import StreamEventType
+
+    rt_s = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    _attach_scripted_provider(rt_s, [_text_resp("done")])
+    ev_names: list[tuple[str, str]] = []
+    rt_s.on("run_start", _record_hook(ev_names, "run_start"))
+    rt_s.on("run_end", _record_hook(ev_names, "run_end"))
+
+    gen = rt_s.stream("hi", auto_route=False)
+    try:
+        async for ev in gen:
+            if ev.event_type == StreamEventType.RUN_COMPLETE:
+                break
+    finally:
+        await gen.aclose()
+    assert [n for n, _ in ev_names] == ["run_start", "run_end"]
+    assert ev_names[0][1] == ev_names[1][1]

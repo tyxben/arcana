@@ -196,6 +196,7 @@ async def stream_runtime_run(
     agent_stream = astream_fn(goal, run_id=run_id) if accepts_run_id else astream_fn(goal)
     last_complete: StreamEvent | None = None
     completed_normally = False
+    errored = False
     usage_recorded = False
 
     def _record_partial_usage() -> None:
@@ -207,37 +208,7 @@ async def stream_runtime_run(
             runtime._record_usage(st.tokens_used, st.cost_usd)
             usage_recorded = True
 
-    try:
-        async for event in agent_stream:
-            if (
-                event.event_type == StreamEventType.RUN_COMPLETE
-                and response_format is not None
-                and event.status == "completed"
-            ):
-                event = await runtime._validate_stream_structured_output(
-                    event,
-                    response_format=response_format,
-                    on_parse_error=on_parse_error,
-                )
-            if event.event_type == StreamEventType.RUN_COMPLETE:
-                last_complete = event
-            yield event
-        completed_normally = True
-    except GeneratorExit:
-        raise
-    except (asyncio.CancelledError, KeyboardInterrupt, Exception) as exc:
-        _record_partial_usage()
-        await runtime._events.emit_run_error(run_id=run_id, error=exc)
-        raise
-    finally:
-        try:
-            aclose = getattr(agent_stream, "aclose", None)
-            if aclose is not None:
-                await aclose()
-        finally:
-            _record_partial_usage()
-
-    if completed_normally:
+    async def _emit_stream_run_end() -> None:
         state = getattr(agent, "_state", None)
         status_str = (
             (last_complete.status if last_complete and last_complete.status else None)
@@ -274,3 +245,36 @@ async def stream_runtime_run(
                 total_cost_usd=cost_usd,
             ),
         )
+
+    try:
+        async for event in agent_stream:
+            if (
+                event.event_type == StreamEventType.RUN_COMPLETE
+                and response_format is not None
+                and event.status == "completed"
+            ):
+                event = await runtime._validate_stream_structured_output(
+                    event,
+                    response_format=response_format,
+                    on_parse_error=on_parse_error,
+                )
+            if event.event_type == StreamEventType.RUN_COMPLETE:
+                last_complete = event
+            yield event
+        completed_normally = True
+    except GeneratorExit:
+        raise
+    except (asyncio.CancelledError, KeyboardInterrupt, Exception) as exc:
+        errored = True
+        _record_partial_usage()
+        await runtime._events.emit_run_error(run_id=run_id, error=exc)
+        raise
+    finally:
+        try:
+            aclose = getattr(agent_stream, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        finally:
+            _record_partial_usage()
+            if not errored and (completed_normally or last_complete is not None):
+                await _emit_stream_run_end()

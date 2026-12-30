@@ -376,18 +376,18 @@ async def execute_batch(
     semaphore = asyncio.Semaphore(concurrency)
 
     async def _guarded_run(task: dict[str, Any]) -> RunResult:
-        from arcana._execution import get_last_run_id, reset_last_run_id
+        from arcana._execution import begin_batch_run_id_capture
 
         goal = task.pop("goal") if "goal" in task else task.get("goal", "")
         # Rebuild task dict without 'goal' for kwargs
         kwargs = {k: v for k, v in task.items() if k != "goal"}
         async with semaphore:
-            reset_last_run_id()
+            run_id_slot = begin_batch_run_id_capture()
             try:
                 return await runtime.run(goal, **kwargs)
             except Exception as exc:
                 logger.warning("Batch task failed: %s", exc)
-                failed_run_id = get_last_run_id() or str(
+                failed_run_id = run_id_slot[0] or str(
                     getattr(exc, "_arcana_run_id", "")
                 )
                 return RunResult(
