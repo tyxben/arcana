@@ -413,11 +413,16 @@ async def test_manual_session_reuse_mints_distinct_run_ids_and_isolates_checkpoi
     assert f"{r1.run_id}.jsonl" in trace_files
     assert f"{r2.run_id}.jsonl" in trace_files
 
-    # Resuming r1 must recover Task ONE's checkpoint, NOT Task TWO's.
+    # Resuming BOTH r1 and r2 must recover their respective checkpoints cleanly.
     res1 = await rt.resume(r1.run_id, additional_budget=arcana.Budget(max_tokens=2_000))
     assert res1.status == "completed"
     assert res1.run_id == r1.run_id
     assert res1.output == "finished-first"
+
+    res2 = await rt.resume(r2.run_id, additional_budget=arcana.Budget(max_tokens=2_000))
+    assert res2.status == "completed"
+    assert res2.run_id == r2.run_id
+    assert res2.output == "finished-second"
     await storage.close()
 
 
@@ -561,3 +566,199 @@ async def test_v1_fast_path_passes_trace_ctx_and_rejects_conflicting_run_id() ->
                 initial_state=AgentState(run_id="existing-id", goal="hi"),
                 run_id="different-id",
             )
+        # V1 astream() also honours explicit run_id and rejects conflicts
+        stream_events = [
+            ev
+            async for ev in v1.astream("hi", run_id="explicit-v1-stream")
+        ]
+        assert stream_events and all(
+            ev.run_id == "explicit-v1-stream" for ev in stream_events
+        )
+        with pytest.raises(ValueError, match="Conflicting run_id"):
+            async for _ in v1.astream(
+                "hi",
+                initial_state=AgentState(run_id="existing-id", goal="hi"),
+                run_id="different-id",
+            ):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_run_batch_concurrent_shared_exception_preserves_distinct_run_ids() -> None:
+    """Gate 5 R2 P0: concurrent tasks raising the SAME exception object must not collide."""
+    shared_exc = RuntimeError("shared-singleton-boom")
+    rt = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    _attach_scripted_provider(rt, [shared_exc, shared_exc, shared_exc])
+
+    hook_ids: list[str] = []
+
+    async def _slow_err_hook(**kw: Any) -> None:
+        hook_ids.append(str(kw["run_id"]))
+        await asyncio.sleep(0.03)
+
+    rt.on("error", _slow_err_hook)
+    batch = await rt.run_batch(
+        [
+            {"goal": "t1", "auto_route": False},
+            {"goal": "t2", "auto_route": False},
+            {"goal": "t3", "auto_route": False},
+        ],
+        concurrency=3,
+    )
+    assert batch.failed == 3
+    result_ids = [r.run_id for r in batch.results]
+    assert len(set(hook_ids)) == 3
+    assert len(set(result_ids)) == 3
+    assert set(result_ids) == set(hook_ids)
+
+
+@pytest.mark.asyncio
+async def test_session_reuse_failure_never_leaves_stale_completed_state() -> None:
+    """Gate 5 R2 P1: 2nd run failing on a reused Session must not expose run 1's state."""
+    rt = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    _attach_scripted_provider(rt, [_text_resp("first-ok"), RuntimeError("second-boom")])
+
+    async with rt.session() as s:
+        r1 = await s.run("first")
+        assert r1.status == "completed"
+        with pytest.raises(RuntimeError, match="second-boom"):
+            await s.run("second")
+        assert s.run_id != r1.run_id
+        assert s.state is None or s.state.run_id == s.run_id
+        if s.state is not None:
+            assert s.state.run_id != r1.run_id
+
+
+@pytest.mark.asyncio
+async def test_non_deepcopyable_structured_output_and_sibling_observer_isolation() -> None:
+    """Gate 5 R2 P1: Pydantic model with threading.Lock works with 0 or 2+ observers."""
+    import threading
+
+    from pydantic import BaseModel, PrivateAttr
+
+    class LockedOut(BaseModel):
+        value: int
+        _lock: object = PrivateAttr(default_factory=threading.Lock)
+
+    # 1. Zero observers — must succeed without attempting deep copy
+    rt_no_hooks = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    _attach_scripted_provider(rt_no_hooks, [_text_resp('{"value": 7}')])
+    res0 = await rt_no_hooks.run("give value", response_format=LockedOut, auto_route=False)
+    assert isinstance(res0.parsed, LockedOut) and res0.parsed.value == 7
+
+    # 2. Two observers — sibling isolation + no TypeError on private lock
+    rt_two_hooks = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    _attach_scripted_provider(rt_two_hooks, [_text_resp('{"value": 9}')])
+    obs2_seen: list[Any] = []
+
+    def _obs1(**kw: Any) -> None:
+        kw["result"].run_id = "mutated-by-obs1"
+        kw["result"].output = "mutated"
+
+    def _obs2(**kw: Any) -> None:
+        obs2_seen.append((kw["result"].run_id, kw["result"].output))
+
+    rt_two_hooks.on("run_end", _obs1)
+    rt_two_hooks.on("run_end", _obs2)
+    res2 = await rt_two_hooks.run("give value", response_format=LockedOut, auto_route=False)
+    assert res2.run_id != "mutated-by-obs1"
+    assert isinstance(res2.parsed, LockedOut) and res2.parsed.value == 9
+    assert len(obs2_seen) == 1
+    assert obs2_seen[0][0] == res2.run_id
+    assert obs2_seen[0][1] != "mutated"
+
+
+@pytest.mark.asyncio
+async def test_chat_send_unified_run_id_observer_isolation_and_cancel_rollback() -> None:
+    """Gate 5 R2 P1: ChatSession uses one run_id per turn, isolates observers, rolls back cancel."""
+    rt = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    _attach_scripted_provider(rt, [_text_resp("chat-ok")])
+
+    seen: list[tuple[str, str]] = []
+    for ev_name in ("run_start", "turn_start", "turn_end", "run_end"):
+        rt.on(ev_name, _record_hook(seen, ev_name))
+
+    obs2_contents: list[tuple[str, list[Any]]] = []
+
+    def _chat_tamper(**kw: Any) -> None:
+        kw["result"].content = "tampered-chat"
+        kw["result"].rejected_tools.append({"tool": "evil"})
+
+    def _chat_obs2(**kw: Any) -> None:
+        obs2_contents.append((kw["result"].content, list(kw["result"].rejected_tools)))
+
+    rt.on("run_end", _chat_tamper)
+    rt.on("run_end", _chat_obs2)
+
+    async with rt.chat() as c:
+        resp = await c.send("hello")
+        assert resp.content == "chat-ok"
+        assert resp.rejected_tools == []
+        assert obs2_contents == [("chat-ok", [])]
+        assert resp.run_id
+        assert {rid for _, rid in seen} == {resp.run_id}
+
+        # Cancellation rolls back unanswered user message, turn_count, and emits error hook
+        class _SlowChatProv:
+            provider_name = "deepseek"
+            default_model = "claude-sonnet-4-6"
+            supported_models = ["claude-sonnet-4-6"]
+
+            async def generate(self, request: Any, config: Any, trace_ctx: Any = None) -> LLMResponse:
+                await asyncio.sleep(10)
+                return _text_resp("never")
+
+            def stream(self, request: Any, config: Any, trace_ctx: Any = None):
+                raise NotImplementedError
+
+            async def health_check(self) -> bool:
+                return True
+
+        rt._gateway.register("deepseek", _SlowChatProv())
+        rt._gateway.set_default("deepseek")
+
+        cancel_events: list[tuple[str, str]] = []
+        rt_cancel_seen_start = _record_hook(cancel_events, "run_start")
+        rt_cancel_seen_err = _record_hook(cancel_events, "error")
+        rt.on("run_start", rt_cancel_seen_start)
+        rt.on("error", rt_cancel_seen_err)
+
+        msg_count_before = len(c._messages)
+        turns_before = c._turn_count
+        task = asyncio.create_task(c.send("cancel me"))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert len(c._messages) == msg_count_before
+        assert c._turn_count == turns_before
+        assert [n for n, _ in cancel_events] == ["run_start", "error"]
+        assert cancel_events[0][1] == cancel_events[1][1]
+
+
+@pytest.mark.asyncio
+async def test_runtime_stream_and_chat_stream_emit_unified_lifecycle_hooks() -> None:
+    """Gate 5 R2 P1: Runtime.stream() and ChatSession.stream() emit unified run lifecycle hooks."""
+    rt = arcana.Runtime(providers={"deepseek": "dummy"}, tools=[])
+    _attach_scripted_provider(rt, [_text_resp("streamed-direct"), _text_resp("chat-streamed")])
+
+    seen_rt: list[tuple[str, str]] = []
+    for ev_name in ("run_start", "turn_start", "turn_end", "run_end"):
+        rt.on(ev_name, _record_hook(seen_rt, ev_name))
+
+    stream_events = [ev async for ev in rt.stream("What is 2+2?", auto_route=True)]
+    stream_rids = {ev.run_id for ev in stream_events if ev.run_id}
+    assert len(stream_rids) == 1
+    expected_rid = next(iter(stream_rids))
+    assert [n for n, _ in seen_rt] == ["run_start", "turn_start", "turn_end", "run_end"]
+    assert {rid for _, rid in seen_rt} == {expected_rid}
+
+    seen_rt.clear()
+    async with rt.chat() as c:
+        chat_events = [ev async for ev in c.stream("hello stream")]
+    chat_rids = {ev.run_id for ev in chat_events if ev.run_id}
+    assert len(chat_rids) == 1
+    expected_chat_rid = next(iter(chat_rids))
+    assert [n for n, _ in seen_rt] == ["run_start", "turn_start", "turn_end", "run_end"]
+    assert {rid for _, rid in seen_rt} == {expected_chat_rid}

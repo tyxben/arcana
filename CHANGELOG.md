@@ -6,22 +6,29 @@ All notable changes to Arcana will be documented in this file.
 
 ### Fixed
 
-- **Unified canonical `run_id` across `Runtime.run()`, `Runtime.resume()`, `run_batch()`, and `RunMemoryStore`**:
+- **Unified canonical `run_id` and lifecycle consistency across all Runtime entry points**:
   - `RunSession.run()` now forwards its caller-assigned `self.run_id` on its first
-    execution and mints a fresh `run_id` on subsequent `run()` calls when a manual
-    `Session` is reused, preventing both dual-UUID drift between outer hooks and
-    inner `RunResult`/`TraceContext`/`StateSnapshot` records and checkpoint/trace
-    collisions across reused sessions.
-  - `execute_batch()` now preserves the failed run's `run_id` on caught exceptions;
-    `execute_resume()` now emits `error` hooks on `CancelledError`/`KeyboardInterrupt`;
-    `emit_run_end()` passes a deep copy of `RunResult` so observer hooks cannot
-    mutate returned results; `RunMemoryStore.store()` updates `source_run_id` on
-    deduplicated fact updates; and V1 `Agent` fast paths now propagate `TraceContext`
-    and reject conflicting `initial_state.run_id` vs `run_id`.
-  - *(Scope clarification: `ChatSession` intentionally emits session-level lifecycle
-    hooks under its stable `session_id` while per-turn `ChatResponse.run_id` carries
-    the turn's `run_id`; `Runtime.stream()` yields `StreamEvent` items directly
-    without emitting run-level `run_start`/`run_end` hooks.)*
+    execution, mints a fresh `run_id` on subsequent `run()` calls when a manual
+    `Session` is reused, and resets stale `self.state = None` before starting each
+    run so failures never expose a prior run's `COMPLETED` state.
+  - `execute_batch()` now tracks the failing task's `run_id` via an isolated
+    per-task `ContextVar` rather than mutating exception objects, preventing
+    `run_id` collisions when concurrent tasks raise the same exception instance.
+  - `_EventBus.emit_run_end()` now skips copying when no `run_end` observers are
+    registered, gives each registered observer its own isolated snapshot (covering
+    both `RunResult` and `ChatResponse`), and safely falls back on non-deepcopyable
+    fields (such as Pydantic models with a private `threading.Lock`).
+  - `ChatSession.send()`, `ChatSession.stream()`, and `Runtime.stream()` now mint
+    a single canonical per-turn/per-run `run_id` shared across outer lifecycle
+    hooks (`run_start` / `run_end` / `error`), inner turn/LLM/tool events, stream
+    events, traces, and return objects; `ChatSession.send()` and `stream()` also
+    roll back unanswered user messages, decrement `_turn_count`, record partial
+    usage, and emit `error` on `CancelledError` / `KeyboardInterrupt`.
+  - `execute_resume()` now emits `error` hooks on `CancelledError` /
+    `KeyboardInterrupt`; `RunMemoryStore.store()` updates `source_run_id` on
+    deduplicated fact updates; and V1 `Agent.run()` / `Agent.astream()` fast paths
+    now propagate `TraceContext` and reject conflicting `initial_state.run_id` vs
+    `run_id`.
 
 ## [1.6.0] - 2026-12-28
 

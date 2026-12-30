@@ -13,6 +13,7 @@ under ``TYPE_CHECKING`` only.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json as _json
 import logging
 from collections.abc import Callable
@@ -33,6 +34,23 @@ if TYPE_CHECKING:
     from arcana.runtime_core import Runtime
 
 logger = logging.getLogger(__name__)
+
+# Per-task ContextVar tracking the active/last execute_run run_id so callers
+# like execute_batch can attribute failures without mutating foreign or
+# singleton exception instances across concurrent tasks.
+_LAST_RUN_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_arcana_last_run_id", default=""
+)
+
+
+def reset_last_run_id() -> None:
+    """Clear the per-task run_id tracker before launching a guarded run."""
+    _LAST_RUN_ID.set("")
+
+
+def get_last_run_id() -> str:
+    """Return the most recent run_id started in the current asyncio task."""
+    return _LAST_RUN_ID.get()
 
 
 async def execute_run(
@@ -111,6 +129,7 @@ async def execute_run(
     )
 
     run_id = getattr(session, "run_id", "unknown")
+    _LAST_RUN_ID.set(run_id)
     await runtime._events.emit_run_start(run_id=run_id, goal=goal)
 
     result: RunResult | None = None
@@ -119,19 +138,9 @@ async def execute_run(
     except (asyncio.CancelledError, KeyboardInterrupt) as exc:
         # Ensure partial budget is still tracked before re-raising
         logger.info("Run %s cancelled; recording partial budget.", run_id)
-        try:
-            exc_any: Any = exc
-            exc_any._arcana_run_id = run_id
-        except Exception:  # noqa: BLE001
-            pass
         await runtime._events.emit_run_error(run_id=run_id, error=exc)
         raise
     except Exception as exc:
-        try:
-            exc_any = exc
-            exc_any._arcana_run_id = run_id
-        except Exception:  # noqa: BLE001
-            pass
         await runtime._events.emit_run_error(run_id=run_id, error=exc)
         raise
     finally:
@@ -142,6 +151,19 @@ async def execute_run(
         elif session.state is not None:
             # Cancelled before RunResult was built -- pull from AgentState
             runtime._record_usage(session.state.tokens_used, session.state.cost_usd)
+        else:
+            budget_obj = getattr(session, "budget", None)
+            if budget_obj is not None:
+                b_tok = getattr(budget_obj, "tokens_used", 0)
+                b_cost = getattr(budget_obj, "cost_usd", 0.0)
+                if (
+                    isinstance(b_tok, int)
+                    and not isinstance(b_tok, bool)
+                    and isinstance(b_cost, (int, float))
+                    and not isinstance(b_cost, bool)
+                    and (b_tok > 0 or b_cost > 0.0)
+                ):
+                    runtime._record_usage(b_tok, float(b_cost))
 
     # Memory: store result facts
     if runtime._memory_store and result.success:
@@ -153,7 +175,7 @@ async def execute_run(
 
     await runtime._events.emit_run_end(
         run_id=run_id,
-        result=result.model_copy(deep=True),
+        result=result,
         stats=RunEndStats(
             total_turns=result.steps,
             total_tokens=result.tokens_used,

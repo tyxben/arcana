@@ -376,19 +376,25 @@ async def execute_batch(
     semaphore = asyncio.Semaphore(concurrency)
 
     async def _guarded_run(task: dict[str, Any]) -> RunResult:
+        from arcana._execution import get_last_run_id, reset_last_run_id
+
         goal = task.pop("goal") if "goal" in task else task.get("goal", "")
         # Rebuild task dict without 'goal' for kwargs
         kwargs = {k: v for k, v in task.items() if k != "goal"}
         async with semaphore:
+            reset_last_run_id()
             try:
                 return await runtime.run(goal, **kwargs)
             except Exception as exc:
                 logger.warning("Batch task failed: %s", exc)
+                failed_run_id = get_last_run_id() or str(
+                    getattr(exc, "_arcana_run_id", "")
+                )
                 return RunResult(
                     output=str(exc),
                     success=False,
                     status="failed",
-                    run_id=str(getattr(exc, "_arcana_run_id", "")),
+                    run_id=failed_run_id,
                 )
 
     # Copy each task dict so pop doesn't mutate caller's data
@@ -692,7 +698,7 @@ async def execute_resume(
 
     await runtime._events.emit_run_end(
         run_id=run_id,
-        result=result.model_copy(deep=True),
+        result=result,
         stats=RunEndStats(
             total_turns=result.steps,
             total_tokens=result.tokens_used,

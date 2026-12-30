@@ -108,6 +108,10 @@ class Session:
         if self._runs_executed > 0:
             self.run_id = str(uuid4())
         self._runs_executed += 1
+        # Reset stale state from any prior run on this Session before starting
+        # so a failure before agent._state is created never exposes a previous
+        # run's COMPLETED state under the new run_id.
+        self.state = None
 
         # Merge tools: runtime tools + session extra tools + per-run confirmation handler
         tool_gateway = self._runtime._tool_gateway_for_run(

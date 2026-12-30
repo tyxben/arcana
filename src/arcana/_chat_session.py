@@ -8,8 +8,9 @@ from ``arcana`` or ``arcana.runtime_core``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import AsyncGenerator, Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -21,6 +22,21 @@ if TYPE_CHECKING:
     from arcana._config import Budget
     from arcana.contracts.llm import Message
     from arcana.runtime_core import Runtime
+
+
+def _invoke_astream(agent: Any, message: str, *, run_id: str) -> AsyncGenerator[StreamEvent, None]:
+    """Call ``agent.astream(message, run_id=run_id)`` with fallback for 1-arg test doubles."""
+    astream_fn = agent.astream
+    try:
+        sig = inspect.signature(astream_fn)
+        accepts_run_id = "run_id" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_run_id = True
+    if accepts_run_id:
+        return cast(AsyncGenerator[StreamEvent, None], astream_fn(message, run_id=run_id))
+    return cast(AsyncGenerator[StreamEvent, None], astream_fn(message))
 
 
 class ChatResponse(BaseModel):
@@ -254,11 +270,12 @@ class ChatSession:
         self._messages.append(user_message)
         self._turn_count += 1
 
-        # Run-level observer hooks for the chat path. Keyed by session_id
-        # (the stable conversation handle); per-turn run_ids ride on the
-        # turn_start/turn_end events. Emission is fail-open via _EventBus.
+        # Mint one canonical run_id for this chat turn so outer lifecycle
+        # hooks (run_start/run_end/error), inner turn/llm/tool events, traces,
+        # stream events, and ChatResponse.run_id all share a single UUID.
+        turn_run_id = str(uuid4())
         events = self._runtime._events
-        await events.emit_run_start(run_id=self._session_id, goal=message)
+        await events.emit_run_start(run_id=turn_run_id, goal=message)
 
         agent: Any = None
         rolled_up = False
@@ -279,7 +296,7 @@ class ChatSession:
             rejected_tools: list[dict[str, Any]] = []
             run_complete_status: str | None = None
             stream_run_id: str | None = None
-            async for event in agent.astream(message):
+            async for event in _invoke_astream(agent, message, run_id=turn_run_id):
                 if event.run_id and stream_run_id is None:
                     stream_run_id = event.run_id
                 if event.event_type == StreamEventType.TOOL_END:
@@ -318,9 +335,9 @@ class ChatSession:
             resolved_run_id: str | None = (
                 raw_state_run_id
                 if isinstance(raw_state_run_id, str) and raw_state_run_id
-                else stream_run_id
+                else (stream_run_id or turn_run_id)
             )
-            self._last_run_id = resolved_run_id or ""
+            self._last_run_id = resolved_run_id or turn_run_id
 
             stop_reason: str | None = None
             if state is not None:
@@ -387,9 +404,10 @@ class ChatSession:
                 stop_reason=stop_reason,
                 rejected_tools=rejected_tools,
             )
-        except Exception as exc:
-            # Roll up any partial spend that occurred before failure so
-            # Runtime cumulative totals stay faithful to provider billing.
+        except (asyncio.CancelledError, KeyboardInterrupt, Exception) as exc:
+            # Roll up any partial spend that occurred before failure or
+            # cancellation so Runtime cumulative totals stay faithful to
+            # provider billing.
             if not rolled_up and agent is not None:
                 partial_state = getattr(agent, "_state", None)
                 if partial_state is not None:
@@ -408,17 +426,18 @@ class ChatSession:
                         ):
                             self._runtime._record_usage(p_tok, float(p_cost))
                         rolled_up = True
-            # Roll back the user message appended in step 1. The agent works
-            # on a copy of the history, so on failure the only mutation to
-            # persistent history is that message -- leaving it would dangle
-            # a user turn with no assistant reply and duplicate it on retry.
+            # Roll back the user message and turn counter incremented in step 1.
+            # The agent works on a copy of the history, so on failure or
+            # cancellation the only mutation to persistent history is that
+            # message -- leaving it would dangle an unanswered user turn.
             if self._messages and self._messages[-1] is user_message:
                 self._messages.pop()
-            await events.emit_run_error(run_id=self._session_id, error=exc)
+                self._turn_count = max(0, self._turn_count - 1)
+            await events.emit_run_error(run_id=turn_run_id, error=exc)
             raise
 
         await events.emit_run_end(
-            run_id=self._session_id,
+            run_id=turn_run_id,
             result=response,
             stats=RunEndStats(
                 total_turns=state.current_step if state else 0,
@@ -443,8 +462,12 @@ class ChatSession:
         self._messages.append(user_message)
         self._turn_count += 1
 
+        turn_run_id = str(uuid4())
+        events = self._runtime._events
+        await events.emit_run_start(run_id=turn_run_id, goal=message)
+
         # 2. Build ConversationAgent for this send
-        agent = self._build_agent(message)
+        agent: Any = None
 
         # 3. Stream events from agent. Same rollback as send(): the agent
         # works on a copy of the history, so an abort mid-stream — error,
@@ -453,13 +476,13 @@ class ChatSession:
         # message. Roll it back so it cannot dangle unanswered.
         rolled_up = False
         try:
-            async for event in agent.astream(message):
+            agent = self._build_agent(message)
+            async for event in _invoke_astream(agent, message, run_id=turn_run_id):
                 yield event
-        except (GeneratorExit, asyncio.CancelledError):
-            # Abandonment, not an error: no full reply was delivered. Roll
-            # back and re-raise (GeneratorExit must propagate for generator
-            # cleanup); no error event for these.
-            if not rolled_up:
+        except GeneratorExit:
+            # Consumer closed the generator early: roll back unanswered turn
+            # and record partial usage, without emitting an error event.
+            if not rolled_up and agent is not None:
                 partial_state = getattr(agent, "_state", None)
                 if partial_state is not None:
                     p_tok = getattr(partial_state, "tokens_used", 0)
@@ -479,9 +502,10 @@ class ChatSession:
                         rolled_up = True
             if self._messages and self._messages[-1] is user_message:
                 self._messages.pop()
+                self._turn_count = max(0, self._turn_count - 1)
             raise
-        except Exception as exc:
-            if not rolled_up:
+        except (asyncio.CancelledError, KeyboardInterrupt, Exception) as exc:
+            if not rolled_up and agent is not None:
                 partial_state = getattr(agent, "_state", None)
                 if partial_state is not None:
                     p_tok = getattr(partial_state, "tokens_used", 0)
@@ -501,16 +525,15 @@ class ChatSession:
                         rolled_up = True
             if self._messages and self._messages[-1] is user_message:
                 self._messages.pop()
-            await self._runtime._events.emit_run_error(
-                run_id=self._session_id, error=exc
-            )
+                self._turn_count = max(0, self._turn_count - 1)
+            await events.emit_run_error(run_id=turn_run_id, error=exc)
             raise
 
         # 4. Update persistent state
         state = agent._state
         turn_tokens = state.tokens_used if state else 0
         turn_cost = state.cost_usd if state else 0.0
-        self._last_run_id = state.run_id if state else ""
+        self._last_run_id = (state.run_id if state else None) or turn_run_id
 
         self._messages = agent.final_messages
         answer = state.working_memory.get("answer", "") if state else ""
@@ -526,6 +549,28 @@ class ChatSession:
 
         # 5. Trim history
         self._trim_history()
+
+        response = ChatResponse(
+            content=answer,
+            tokens_used=turn_tokens,
+            cost_usd=turn_cost,
+            context_report=state.last_context_report if state else None,
+            run_id=self._last_run_id,
+            stop_reason=(
+                state.status.value
+                if state is not None and getattr(state, "status", None) is not None
+                else None
+            ),
+        )
+        await events.emit_run_end(
+            run_id=turn_run_id,
+            result=response,
+            stats=RunEndStats(
+                total_turns=state.current_step if state else 0,
+                total_tokens=turn_tokens,
+                total_cost_usd=turn_cost,
+            ),
+        )
 
     # ------------------------------------------------------------------
     # Agent builder

@@ -297,6 +297,7 @@ class Agent:
         initial_state: AgentState | None = None,
         task_id: str | None = None,
         mode: str = "all",
+        run_id: str | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         """
         Stream agent execution events.
@@ -310,11 +311,23 @@ class Agent:
             task_id: Optional task ID for grouping.
             mode: Stream filter mode. One of ``"all"``, ``"steps"``,
                 ``"llm"``, ``"tools"``.
+            run_id: Optional externally-assigned run ID to correlate stream
+                events and traces with an outer lifecycle hook.
 
         Yields:
             StreamEvent objects at each execution milestone.
         """
         from arcana.contracts.streaming import StreamEvent, StreamEventType, matches_mode
+
+        if (
+            initial_state is not None
+            and run_id is not None
+            and initial_state.run_id != run_id
+        ):
+            raise ValueError(
+                f"Conflicting run_id ({run_id!r}) and initial_state.run_id "
+                f"({initial_state.run_id!r})."
+            )
 
         # ------------------------------------------------------------------
         # V2: Intent routing (before agent loop)
@@ -325,7 +338,7 @@ class Agent:
             )
 
             if classification.intent == IntentType.DIRECT_ANSWER:
-                state = await self._direct_answer(goal, task_id)
+                state = await self._direct_answer(goal, task_id, run_id=run_id)
                 answer = state.working_memory.get("answer", "")
 
                 yield StreamEvent(
@@ -344,7 +357,9 @@ class Agent:
                 classification.intent == IntentType.SINGLE_TOOL
                 and classification.suggested_tools
             ):
-                state = await self._single_tool_answer(goal, classification, task_id)
+                state = await self._single_tool_answer(
+                    goal, classification, task_id, run_id=run_id
+                )
                 answer = state.working_memory.get("answer", "")
 
                 yield StreamEvent(
@@ -374,7 +389,7 @@ class Agent:
         # ------------------------------------------------------------------
         # Initialise state
         # ------------------------------------------------------------------
-        state = initial_state or self._create_initial_state(goal, task_id)
+        state = initial_state or self._create_initial_state(goal, task_id, run_id=run_id)
         trace_ctx = TraceContext(run_id=state.run_id, task_id=task_id)
 
         # Emit RUN_START
