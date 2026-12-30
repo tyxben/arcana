@@ -752,7 +752,7 @@ class TestP18VersionAndMetricsMigrationSnippet:
     def test_version_matches_pyproject(self) -> None:
         pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
         data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-        assert arcana.__version__ == data["project"]["version"] == "1.6.0"
+        assert arcana.__version__ == data["project"]["version"] == "1.6.1"
 
     @pytest.mark.asyncio
     async def test_per_run_and_per_chat_confirmation_handler_cannot_bypass_runtime_denial(

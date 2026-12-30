@@ -2,7 +2,13 @@
 
 All notable changes to Arcana will be documented in this file.
 
-## [Unreleased]
+## [1.6.1] - 2026-12-30
+
+> **Runtime Lifecycle, Canonical `run_id`, & Observer Isolation Patch Release** —
+> eliminates dual-`run_id` drift across all Runtime / Session / Chat / Stream /
+> Batch / Resume / Memory / V1 entry points, guarantees per-observer isolation
+> without crashing on non-deepcopyable structured outputs, and preserves
+> billed provider usage and clean history rollback across task cancellations.
 
 ### Fixed
 
@@ -12,18 +18,27 @@ All notable changes to Arcana will be documented in this file.
     `Session` is reused, and resets stale `self.state = None` before starting each
     run so failures never expose a prior run's `COMPLETED` state.
   - `execute_batch()` now tracks the failing task's `run_id` via an isolated
-    per-task `ContextVar` rather than mutating exception objects, preventing
-    `run_id` collisions when concurrent tasks raise the same exception instance.
+    per-task single-write `ContextVar` slot (`begin_batch_run_id_capture`) rather
+    than mutating exception objects, preventing `run_id` collisions both when
+    concurrent tasks raise the same exception instance and when async `error`
+    hooks or tools launch nested `runtime.run()` calls.
   - `_EventBus.emit_run_end()` now skips copying when no `run_end` observers are
     registered, gives each registered observer its own isolated snapshot (covering
     both `RunResult` and `ChatResponse`), and safely falls back on non-deepcopyable
-    fields (such as Pydantic models with a private `threading.Lock`).
+    fields (including `frozen=True` Pydantic models, `extra="allow"`, mutable
+    private attributes, `namedtuple` values, and shared `output is parsed`
+    references alongside uncopyable locks).
   - `ChatSession.send()`, `ChatSession.stream()`, and `Runtime.stream()` now mint
     a single canonical per-turn/per-run `run_id` shared across outer lifecycle
     hooks (`run_start` / `run_end` / `error`), inner turn/LLM/tool events, stream
-    events, traces, and return objects; `ChatSession.send()` and `stream()` also
-    roll back unanswered user messages, decrement `_turn_count`, record partial
-    usage, and emit `error` on `CancelledError` / `KeyboardInterrupt`.
+    events, traces, and return objects; `ChatSession.send()` and `stream()` roll
+    back unanswered user messages, decrement `_turn_count`, record partial usage,
+    and emit `error` on `CancelledError` / `KeyboardInterrupt` (including during
+    async `run_start` hooks); and closing `Runtime.stream()` or `ChatSession.stream()`
+    immediately after `RUN_COMPLETE` commits the completed turn and emits `run_end`.
+  - `ConversationAgent` (both turn loop and direct-answer fast path) now settles
+    provider token/cost usage BEFORE awaiting async `llm_response` observer hooks
+    so cancellation inside a response observer never drops already-billed usage.
   - `execute_resume()` now emits `error` hooks on `CancelledError` /
     `KeyboardInterrupt`; `RunMemoryStore.store()` updates `source_run_id` on
     deduplicated fact updates; and V1 `Agent.run()` / `Agent.astream()` fast paths
